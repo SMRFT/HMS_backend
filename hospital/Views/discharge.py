@@ -6925,6 +6925,7 @@ def get_discharge_requests(request):
             or _to_ist_dt(a.get("created_date"))
         )
         adm_dt = _to_ist_dt(a.get("admissionDateTime"))
+        req_date_str = req_dt.strftime("%Y-%m-%d") if req_dt else ""
 
         if target_date_obj:
             if not req_dt or req_dt.date() != target_date_obj:
