@@ -1229,7 +1229,13 @@ def grn_view(request, pk=None):
 
             if cat_f and cat_f.upper() != "ALL":
                 cat_upper = cat_f.upper()
-                if "IP" in cat_upper or cat_upper == "OLET001":
+                if "OPENING" in cat_upper:
+                    cat_or = [
+                        {"purchase_category": {"$regex": r"OPENING", "$options": "i"}},
+                        {"grn_type": {"$regex": r"OPENING", "$options": "i"}},
+                        {"grn_number": {"$regex": r"OPEN", "$options": "i"}},
+                    ]
+                elif "IP" in cat_upper or cat_upper == "OLET001":
                     cat_or = [
                         {"purchase_category": {"$regex": r"^IP\b|_IP$|IP PHARMACY", "$options": "i"}},
                         {"outlet_code": "OLET001"},
@@ -1240,12 +1246,6 @@ def grn_view(request, pk=None):
                         {"purchase_category": {"$regex": r"^OP\b|^MEDICINE_PURCHASE$|OP PHARMACY", "$options": "i"}},
                         {"outlet_code": "OLET002"},
                         {"grn_number": {"$regex": r"^OP/", "$options": "i"}},
-                    ]
-                elif "OPENING" in cat_upper:
-                    cat_or = [
-                        {"purchase_category": {"$regex": r"OPENING", "$options": "i"}},
-                        {"grn_type": {"$regex": r"OPENING", "$options": "i"}},
-                        {"grn_number": {"$regex": r"OPEN", "$options": "i"}},
                     ]
                 elif "DRUG" in cat_upper or cat_upper == "OLET006":
                     cat_or = [
