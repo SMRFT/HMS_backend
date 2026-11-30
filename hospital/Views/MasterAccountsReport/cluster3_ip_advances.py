@@ -1266,7 +1266,7 @@ def bill_cancellation_register_api(request):
             })
 
         # 2. Investigation Cancelled Bills
-        inv_date_clauses = make_date_clauses(["cancelled_date", "date", "created_date"])
+        inv_date_clauses = make_date_clauses(["cancelled_date", "investBillDate", "date", "created_date"])
         q_inv = {
             "$or": [{"status": "Cancelled"}, {"billing_status": "Cancelled"}, {"is_cancelled": True}]
         }
@@ -1274,27 +1274,30 @@ def bill_cancellation_register_api(request):
             q_inv = {"$and": [q_inv, {"$or": inv_date_clauses}]}
 
         for inv in db["hospital_investbilling"].find(q_inv):
-            amt = clean_num(inv.get("total_amount") or inv.get("net_amount") or inv.get("final_amount"))
-            dt = inv.get("cancelled_date") or inv.get("date") or inv.get("created_date")
-            bno = inv.get("bill_no") or inv.get("bill_number") or str(inv.get("_id"))
+            amt = clean_num(inv.get("finalPrice") or inv.get("total") or inv.get("total_amount") or inv.get("net_amount") or inv.get("final_amount"))
+            dt = inv.get("cancelled_date") or inv.get("investBillDate") or inv.get("date") or inv.get("created_date")
+            bno = inv.get("investBillNo") or inv.get("bill_no") or inv.get("bill_number") or str(inv.get("_id"))
             u = str(inv.get("uhid") or "").strip()
             if u:
                 uhid_set.add(u)
+            inv_pname = (inv.get("patient_name") or inv.get("patientName") or f"{inv.get('firstName', '')} {inv.get('lastName', '')}".strip())
             rows.append({
                 "bill_no": bno,
                 "date": format_ist_date(dt),
                 "date_raw": dt,
                 "category": "Investigation",
                 "mr_no": u or "-",
-                "patient_name": inv.get("patient_name") or inv.get("patientName") or "",
+                "patient_name": inv_pname,
                 "amount": amt,
-                "cancelled_by": inv.get("cancelled_by") or "Supervisor",
+                "cancelled_by": inv.get("cancelled_by") or inv.get("lastmodified_by") or inv.get("created_by") or "Supervisor",
                 "reason": inv.get("cancellation_reason") or inv.get("remarks") or "Investigation Cancelled"
             })
 
         # 3. Investigation Refunds (Lab, USG, Radiology)
         ir_date_clauses = make_date_clauses(["refundBillDate", "paid_date", "created_date"])
-        q_ir = {"$or": ir_date_clauses} if ir_date_clauses else {}
+        q_ir = {"is_active": {"$ne": False}}
+        if ir_date_clauses:
+            q_ir = {"$and": [{"is_active": {"$ne": False}}, {"$or": ir_date_clauses}]}
         for ir in db["hospital_investrefund"].find(q_ir):
             amt = clean_num(ir.get("refund_finalPrice") or ir.get("refund_amount") or ir.get("amount"))
             dt = ir.get("refundBillDate") or ir.get("paid_date") or ir.get("created_date")
