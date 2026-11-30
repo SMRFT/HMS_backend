@@ -24,7 +24,7 @@ def get_hard_bill_types(request):
         {"label": "MRI",   "value": "MRI01"},
         {"label": "USG",   "value": "USG01"},
         {"label": "X-RAY", "value": "XRAY01"},
-        {"label": "CAR", "value": "CAR01"},
+        {"label": "CARDIOLOGY", "value": "CAR01"},
     ]
     return JsonResponse(BILL_TYPES, safe=False)
 
