@@ -1295,8 +1295,8 @@ def insurance_bills_status_api(request):
             "advance_amount": 1, "paid_amount": 1, "settled_amount": 1, "disallowed_amount": 1, "due_amount": 1,
             "tds": 1, "tds_amount": 1, "paid_by_patient": 1, "despatch_date": 1, "settlement_date": 1,
             "settlement_duration": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1,
-            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "discharge_date": 1,
-            "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
+            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "admissionDateTime": 1, "admission_date": 1,
+            "dischargeDateTime": 1, "discharge_date": 1, "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
         }
         bills = list(hms_db['hospital_dischargebilling'].find(query, proj_dbill).sort([("bill_date", -1), ("_id", -1)]))
 
@@ -1376,11 +1376,12 @@ def insurance_bills_status_api(request):
         for b in bills:
             uhid = str(b.get('uhid') or '').strip()
             ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
-            bill_id = str(b.get('bill_no') or b.get('bill_id') or '').strip()
+            raw_bill_no = str(b.get('bill_no') or b.get('bill_id') or '').strip()
+            bill_id = str(b.get('insurance_bill_number') or raw_bill_no).strip()
 
             pat = pat_map.get(uhid, {})
             adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
-            ins_visit = visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
             ins_mem = mem_by_uhid.get(uhid) or {}
             ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
 
@@ -1478,6 +1479,11 @@ def insurance_bills_status_api(request):
             settle_dt = b.get('settlement_date') or ins_claim.get('approved_date')
             settle_str = settle_dt.strftime("%d/%m/%Y") if isinstance(settle_dt, datetime) else (_valid_str(settle_dt) or '-')
 
+            adm_dt = b.get('admissionDateTime') or b.get('admission_date') or adm.get('admissionDateTime') or adm.get('admission_date')
+            adm_date_str = (adm_dt + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y") if isinstance(adm_dt, datetime) else (_valid_str(adm_dt)[:10] if _valid_str(adm_dt) else '-')
+            dis_dt = b.get('dischargeDateTime') or b.get('discharge_date') or adm.get('dischargeDateTime') or adm.get('discharge_date')
+            dis_date_str = (dis_dt + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y") if isinstance(dis_dt, datetime) else (_valid_str(dis_dt)[:10] if _valid_str(dis_dt) else b_date_str)
+
             tot_bill += b_amt
             tot_settled += s_amt
             tot_tds += tds_amt
@@ -1489,6 +1495,8 @@ def insurance_bills_status_api(request):
                 "sl_no": len(grouped[comp]) + 1,
                 "company_name": comp,
                 "bill_date": b_date_str,
+                "admission_date": adm_date_str,
+                "discharge_date": dis_date_str,
                 "op_number": uhid,
                 "ip_number": ip_no,
                 "bill_id": bill_id,
@@ -1508,6 +1516,11 @@ def insurance_bills_status_api(request):
                 "settlement_duration": _valid_str(b.get('settlement_duration')) or '-'
             })
 
+        for comp_items in grouped.values():
+            comp_items.sort(key=lambda r: str(r.get('bill_id') or ''))
+            for idx, item in enumerate(comp_items, start=1):
+                item['sl_no'] = idx
+
         companies = list(hms_db['hospital_insuranceprovider'].find({}, {"company_name": 1, "_id": 0}))
         company_names = sorted(list(set([c.get('company_name').strip().upper() for c in companies if c.get('company_name')] + list(grouped.keys()))))
 
@@ -1519,7 +1532,7 @@ def insurance_bills_status_api(request):
                 "hospital_name": "SHANMUGA HOSPITAL LIMITED",
                 "hospital_address": "51/24, Saradha College Road, Salem - 636007"
             },
-            "columns": ["Sl No", "Bill date", "OP Number", "IP Number", "Bill ID", "Patient Name", "Company Name", "Card Number", "Service No", "Claim Reference", "Place", "Bill Amount", "Despatch Date", "Settlement Date", "Settled Amount", "TDS", "Paid By Patient", "Disallowed Amount", "DUE", "Settlement Duration"],
+            "columns": ["Sl No", "Bill date", "OP Number", "IP Number", "Bill ID", "Patient Name", "Admission Date", "Discharge Date", "Company Name", "Card Number", "Service No", "Claim Reference", "Place", "Bill Amount", "Despatch Date", "Settlement Date", "Settled Amount", "TDS", "Paid By Patient", "Disallowed Amount", "DUE", "Settlement Duration"],
             "grouped_data": grouped,
             "companies": company_names,
             "grand_total": {
@@ -1579,8 +1592,8 @@ def insurance_branch_dues_api(request):
             "advance_amount": 1, "paid_amount": 1, "settled_amount": 1, "disallowed_amount": 1, "due_amount": 1,
             "tds": 1, "tds_amount": 1, "paid_by_patient": 1, "despatch_date": 1, "settlement_date": 1,
             "settlement_duration": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1,
-            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "discharge_date": 1,
-            "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
+            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "admissionDateTime": 1, "admission_date": 1,
+            "dischargeDateTime": 1, "discharge_date": 1, "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
         }
         bills = list(hms_db['hospital_dischargebilling'].find(query, proj_dbill).sort([("bill_date", -1), ("_id", -1)]))
 
@@ -1668,11 +1681,12 @@ def insurance_branch_dues_api(request):
         for b in bills:
             uhid = str(b.get('uhid') or '').strip()
             ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
-            bill_id = str(b.get('bill_no') or b.get('bill_id') or '').strip()
+            raw_bill_no = str(b.get('bill_no') or b.get('bill_id') or '').strip()
+            bill_id = str(b.get('insurance_bill_number') or raw_bill_no).strip()
 
             pat = pat_map.get(uhid, {})
             adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
-            ins_visit = visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
             ins_mem = mem_by_uhid.get(uhid) or {}
             ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
 
@@ -1818,6 +1832,12 @@ def insurance_branch_dues_api(request):
                 "status": status_val.upper(),
                 "old_billno": old_bno,
             })
+
+        for comp_branches in grouped.values():
+            for branch_items in comp_branches.values():
+                branch_items.sort(key=lambda r: str(r.get('bill_id') or ''))
+                for idx, item in enumerate(branch_items, start=1):
+                    item['slno'] = idx
 
         companies = list(hms_db['hospital_insuranceprovider'].find({}, {"company_name": 1, "_id": 0}))
         company_names = sorted(list(set([c.get('company_name').strip().upper() for c in companies if c.get('company_name')] + list(grouped.keys()))))
@@ -2881,6 +2901,7 @@ def insurance_discharge_bill_all_api(request):
             '-'
         )
         b_no = str(dbill.get('bill_no', '')) if dbill else '-'
+        ins_bno = str(dbill.get('insurance_bill_number') or '').strip() if dbill else ''
 
         bill_particulars = []
         if dbill:
@@ -2968,6 +2989,7 @@ def insurance_discharge_bill_all_api(request):
             "claim_intimation": claim_no,
             "bill_no": b_no,
             "bill_number": b_no,
+            "insurance_bill_number": ins_bno,
             "bill_date": b_date_str,
             "doa": adm_dt_str,
             "dod": dis_dt_str,
@@ -2992,6 +3014,7 @@ def insurance_discharge_bill_all_api(request):
         bill_meta = {
             "bill_number": b_no,
             "bill_no": b_no,
+            "insurance_bill_number": ins_bno,
             "bill_date": b_date_str,
             "doa": adm_dt_str,
             "dod": dis_dt_str,
