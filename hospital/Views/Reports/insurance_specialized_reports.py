@@ -248,22 +248,22 @@ def build_specialized_insurance_report(request, report_key):
         # ---------------------------------------------------------
         def resolve_company(c_name, c_code=None, adm=None, pat=None, claim=None):
             if c_name and c_name not in ['N', 'Y', 'None', '', 'PRIVATE / CASH', 'CASH / PRIVATE', 'PRIVATE', 'CASH']:
-                return c_name
+                return company_map.get(str(c_name).strip(), c_name)
             if adm:
                 ac = adm.get('insurance_company')
                 if ac and ac not in ['N', 'Y', 'None', '']:
-                    return ac
+                    return company_map.get(str(ac).strip(), ac)
                 ac_code = adm.get('company_code')
                 if ac_code and str(ac_code) in company_map:
                     return company_map[str(ac_code)]
             if claim:
                 ic = claim.get('insurance_company')
                 if ic and ic not in ['N', 'Y', 'None', '']:
-                    return company_map.get(str(ic), ic)
+                    return company_map.get(str(ic).strip(), ic)
             if pat:
                 pc = pat.get('company_name')
                 if pc and pc not in ['N', 'Y', 'None', '']:
-                    return pc
+                    return company_map.get(str(pc).strip(), pc)
                 pc_code = pat.get('company_code')
                 if pc_code and str(pc_code) in company_map:
                     return company_map[str(pc_code)]
@@ -384,7 +384,9 @@ def build_specialized_insurance_report(request, report_key):
                     "paid_by_patient": round(adv_amt, 2),
                     "settlement_duration": "",
                     "ip_number": ipn,
-                    "bill_id": str(b.get('bill_no', '')),
+                    "bill_id": str(b.get('insurance_bill_number') or b.get('bill_no') or ''),
+                    "raw_bill_no": str(b.get('bill_no') or ''),
+                    "insurance_bill_number": str(b.get('insurance_bill_number') or ''),
                     "sh_bill_no": str(b.get('insurance_bill_number') or b.get('bill_no') or ''),
                     "place": place,
                     "admitting_date": adm_date_str,
@@ -658,7 +660,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: (x.get('company_name', ''), x.get('bill_date', '')))
+            all_pool.sort(key=lambda x: (x.get('company_name', ''), str(x.get('bill_id') or '')))
 
             tot_bill = tot_due = tot_settled = tot_disallowed = 0.0
             sno = 1
@@ -719,7 +721,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: (x.get('company_name', ''), x.get('bill_date', '')))
+            all_pool.sort(key=lambda x: (x.get('company_name', ''), str(x.get('bill_id') or '')))
 
             tot_bill = tot_advance = tot_due = 0.0
             sno = 1
@@ -777,7 +779,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: (x.get('company_name', ''), x.get('bill_date', '')))
+            all_pool.sort(key=lambda x: (x.get('company_name', ''), str(x.get('bill_id') or '')))
 
             comp_counters = {}
             tot_bill = tot_advance = tot_due = 0.0
@@ -1221,6 +1223,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
+            all_pool.sort(key=lambda x: str(x.get('bill_id') or ''))
             tot_gross = tot_adv = tot_net = 0.0
             sno = 1
 
@@ -1471,9 +1474,9 @@ def build_specialized_insurance_report(request, report_key):
                 ]
             }
             proj_hb = {
-                "uhid": 1, "bill_no": 1, "billNo": 1, "billed_date": 1, "created_date": 1, "patient_name": 1,
-                "company_name": 1, "company_code": 1, "doctor_name": 1, "total_amount": 1,
-                "net_amount": 1, "paid_amount": 1, "payment_status": 1, "_id": 0
+                "uhid": 1, "bill_no": 1, "bill_number": 1, "insurance_bill_number": 1, "billNo": 1, "billed_date": 1, "created_date": 1, "patient_name": 1,
+                "company_name": 1, "company_code": 1, "doctor_name": 1, "total_amount": 1, "total_fees": 1,
+                "consulting_fee": 1, "registration_fee": 1, "net_amount": 1, "paid_amount": 1, "payment_status": 1, "status": 1, "_id": 0
             }
             if dt_start and dt_end:
                 q_hb_date = {
@@ -1541,10 +1544,14 @@ def build_specialized_insurance_report(request, report_key):
                 doc_name = resolve_doc(doc_raw)
                 pname = str(b.get('patient_name') or b.get('patientName') or f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip() or f"Patient {uh}")
 
+                raw_op_bno = str(b.get('bill_no') or b.get('bill_number') or f"OP{sno:04d}")
+                ins_op_bno = str(b.get('insurance_bill_number') or '').strip()
+                op_bill_disp = f"{ins_op_bno} / {raw_op_bno}" if (ins_op_bno and ins_op_bno != raw_op_bno) else raw_op_bno
+
                 row = {
                     "sno": sno,
                     "bill_date": b_date_str,
-                    "bill_no": str(b.get('bill_no') or b.get('bill_number') or f"OP{sno:04d}"),
+                    "bill_no": op_bill_disp,
                     "op_number": uh,
                     "patient_name": pname,
                     "company_name": cname,
@@ -1639,6 +1646,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
+            all_pool.sort(key=lambda x: str(x.get('bill_id') or ''))
             sno = 1
             tot_bill = tot_settled = tot_due = 0.0
 
@@ -1725,9 +1733,13 @@ def build_specialized_insurance_report(request, report_key):
                 if room_list and isinstance(room_list, list):
                     room_cat = room_list[0].get('roomNo', 'GENERAL WARD')
 
+                ins_b = str(b.get('insurance_bill_number') or '').strip()
+                raw_b = str(b.get('raw_bill_no') or b.get('bill_id') or '').strip()
+                disp_b = f"{ins_b} / {raw_b}" if (ins_b and raw_b and ins_b != raw_b) else (ins_b or raw_b)
+
                 row = {
                     "sno": sno,
-                    "bill_no": b.get('bill_id'),
+                    "bill_no": disp_b,
                     "bill_date": b.get('bill_date'),
                     "ip_number": b.get('ip_number'),
                     "uhid": b.get('uhid'),
