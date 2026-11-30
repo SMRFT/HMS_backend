@@ -97,41 +97,59 @@ def accounts_audit_report_api(request):
             f_str = f_d.strftime("%Y-%m-%d") if f_d else None
             t_str = t_d.strftime("%Y-%m-%d") if t_d else None
             
-            # 1. Edit History from Registration (filtered by date & outlet to prevent full table scan)
-            b_edit_query = {"edit_history": {"$exists": True, "$ne": []}}
+            # 1. Edit History from Registration (purely from edit_history, not lastmodified)
+            b_edit_query = {"edit_history.0": {"$exists": True}}
             if outlet_code and str(outlet_code).lower() != "all":
                 b_edit_query["outlet_code"] = outlet_code
-            if f_utc and t_utc:
-                b_edit_query["created_date"] = {"$gte": f_utc - timedelta(days=7), "$lte": t_utc + timedelta(days=1)}
 
             b_edits = list(db["hospital_billing"].find(
                 b_edit_query,
                 {"edit_history": 1, "bill_number": 1, "bill_no": 1, "billed_date": 1, "created_date": 1,
-                 "created_by": 1, "lastmodified_by": 1, "uhid": 1, "patient_name": 1, "total_fees": 1, "items": 1}
+                 "created_by": 1, "uhid": 1, "patient_name": 1, "total_fees": 1, "items": 1}
             ))
 
+            b_uhids = list({str(b.get("uhid") or "").strip() for b in b_edits if b.get("uhid")})
+            b_pat_map = {}
+            if b_uhids:
+                for p in db["hospital_patient"].find({"uhid": {"$in": b_uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "patient_name": 1}):
+                    u = str(p.get("uhid") or "").strip()
+                    if u:
+                        b_pat_map[u] = f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or p.get("patient_name") or ""
+
             for b in b_edits:
+                u_val = str(b.get("uhid") or "").strip()
+                p_nm = str(b.get("patient_name") or b_pat_map.get(u_val) or "Patient").strip()
                 for eh in (b.get("edit_history") or []):
                     if not isinstance(eh, dict): continue
-                    dt_s = format_ist_date(eh.get("edited_date") or b.get("billed_date"))
+                    dt_s = format_ist_date(eh.get("date") or eh.get("edited_date") or b.get("billed_date"))
                     if f_d and dt_s < str(f_d)[:10]: continue
                     if t_d and dt_s > str(t_d)[:10]: continue
 
                     req_id = eh.get("requested_by") or b.get("created_by") or ""
-                    appr_id = eh.get("edited_by_name") or eh.get("edited_by") or b.get("lastmodified_by") or "STAFF"
+                    appr_id = eh.get("user") or eh.get("edited_by_name") or eh.get("edited_by") or ""
                     req_name = resolve_emp_fast(req_id, "Registration Staff")
-                    appr_name = resolve_emp_fast(appr_id, "Admin")
+                    appr_name = resolve_emp_fast(appr_id, appr_id or "Staff")
+
+                    changes = eh.get("changes") if isinstance(eh.get("changes"), dict) else {}
+                    if changes:
+                        old_parts = [f"{k}: {v.get('old')}" for k, v in changes.items() if isinstance(v, dict)]
+                        new_parts = [f"{k}: {v.get('new')}" for k, v in changes.items() if isinstance(v, dict)]
+                        old_val_str = ", ".join(old_parts) if old_parts else "-"
+                        new_val_str = ", ".join(new_parts) if new_parts else "-"
+                    else:
+                        old_val_str = str(eh.get("old_value") if eh.get("old_value") is not None else "-")
+                        new_val_str = str(eh.get("new_value") if eh.get("new_value") is not None else clean_num(b.get("total_fees")))
 
                     audit_rows.append({
                         "source": "Registration Billing",
                         "bill_type": "Registration",
                         "record_no": b.get("bill_number") or b.get("bill_no"),
                         "original_bill_no": b.get("bill_number") or b.get("bill_no"),
-                        "uhid": b.get("uhid") or "",
-                        "patient_name": b.get("patient_name") or "Patient",
-                        "description": eh.get("description") or eh.get("reason") or "Billing Rate / Fee Modification",
-                        "old_value": str(eh.get("old_value") if eh.get("old_value") is not None else "-"),
-                        "new_value": str(eh.get("new_value") if eh.get("new_value") is not None else clean_num(b.get("total_fees"))),
+                        "uhid": u_val,
+                        "patient_name": p_nm,
+                        "description": eh.get("reason") or eh.get("description") or "Billing Rate / Fee Modification",
+                        "old_value": old_val_str,
+                        "new_value": new_val_str,
                         "requested_by": req_name,
                         "requested_by_id": str(req_id),
                         "approved_by": appr_name,
@@ -139,7 +157,7 @@ def accounts_audit_report_api(request):
                         "edited_by_name": appr_name,
                         "edited_date": dt_s,
                         "is_approved": True,
-                        "billing_details": [{"name": "Registration Fee Modification", "quantity": 1, "amount": clean_num(b.get("total_fees"))}]
+                        "billing_details": [{"name": eh.get("reason") or "Registration Fee Modification", "quantity": 1, "amount": clean_num(b.get("total_fees"))}]
                     })
                     by_source["Registration Billing"] += 1
 
@@ -236,12 +254,20 @@ def accounts_audit_report_api(request):
             # 3. True Edit History from Admissions (Doctor changes, Insurance changes, Room changes)
             adm_docs = list(db["hospital_admission"].find(
                 {"edit_history.0": {"$exists": True}},
-                {"ip_number": 1, "inpatient_number": 1, "uhid": 1, "patient_name": 1, "edit_history": 1, "admission_date": 1, "created_date": 1}
+                {"ipNumber": 1, "ip_number": 1, "inpatient_number": 1, "uhid": 1, "patient_name": 1, "patientName": 1, "edit_history": 1, "admission_date": 1, "created_date": 1}
             ))
+            adm_uhids = list({str(a.get("uhid") or "").strip() for a in adm_docs if a.get("uhid")})
+            adm_pat_map = {}
+            if adm_uhids:
+                for p in db["hospital_patient"].find({"uhid": {"$in": adm_uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "patient_name": 1}):
+                    u = str(p.get("uhid") or "").strip()
+                    if u:
+                        adm_pat_map[u] = f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or p.get("patient_name") or ""
+
             for a in adm_docs:
-                uhid_val = a.get("uhid") or ""
-                p_name = a.get("patient_name") or "Patient"
-                ip_no = a.get("ip_number") or a.get("inpatient_number") or ""
+                uhid_val = str(a.get("uhid") or "").strip()
+                p_name = str(a.get("patient_name") or a.get("patientName") or adm_pat_map.get(uhid_val) or "Patient").strip()
+                ip_no = a.get("ipNumber") or a.get("ip_number") or a.get("inpatient_number") or ""
                 for eh in (a.get("edit_history") or []):
                     if not isinstance(eh, dict):
                         continue
@@ -251,8 +277,8 @@ def accounts_audit_report_api(request):
                     if t_d and dt_s > str(t_d)[:10]:
                         continue
 
-                    editor_id = eh.get("edited_by") or eh.get("created_by") or ""
-                    editor_name = resolve_emp_fast(editor_id, "Admin Staff")
+                    editor_id = eh.get("edited_by") or eh.get("user") or eh.get("created_by") or ""
+                    editor_name = resolve_emp_fast(editor_id, editor_id or "Admin Staff")
                     reason = eh.get("edited_reason") or eh.get("reason") or "Admission Details Modified"
 
                     audit_rows.append({
@@ -279,12 +305,12 @@ def accounts_audit_report_api(request):
             # 4. True Edit History from Pharmacy Billing (Sales Returns, Quantity/Item Modifications)
             pharm_docs = list(db["hospital_pharmacybilling"].find(
                 {"medicine_particulars.edit_history.0": {"$exists": True}},
-                {"bill_no": 1, "Bill_id": 1, "uhid": 1, "patient_name": 1, "medicine_particulars": 1, "created_date": 1, "date": 1}
+                {"bill_no": 1, "Bill_id": 1, "uhid": 1, "patient_name": 1, "patientname": 1, "medicine_particulars": 1, "created_date": 1, "date": 1}
             ))
             for pb in pharm_docs:
                 b_no = pb.get("bill_no") or pb.get("Bill_id")
                 uhid_val = pb.get("uhid") or ""
-                p_name = pb.get("patient_name") or "Patient"
+                p_name = pb.get("patient_name") or pb.get("patientname") or "Patient"
                 for mp in (pb.get("medicine_particulars") or []):
                     if not isinstance(mp, dict) or not mp.get("edit_history"):
                         continue
@@ -389,6 +415,63 @@ def accounts_audit_report_api(request):
                     "billing_details": det
                 })
                 by_source["Sales Return"] = by_source.get("Sales Return", 0) + 1
+
+            # Batch-resolve any remaining generic "Patient" names from hospital_patient / hospital_patientregistration
+            missing_p_uhids = list({
+                str(r.get("uhid") or "").strip()
+                for r in audit_rows
+                if r.get("uhid") and str(r.get("patient_name") or "").strip().lower() in ("", "patient", "general", "general patient", "-")
+            })
+            if missing_p_uhids:
+                resolved_pmap = {}
+                for p in db["hospital_patient"].find(
+                    {"$or": [{"uhid": {"$in": missing_p_uhids}}, {"patient_id": {"$in": missing_p_uhids}}]},
+                    {"uhid": 1, "patient_id": 1, "firstName": 1, "lastName": 1, "patient_name": 1}
+                ):
+                    nm = f"{p.get('firstName') or ''} {p.get('lastName') or ''}".strip() or str(p.get("patient_name") or "").strip()
+                    if nm:
+                        if p.get("uhid"):
+                            resolved_pmap[str(p["uhid"]).strip()] = nm
+                        if p.get("patient_id"):
+                            resolved_pmap[str(p["patient_id"]).strip()] = nm
+                still_missing = [u for u in missing_p_uhids if u not in resolved_pmap]
+                if still_missing:
+                    for pr in db["hospital_patientregistration"].find(
+                        {"$or": [{"uhid": {"$in": still_missing}}, {"PatientId": {"$in": still_missing}}]},
+                        {"uhid": 1, "PatientId": 1, "firstName": 1, "middleName": 1, "lastName": 1}
+                    ):
+                        nm = " ".join(x for x in [(pr.get("firstName") or "").strip(), (pr.get("middleName") or "").strip(), (pr.get("lastName") or "").strip()] if x).strip()
+                        if nm:
+                            if pr.get("uhid"):
+                                resolved_pmap[str(pr["uhid"]).strip()] = nm
+                            if pr.get("PatientId"):
+                                resolved_pmap[str(pr["PatientId"]).strip()] = nm
+                for r in audit_rows:
+                    u_k = str(r.get("uhid") or "").strip()
+                    if u_k in resolved_pmap and str(r.get("patient_name") or "").strip().lower() in ("", "patient", "general", "general patient", "-"):
+                        r["patient_name"] = resolved_pmap[u_k]
+
+            # Tag change flags for Amount Change vs Item Edited filtering
+            for r in audit_rows:
+                ov = str(r.get("old_value") or "").strip()
+                nv = str(r.get("new_value") or "").strip()
+                desc = str(r.get("description") or "").lower()
+                bt = str(r.get("bill_type") or "").lower()
+                is_amt = (
+                    (ov != nv and ov != "-" and nv != "-")
+                    or any(k in desc or k in ov.lower() or k in nv.lower() for k in ("fee", "amount", "rate", "total_fees", "refund", "return"))
+                )
+                is_item = (
+                    "pharmacy" in bt
+                    or "refund" in bt
+                    or "item" in desc
+                    or "qty" in desc
+                    or "doctor" in ov.lower()
+                    or "doctor" in desc
+                    or "admission" in bt
+                )
+                r["is_amount_change"] = bool(is_amt)
+                r["is_item_edited"] = bool(is_item)
         except Exception as e:
             raise e
             
