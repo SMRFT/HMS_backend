@@ -214,11 +214,11 @@ def get_daily_summary_data(client, from_date_str=None, to_date_str=None):
     # 4. Discharges in date range
     dis_docs = list(discharge_coll.find({
         "is_cancelled": {"$ne": True},
+        "status": {"$nin": ["Estimate", "estimate", "Cancelled", "cancelled"]},
         "$or": [
             {"bill_date": {"$gte": from_str, "$lte": to_str}},
             {"bill_date": {"$gte": start_utc, "$lte": end_utc}},
             {"bill_date": {"$gte": start_ist, "$lte": end_ist}},
-            {"lastmodified_date": {"$gte": start_utc, "$lte": end_utc}},
             {"created_date": {"$gte": start_utc, "$lte": end_utc}},
         ]
     }).sort("discharge_id", -1))
@@ -373,11 +373,13 @@ def patient_inquiry_view(request):
       Returns registered patients, admitted patients,
       and discharged patients summary and activity lists within from_date & to_date range.
     """
+    client = None
     try:
         search_query = request.GET.get('search', '').strip()
         uhid_param   = request.GET.get('uhid', '').strip()
         ip_param     = request.GET.get('ip_number', '').strip()
         mobile_param = request.GET.get('mobile', '').strip()
+        exact_param  = request.GET.get('exact', '').strip() == '1'
         from_date_param = request.GET.get('from_date', '').strip() or request.GET.get('date', '').strip()
         to_date_param   = request.GET.get('to_date', '').strip() or from_date_param
 
@@ -403,7 +405,7 @@ def patient_inquiry_view(request):
         patient = None
         matched_uhid = None
 
-        # ── 1. Search Patient by UHID / IP / Mobile in Django ORM and Mongo ──
+        # ── 1. Search Patient by UHID / IP / Mobile / Name in Django ORM and Mongo ──
         mobile_str = str(raw_query).strip()
         digits_only = re.sub(r'\D', '', mobile_str)
         ten_digit = digits_only
@@ -413,6 +415,84 @@ def patient_inquiry_view(request):
             ten_digit = digits_only[1:]
         elif len(digits_only) > 10:
             ten_digit = digits_only[-10:]
+
+        is_mobile_like = bool(mobile_param) or (len(digits_only) >= 7 and '/' not in raw_query and not raw_query.upper().startswith('S'))
+
+        # If searching by mobile or general search (not an exact selection), collect all matching patients first
+        if not exact_param and not uhid_param and not ip_param:
+            mongo_match_or = [
+                {"uhid": {"$regex": re.escape(raw_query), "$options": "i"}},
+                {"mobilePhone": {"$regex": re.escape(raw_query), "$options": "i"}},
+                {"home_phone": {"$regex": re.escape(raw_query), "$options": "i"}},
+            ]
+            if ten_digit:
+                mongo_match_or.extend([
+                    {"mobilePhone": {"$regex": re.escape(ten_digit), "$options": "i"}},
+                    {"home_phone": {"$regex": re.escape(ten_digit), "$options": "i"}},
+                ])
+            if not is_mobile_like:
+                name_tokens = [tok.strip() for tok in raw_query.split() if tok.strip()]
+                if len(name_tokens) >= 2:
+                    mongo_match_or.append({
+                        "$and": [
+                            {"$or": [
+                                {"firstName": {"$regex": re.escape(tok), "$options": "i"}},
+                                {"lastName": {"$regex": re.escape(tok), "$options": "i"}},
+                            ]}
+                            for tok in name_tokens
+                        ]
+                    })
+                else:
+                    mongo_match_or.extend([
+                        {"firstName": {"$regex": re.escape(raw_query), "$options": "i"}},
+                        {"lastName": {"$regex": re.escape(raw_query), "$options": "i"}},
+                    ])
+
+            matched_docs = list(patient_coll.find({"$or": mongo_match_or}).sort("created_date", -1).limit(100))
+            seen_m_uhids = set()
+            unique_docs = []
+            for pd in matched_docs:
+                u = pd.get("uhid")
+                if u and u not in seen_m_uhids:
+                    seen_m_uhids.add(u)
+                    unique_docs.append(pd)
+
+            if unique_docs and (is_mobile_like or len(unique_docs) > 1):
+                u_list = [d.get("uhid") for d in unique_docs if d.get("uhid")]
+                latest_adm_map = {}
+                for adm_d in admission_coll.find({"uhid": {"$in": u_list}, "is_cancelled": {"$ne": True}}).sort("admissionDateTime", -1):
+                    au = adm_d.get("uhid")
+                    if au and au not in latest_adm_map:
+                        latest_adm_map[au] = adm_d
+
+                matched_list = []
+                for pd in unique_docs:
+                    u = pd.get("uhid")
+                    full_name = f"{pd.get('salutation', '') or ''} {pd.get('firstName', '') or ''} {pd.get('lastName', '') or ''}".strip() or pd.get("name") or u
+                    adm_info = latest_adm_map.get(u)
+                    c_dt = pd.get("registration_date") or pd.get("created_date")
+                    matched_list.append({
+                        "uhid": u,
+                        "name": full_name,
+                        "age": pd.get("age"),
+                        "age_type": pd.get("age_type") or "Y",
+                        "gender": pd.get("gender") or "—",
+                        "mobilePhone": pd.get("mobilePhone") or pd.get("home_phone") or "—",
+                        "city": pd.get("city") or "—",
+                        "area": pd.get("area") or "",
+                        "customerType": pd.get("customer_type") or pd.get("customerType") or "General",
+                        "registeredDate": c_dt.isoformat() if isinstance(c_dt, (datetime, date)) else (str(c_dt) if c_dt else None),
+                        "latestIpNumber": adm_info.get("ipNumber") if adm_info else None,
+                        "isAdmitted": bool(adm_info and adm_info.get("is_admitted") and not adm_info.get("is_discharged")),
+                    })
+
+                return Response({
+                    "success": True,
+                    "is_match_list": True,
+                    "query": raw_query,
+                    "count": len(matched_list),
+                    "patients": matched_list,
+                }, status=status.HTTP_200_OK)
 
         phone_q = Q(mobilePhone__icontains=mobile_str)
         if ten_digit:
@@ -424,12 +504,19 @@ def patient_inquiry_view(request):
                 Q(mobilePhone=f"+91 {ten_digit}")
             )
 
+        name_q = Q(firstName__icontains=raw_query) | Q(lastName__icontains=raw_query)
+        name_tokens = [tok.strip() for tok in raw_query.split() if tok.strip()]
+        if len(name_tokens) >= 2:
+            multi_name_q = Q()
+            for tok in name_tokens:
+                multi_name_q &= (Q(firstName__icontains=tok) | Q(lastName__icontains=tok))
+            name_q |= multi_name_q
+
         patient = Patient.objects.filter(
             Q(uhid__iexact=raw_query) |
             Q(uhid__icontains=raw_query) |
             phone_q |
-            Q(firstName__icontains=raw_query) |
-            Q(lastName__icontains=raw_query)
+            name_q
         ).first()
 
         # Check if raw_query is an IP Number in Admission ORM
@@ -478,7 +565,7 @@ def patient_inquiry_view(request):
             }, status=status.HTTP_404_NOT_FOUND)
 
         uhid = patient.uhid if patient else matched_uhid
-        uhid_suffix = uhid.split('/')[-1] if '/' in uhid else uhid
+        exact_uhid_regex = re.compile(f"^{re.escape(str(uhid).strip())}$", re.IGNORECASE)
 
         # ── 2. Cache Doctor Profiles & Pharmacy Items ──
         doctor_cache = {}
@@ -499,7 +586,7 @@ def patient_inquiry_view(request):
 
         # ── 3. Admissions (IP History) ──
         admissions_qs = Admission.objects.filter(
-            Q(uhid__iexact=uhid) | Q(uhid__icontains=uhid_suffix)
+            Q(uhid__iexact=uhid)
         ).order_by('-admissionDateTime')
         
         admissions_list = []
@@ -572,13 +659,19 @@ def patient_inquiry_view(request):
 
         # ── 5. Investigation & Diagnostic Billing ──
         invest_or_clauses = [
-            {"uhid": {"$regex": re.escape(uhid), "$options": "i"}},
-            {"uhid": {"$regex": re.escape(uhid_suffix) + "$", "$options": "i"}}
+            {"uhid": exact_uhid_regex},
         ]
         for ip in patient_ip_numbers:
             invest_or_clauses.append({"ipNumber": ip})
 
-        invest_docs = list(invest_coll.find({"$or": invest_or_clauses}).sort("investBillDate", -1))
+        invest_docs = list(invest_coll.find({
+            "$and": [
+                {"$or": invest_or_clauses},
+                {"is_deleted": {"$ne": True}},
+                {"is_cancelled": {"$ne": True}},
+                {"paymentStatus": {"$nin": ["Cancelled", "cancelled", "CANCELLED"]}},
+            ]
+        }).sort("investBillDate", -1))
         invest_bills_list = []
         all_tests_master_list = []
         seen_invest_bills = set()
@@ -653,13 +746,19 @@ def patient_inquiry_view(request):
 
         # ── 6. Pharmacy Billing History ──
         pharm_or_clauses = [
-            {"uhid": {"$regex": re.escape(uhid), "$options": "i"}},
-            {"uhid": {"$regex": re.escape(uhid_suffix) + "$", "$options": "i"}}
+            {"uhid": exact_uhid_regex},
         ]
         for ip in patient_ip_numbers:
             pharm_or_clauses.append({"inpatient_number": ip})
 
-        pharm_docs = list(pharmacy_coll.find({"$or": pharm_or_clauses}).sort("created_date", -1))
+        pharm_docs = list(pharmacy_coll.find({
+            "$and": [
+                {"$or": pharm_or_clauses},
+                {"is_deleted": {"$ne": True}},
+                {"is_cancelled": {"$ne": True}},
+                {"billing_status": {"$nin": ["Cancelled", "cancelled", "Estimate", "estimate", "Deleted", "deleted"]}},
+            ]
+        }).sort("created_date", -1))
         pharm_bills_list = []
         all_medicines_master_list = []
         seen_pharm_bills = set()
@@ -678,6 +777,8 @@ def patient_inquiry_view(request):
             raw_meds = pb.get("medicine_particulars") or pb.get("medicines") or pb.get("items") or []
             medicines = []
             for med in raw_meds:
+                if not isinstance(med, dict) or med.get("is_deleted") or med.get("deleted_is"):
+                    continue
                 item_id = med.get("item_id")
                 med_name = (
                     med.get("item_name") or
@@ -816,3 +917,6 @@ def patient_inquiry_view(request):
             "success": False,
             "error": str(e)
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        if client:
+            client.close()
