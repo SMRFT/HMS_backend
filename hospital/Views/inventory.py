@@ -1366,6 +1366,27 @@ def grn_view(request, pk=None):
                 created_date=timezone.now(),
                 is_active=True,
             )
+            v_name = payload.get("vendor_name")
+            if not v_name and payload.get("vendor_id"):
+                try:
+                    _, db = get_hms_db()
+                    v_doc = db["hospital_vendor"].find_one(
+                        {"vendor_id": {"$in": [payload.get("vendor_id"), str(payload.get("vendor_id"))]}},
+                        {"name": 1}
+                    )
+                    if v_doc:
+                        v_name = v_doc.get("name")
+                except Exception:
+                    pass
+            if v_name:
+                try:
+                    _, db = get_hms_db()
+                    db["hospital_grn"].update_one(
+                        {"draft_number": saved.draft_number},
+                        {"$set": {"vendor_name": v_name}}
+                    )
+                except Exception:
+                    pass
             return Response({"success": True, "data": _enrich_grn_items([GRNSerializer(saved).data])[0]}, status=201)
  
         logger.error("GRN POST errors: %s", serializer.errors)
@@ -1484,6 +1505,27 @@ def grn_view(request, pk=None):
 
         now_ts = timezone.now()
         client, hms_db = get_hms_db()
+
+        # Ensure vendor_name is persisted on MongoDB document
+        v_name = incoming.get("vendor_name")
+        if not v_name and incoming.get("vendor_id") and hms_db is not None:
+            try:
+                v_doc = hms_db["hospital_vendor"].find_one(
+                    {"vendor_id": {"$in": [incoming.get("vendor_id"), str(incoming.get("vendor_id"))]}},
+                    {"name": 1}
+                )
+                if v_doc:
+                    v_name = v_doc.get("name")
+            except Exception:
+                pass
+        if v_name and hms_db is not None:
+            try:
+                hms_db["hospital_grn"].update_one(
+                    {"draft_number": saved.draft_number},
+                    {"$set": {"vendor_name": v_name}}
+                )
+            except Exception:
+                pass
 
         if going_verified:
             # Stock is NOT added on verification. Only status and verified audit info updated.
@@ -2441,6 +2483,7 @@ def pharmacy_item_purchase_history(request):
             query,
             {
                 "grn_number": 1,
+                "draft_number": 1,
                 "date": 1,
                 "vendor_id": 1,
                 "vendor_name": 1,
@@ -2525,31 +2568,97 @@ def pharmacy_item_purchase_history(request):
                 cur_id = itm.get("item_id")
                 if cur_id in id_list or str(cur_id) in [str(x) for x in id_list]:
                     batch_no = str(itm.get("batch") or itm.get("batch_number") or itm.get("batch_no") or "—").strip()
-                    grn_no = str(g.get("grn_number") or g.get("invoice_no") or "—").strip()
+                    grn_no = str(g.get("grn_number") or g.get("draft_number") or g.get("invoice_no") or "—").strip()
                     seen_grn_batches.add((grn_no, batch_no))
 
                     exp = itm.get("expiry")
                     if not exp and (itm.get("expiry_year") or itm.get("expiry_month")):
                         exp = f"{itm.get('expiry_year', '')}/{itm.get('expiry_month', '')}"
 
-                    p_rate = itm.get("packing_price") or itm.get("purchase_cost") or itm.get("unit_price") or itm.get("rate") or "0"
-                    mrp = itm.get("mrp") or itm.get("MRP") or "0"
-                    p_cost = itm.get("purchase_cost") or itm.get("purchase_cost_display") or itm.get("packing_price") or p_rate
+                    # Packing & quantities
+                    packing_raw = itm.get("packing") or itm.get("pack_size") or "1"
+                    try:
+                        packing_num = float(packing_raw)
+                        if packing_num <= 0:
+                            packing_num = 1.0
+                    except (ValueError, TypeError):
+                        packing_num = 1.0
+
+                    unit_val = str(itm.get("unit") or itm.get("pack_unit") or "")
+                    qty_val = str(itm.get("quantity") or itm.get("qty") or "0")
+                    free_val = str(itm.get("free") if itm.get("free") is not None else "0")
+
+                    # Price calculations
+                    pack_price_raw = itm.get("packing_price") or itm.get("pack_price")
+                    unit_price_raw = itm.get("unit_price") or itm.get("rate")
+
+                    if not unit_price_raw and pack_price_raw:
+                        try:
+                            unit_price_raw = float(pack_price_raw) / packing_num
+                        except (ValueError, TypeError):
+                            unit_price_raw = pack_price_raw
+
+                    if not pack_price_raw and unit_price_raw:
+                        try:
+                            pack_price_raw = float(unit_price_raw) * packing_num
+                        except (ValueError, TypeError):
+                            pack_price_raw = unit_price_raw
+
+                    unit_mrp_raw = itm.get("mrp") or itm.get("unit_mrp") or itm.get("MRP") or itm.get("retail_price") or itm.get("max_retail_price")
+                    pack_mrp_raw = itm.get("pack_mrp") or itm.get("max_packing_mrp") or itm.get("packing_mrp")
+
+                    if not unit_mrp_raw and pack_mrp_raw:
+                        try:
+                            unit_mrp_raw = float(pack_mrp_raw) / packing_num
+                        except (ValueError, TypeError):
+                            unit_mrp_raw = pack_mrp_raw
+
+                    if not pack_mrp_raw and unit_mrp_raw:
+                        try:
+                            pack_mrp_raw = float(unit_mrp_raw) * packing_num
+                        except (ValueError, TypeError):
+                            pack_mrp_raw = unit_mrp_raw
+
+                    unit_cost_raw = itm.get("purchase_cost_display") or itm.get("unit_cost")
+                    tot_cost_raw = itm.get("purchase_cost") or itm.get("total_purchase_cost")
+
+                    if not unit_cost_raw:
+                        if tot_cost_raw:
+                            try:
+                                q_num = float(qty_val)
+                                if q_num > 0:
+                                    unit_cost_raw = float(tot_cost_raw) / q_num
+                                else:
+                                    unit_cost_raw = tot_cost_raw
+                            except (ValueError, TypeError):
+                                unit_cost_raw = tot_cost_raw
+                        else:
+                            unit_cost_raw = unit_price_raw
+
+                    if not tot_cost_raw:
+                        if unit_cost_raw:
+                            try:
+                                q_num = float(qty_val)
+                                tot_cost_raw = float(unit_cost_raw) * (q_num if q_num > 0 else 1)
+                            except (ValueError, TypeError):
+                                tot_cost_raw = unit_cost_raw
 
                     cst_val = itm.get("cst_amt") or itm.get("cgst_amt") or itm.get("CGST_Amt") or "0.00"
                     tps_val = itm.get("tps_amt") or itm.get("sgst_amt") or itm.get("SGST_Amt") or "0.00"
                     selling_val = itm.get("selling_price") or itm.get("selling_rate") or itm.get("sellingratrcal") or ""
                     margin_val = itm.get("margin") or ""
 
-                    p_rate_fmt = _safe_fmt(p_rate)
-                    mrp_fmt = _safe_fmt(mrp)
-                    p_cost_fmt = _safe_fmt(p_cost)
+                    p_rate_fmt = _safe_fmt(unit_price_raw)
+                    packing_price_fmt = _safe_fmt(pack_price_raw)
+                    mrp_fmt = _safe_fmt(unit_mrp_raw)
+                    pack_mrp_fmt = _safe_fmt(pack_mrp_raw)
+                    p_cost_fmt = _safe_fmt(unit_cost_raw)
+                    tot_cost_fmt = _safe_fmt(tot_cost_raw)
                     cst_fmt = _safe_fmt(cst_val)
                     tps_fmt = _safe_fmt(tps_val)
                     selling_fmt = _safe_fmt(selling_val, fallback="") if selling_val else ""
                     margin_fmt = _safe_fmt(margin_val, fallback="") if margin_val else ""
 
-                    free_val = str(itm.get("free") if itm.get("free") is not None else "0")
                     p_cst_val = str(itm.get("p_cst") or itm.get("purchase_cst") or itm.get("cgst_percent") or itm.get("CGST_Percentage") or "0")
                     p_tps_val = str(itm.get("p_tps") or itm.get("purchase_tax_rate") or itm.get("purchase_tps") or itm.get("sgst_percent") or itm.get("SGST_Percentage") or "0")
                     try:
@@ -2572,26 +2681,31 @@ def pharmacy_item_purchase_history(request):
 
                     all_records.append({
                         "ref": grn_no,
+                        "draft_no": g.get("draft_number") or "",
+                        "invoice_no": str(g.get("invoice_no") or "").strip(),
                         "p_date": p_date_str,
                         "p_date_sort": p_date_sort,
                         "supplier_id": str(vid or ""),
                         "supplier": vname,
-                        "unit": str(itm.get("unit") or itm.get("pack_unit") or "1"),
-                        "quantity": str(itm.get("quantity") or itm.get("qty") or "0"),
+                        "unit": unit_val,
+                        "quantity": qty_val,
                         "batch": batch_no,
                         "p_rate": p_rate_fmt,
+                        "packing_price": packing_price_fmt,
                         "mrp": mrp_fmt,
+                        "pack_mrp": pack_mrp_fmt,
+                        "p_cost": p_cost_fmt,
+                        "total_purchase_cost": tot_cost_fmt,
                         "inv_date": inv_date_str,
                         "order_number": g.get("po_number") or g.get("order_number") or "",
                         "type": type_val,
                         "expiry": exp or "—",
-                        "packing": str(itm.get("packing") or itm.get("pack_size") or "1"),
+                        "packing": str(packing_raw),
                         "free": free_val,
                         "p_cst": p_cst_val,
                         "p_tps": p_tps_val,
                         "tax_percent": tax_disp,
                         "total_tax": tax_disp,
-                        "p_cost": p_cost_fmt,
                         "cst": cst_fmt,
                         "tps": tps_fmt,
                         "sellingratrcal": selling_fmt,
@@ -2672,18 +2786,55 @@ def pharmacy_item_purchase_history(request):
                     else:
                         exp_str = str(exp_date)[:7]
 
-                p_rate = stk.get("packing_price") or stk.get("purchase_cost") or stk.get("purchase_price") or stk.get("purchase_rate") or stk.get("rate") or stk.get("cost_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
-                mrp = stk.get("mrp") or stk.get("MRP") or stk.get("max_retail_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
-                p_cost = stk.get("purchase_cost") or stk.get("p_cost") or stk.get("purchase_price") or stk.get("packing_price") or stk.get("cost_price") or p_rate
+                packing_raw = stk.get("packing") or stk.get("pack_size") or "1"
+                try:
+                    packing_num = float(packing_raw)
+                    if packing_num <= 0:
+                        packing_num = 1.0
+                except (ValueError, TypeError):
+                    packing_num = 1.0
+
+                unit_val = str(stk.get("unit") or stk.get("pack_unit") or "")
+                qty_val = str(stk.get("total_stock") or stk.get("quantity") or stk.get("stock") or "0")
+                free_val = str(stk.get("free") or stk.get("free_quantity") or "0")
+
+                unit_price_raw = stk.get("unit_price") or stk.get("rate") or stk.get("purchase_price") or stk.get("purchase_rate") or stk.get("cost_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
+                pack_price_raw = stk.get("packing_price") or stk.get("pack_price")
+
+                if not unit_price_raw and pack_price_raw:
+                    try:
+                        unit_price_raw = float(pack_price_raw) / packing_num
+                    except (ValueError, TypeError):
+                        unit_price_raw = pack_price_raw
+
+                if not pack_price_raw and unit_price_raw:
+                    try:
+                        pack_price_raw = float(unit_price_raw) * packing_num
+                    except (ValueError, TypeError):
+                        pack_price_raw = unit_price_raw
+
+                unit_mrp_raw = stk.get("mrp") or stk.get("MRP") or stk.get("max_retail_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
+                pack_mrp_raw = stk.get("pack_mrp") or stk.get("max_packing_mrp")
+                if not pack_mrp_raw and unit_mrp_raw:
+                    try:
+                        pack_mrp_raw = float(unit_mrp_raw) * packing_num
+                    except (ValueError, TypeError):
+                        pack_mrp_raw = unit_mrp_raw
+
+                unit_cost_raw = stk.get("purchase_cost_display") or stk.get("p_cost") or stk.get("purchase_cost") or unit_price_raw
+                tot_cost_raw = stk.get("total_purchase_cost") or stk.get("purchase_cost")
 
                 cst_val = stk.get("CGST_Amt") or stk.get("cgst_amt") or stk.get("cgst_amount") or "0.00"
                 tps_val = stk.get("SGST_Amt") or stk.get("sgst_amt") or stk.get("sgst_amount") or "0.00"
                 selling_val = stk.get("Selling_Price") or stk.get("selling_price") or stk.get("selling_rate") or stk.get("sellingratrcal") or ""
                 margin_val = stk.get("margin") or ""
 
-                p_rate_fmt = _safe_fmt(p_rate)
-                mrp_fmt = _safe_fmt(mrp)
-                p_cost_fmt = _safe_fmt(p_cost)
+                p_rate_fmt = _safe_fmt(unit_price_raw)
+                packing_price_fmt = _safe_fmt(pack_price_raw)
+                mrp_fmt = _safe_fmt(unit_mrp_raw)
+                pack_mrp_fmt = _safe_fmt(pack_mrp_raw)
+                p_cost_fmt = _safe_fmt(unit_cost_raw)
+                tot_cost_fmt = _safe_fmt(tot_cost_raw)
                 cst_fmt = _safe_fmt(cst_val)
                 tps_fmt = _safe_fmt(tps_val)
                 selling_fmt = _safe_fmt(selling_val, fallback="") if selling_val else ""
@@ -2713,26 +2864,31 @@ def pharmacy_item_purchase_history(request):
 
                 all_records.append({
                     "ref": stk_grn,
+                    "draft_no": (grn_match.get("draft_number") if grn_match else "") or "",
+                    "invoice_no": str(stk.get("invoice_no") or (grn_match.get("invoice_no") if grn_match else "") or "").strip(),
                     "p_date": p_date_str,
                     "p_date_sort": p_date_sort,
                     "supplier_id": str(vid or ""),
                     "supplier": vname,
-                    "unit": str(stk.get("unit") or stk.get("pack_unit") or "1"),
-                    "quantity": str(stk.get("total_stock") or stk.get("quantity") or stk.get("stock") or "0"),
+                    "unit": unit_val,
+                    "quantity": qty_val,
                     "batch": stk_batch,
                     "p_rate": p_rate_fmt,
+                    "packing_price": packing_price_fmt,
                     "mrp": mrp_fmt,
+                    "pack_mrp": pack_mrp_fmt,
+                    "p_cost": p_cost_fmt,
+                    "total_purchase_cost": tot_cost_fmt,
                     "inv_date": str(stk.get("invoice_date") or stk.get("inv_date") or ""),
                     "order_number": str(stk.get("po_number") or stk.get("order_number") or ""),
                     "type": type_val,
                     "expiry": exp_str,
-                    "packing": str(stk.get("packing") or stk.get("pack_size") or "1"),
-                    "free": str(stk.get("free") or stk.get("free_quantity") or "0"),
+                    "packing": str(packing_raw),
+                    "free": free_val,
                     "p_cst": p_cst_val,
                     "p_tps": p_tps_val,
                     "tax_percent": tax_disp,
                     "total_tax": tax_disp,
-                    "p_cost": p_cost_fmt,
                     "cst": cst_fmt,
                     "tps": tps_fmt,
                     "sellingratrcal": selling_fmt,
