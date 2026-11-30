@@ -1406,7 +1406,7 @@ def doctor_wise_op_collection_api(request):
 
         q = {
             "billed_date": {"$gte": f_dt_utc, "$lte": t_dt_utc},
-            "bill_type": 5,
+            "bill_type": {"$in": [5, 19]},
             "is_active": {"$ne": False},
             "is_cancelled": {"$ne": True},
         }
