@@ -716,19 +716,51 @@ def miscellaneous_payment_api(request):
                     "narration": narration
                 })
 
-            # Ingest Sales Returns as Payments (counter cash refund)
-            sr_q = {"$or": [
+            # Ingest Sales Returns & Refunds as Payments (counter cash refund)
+            f_iso = f_d.strftime("%Y-%m-%d")
+            t_iso_end = t_d.strftime("%Y-%m-%d") + "T23:59:59.999Z"
+            t_space_end = t_d.strftime("%Y-%m-%d") + " 23:59:59"
+            sr_date_or = [
                 {"created_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
                 {"return_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
                 {"return_bill_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
                 {"paid_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
-                {"refund_datetime": {"$gte": f_dt_utc, "$lte": t_dt_utc}}
-            ]}
+                {"refund_datetime": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                {"return_date": {"$gte": f_iso, "$lte": t_iso_end}},
+                {"created_date": {"$gte": f_iso, "$lte": t_iso_end}},
+                {"return_bill_date": {"$gte": f_iso, "$lte": t_space_end}},
+            ]
+            sr_q = {"$or": sr_date_or}
             if outlet_code and str(outlet_code).lower() != "all":
-                sr_q["outlet_code"] = outlet_code
-                
+                sr_q = {"$and": [{"$or": sr_date_or}, {"outlet_code": outlet_code}]}
+
             sr_docs = list(db["hospital_salesreturn"].find(sr_q))
-            sr_uhids = [str(s.get("uhid") or "").strip() for s in sr_docs if s.get("uhid")]
+
+            ir_date_or = [
+                {"refundBillDate": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                {"paid_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                {"created_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+            ]
+            ir_q = {"is_active": {"$ne": False}, "$or": ir_date_or}
+            if outlet_code and str(outlet_code).lower() != "all":
+                ir_q["outlet_code"] = outlet_code
+            ir_docs = list(db["hospital_investrefund"].find(ir_q))
+
+            op_ref_or = [
+                {"refund_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                {"paid_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                {"created_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+            ]
+            op_ref_q = {"$or": op_ref_or}
+            if outlet_code and str(outlet_code).lower() != "all":
+                op_ref_q["outlet_code"] = outlet_code
+            op_ref_docs = list(db["hospital_refund"].find(op_ref_q))
+
+            sr_uhids = list({
+                str(s.get("uhid") or "").strip()
+                for s in (sr_docs + ir_docs + op_ref_docs)
+                if s.get("uhid")
+            })
             patient_map = {}
             if sr_uhids:
                 try:
@@ -797,6 +829,80 @@ def miscellaneous_payment_api(request):
                     "items_count": items_cnt,
                     "payment_mode": pay_mode,
                     "status": sr_status,
+                })
+
+            # Ingest Investigation Refunds & OP Refunds
+            for ir in ir_docs:
+                ir_amt = clean_num(ir.get("refund_finalPrice") or ir.get("refund_amount") or ir.get("amount"))
+                if ir_amt <= 0:
+                    continue
+                ir_dt = ir.get("refundBillDate") or ir.get("paid_date") or ir.get("created_date")
+                dt_str = format_ist_datetime(ir_dt) if ir_dt else ""
+                d_only = format_ist_date(ir_dt) if ir_dt else ""
+                t_only = format_ist_time(ir_dt) if ir_dt else ""
+                u_val = str(ir.get("uhid") or "").strip()
+                p_name = patient_map.get(u_val) or (f"Patient ({u_val})" if u_val else "Walk-in Patient")
+                c_id = str(ir.get("CashierID") or ir.get("created_by") or "")
+                c_name = cashier_map.get(c_id, c_id)
+                app_id = str(ir.get("approved_by") or ir.get("lastmodified_by") or "").strip()
+                app_name = cashier_map.get(app_id, app_id) or "-"
+                orig_bno = str(ir.get("investBillNo") or "")
+                vouchers.append({
+                    "voucher_no": str(ir.get("refundBillNo") or orig_bno or str(ir.get("_id"))[-8:]),
+                    "date": dt_str,
+                    "voucher_date": d_only or (dt_str.split(" ")[0] if " " in dt_str else dt_str),
+                    "voucher_time": t_only or (dt_str.split(" ", 1)[1] if " " in dt_str else ""),
+                    "voucher_type": "Sales Return",
+                    "account_head": "Investigation Refund",
+                    "paid_to_or_received_from": p_name,
+                    "amount": ir_amt,
+                    "cashier_id": c_id,
+                    "cashier_name": c_name,
+                    "narration": ir.get("refundRemarks") or ir.get("remarks") or (f"Investigation Refund for Bill {orig_bno}" if orig_bno else "Investigation Refund"),
+                    "is_sales_return": True,
+                    "original_bill_no": orig_bno,
+                    "uhid": u_val or "-",
+                    "requested_by": c_name or "-",
+                    "approved_by": app_name,
+                    "items_count": len(ir.get("item") or []) or 1,
+                    "payment_mode": "Cash",
+                    "status": str(ir.get("paymentStatus") or "Paid").strip(),
+                })
+
+            for op_r in op_ref_docs:
+                op_amt = clean_num(op_r.get("refund_amount") or op_r.get("amount"))
+                if op_amt <= 0:
+                    continue
+                op_dt = op_r.get("refund_date") or op_r.get("paid_date") or op_r.get("created_date")
+                dt_str = format_ist_datetime(op_dt) if op_dt else ""
+                d_only = format_ist_date(op_dt) if op_dt else ""
+                t_only = format_ist_time(op_dt) if op_dt else ""
+                u_val = str(op_r.get("uhid") or "").strip()
+                p_name = patient_map.get(u_val) or (f"Patient ({u_val})" if u_val else "Walk-in Patient")
+                c_id = str(op_r.get("CashierID") or op_r.get("created_by") or "")
+                c_name = cashier_map.get(c_id, c_id)
+                orig_bno = str(op_r.get("bill_no") or "")
+                pm = (op_r.get("payment_details") or {}).get("method") if isinstance(op_r.get("payment_details"), dict) else "Cash"
+                vouchers.append({
+                    "voucher_no": str(op_r.get("refund_bill_no") or orig_bno or str(op_r.get("_id"))[-8:]),
+                    "date": dt_str,
+                    "voucher_date": d_only or (dt_str.split(" ")[0] if " " in dt_str else dt_str),
+                    "voucher_time": t_only or (dt_str.split(" ", 1)[1] if " " in dt_str else ""),
+                    "voucher_type": "Sales Return",
+                    "account_head": "OP Refund",
+                    "paid_to_or_received_from": p_name,
+                    "amount": op_amt,
+                    "cashier_id": c_id,
+                    "cashier_name": c_name,
+                    "narration": op_r.get("remarks") or (f"OP Refund for Bill {orig_bno}" if orig_bno else "OP Refund"),
+                    "is_sales_return": True,
+                    "original_bill_no": orig_bno,
+                    "uhid": u_val or "-",
+                    "requested_by": c_name or "-",
+                    "approved_by": "-",
+                    "items_count": 1,
+                    "payment_mode": str(pm or "Cash"),
+                    "status": str(op_r.get("status") or op_r.get("paymentStatus") or "Paid").strip(),
                 })
                 
             # Sort vouchers naturally by date and voucher_no

@@ -1350,6 +1350,54 @@ def bill_cancel_report(request):
             {"ipNumber": 1, "uhid": 1, "admissionDateTime": 1, "created_date": 1, "lastmodified_date": 1, "is_cancelled": 1, "created_by": 1, "lastmodified_by": 1, "remarks": 1, "mlc_remarks": 1, "advance_payments": 1}
         ))
         
+        # 2b. Fetch Investigation Refunds, OP Refunds, IP Advance Refunds, Cancelled Invest & Pharmacy Bills
+        utc_filter = {}
+        if f_dt or t_dt:
+            if f_dt:
+                utc_filter["$gte"] = datetime.combine(f_dt, datetime.min.time()) - timedelta(hours=5, minutes=30)
+            if t_dt:
+                utc_filter["$lte"] = datetime.combine(t_dt, datetime.max.time()) - timedelta(hours=5, minutes=30)
+
+        q_ir = {"is_active": {"$ne": False}}
+        if utc_filter:
+            q_ir["$or"] = [{"refundBillDate": utc_filter}, {"paid_date": utc_filter}, {"created_date": utc_filter}]
+        invest_refunds = list(db["hospital_investrefund"].find(
+            q_ir,
+            {"refundBillNo": 1, "investBillNo": 1, "uhid": 1, "refundBillDate": 1, "investBillDate": 1, "created_date": 1, "refund_finalPrice": 1, "refund_amount": 1, "amount": 1, "billTypeNo": 1, "created_by": 1, "approved_by": 1, "lastmodified_by": 1, "refundRemarks": 1, "remarks": 1, "paymentStatus": 1}
+        ))
+
+        q_op_ref = {}
+        if utc_filter:
+            q_op_ref["$or"] = [{"refund_date": utc_filter}, {"paid_date": utc_filter}, {"created_date": utc_filter}]
+        op_refunds = list(db["hospital_refund"].find(
+            q_op_ref,
+            {"refund_bill_no": 1, "bill_no": 1, "uhid": 1, "refund_date": 1, "paid_date": 1, "created_date": 1, "refund_amount": 1, "amount": 1, "created_by": 1, "CashierID": 1, "lastmodified_by": 1, "remarks": 1, "status": 1}
+        ))
+
+        q_adv_ref = {}
+        if utc_filter:
+            q_adv_ref["$or"] = [{"refund_date": utc_filter}, {"created_date": utc_filter}]
+        adv_refunds = list(db["hospital_ipadvance_refund"].find(
+            q_adv_ref,
+            {"refund_bill_no": 1, "bill_no": 1, "uhid": 1, "refund_date": 1, "created_date": 1, "refund_amount": 1, "advance_amount": 1, "created_by": 1, "remarks": 1, "status": 1}
+        ))
+
+        q_inv_canc = {"$or": [{"status": "Cancelled"}, {"billing_status": "Cancelled"}, {"is_cancelled": True}]}
+        if utc_filter:
+            q_inv_canc = {"$and": [q_inv_canc, {"$or": [{"cancelled_date": utc_filter}, {"investBillDate": utc_filter}, {"created_date": utc_filter}]}]}
+        inv_cancelled = list(db["hospital_investbilling"].find(
+            q_inv_canc,
+            {"investBillNo": 1, "bill_no": 1, "uhid": 1, "firstName": 1, "lastName": 1, "investBillDate": 1, "cancelled_date": 1, "created_date": 1, "finalPrice": 1, "total": 1, "created_by": 1, "cancelled_by": 1, "lastmodified_by": 1, "cancellation_reason": 1, "remarks": 1}
+        ))
+
+        q_ph_canc = {"$or": [{"billing_status": "Cancelled"}, {"status": "Cancelled"}, {"is_cancelled": True}]}
+        if utc_filter:
+            q_ph_canc = {"$and": [q_ph_canc, {"$or": [{"cancelled_date": utc_filter}, {"bill_date": utc_filter}, {"created_date": utc_filter}]}]}
+        ph_cancelled = list(db["hospital_pharmacybilling"].find(
+            q_ph_canc,
+            {"bill_no": 1, "estimate_no": 1, "uhid": 1, "patientname": 1, "patient_name": 1, "bill_date": 1, "cancelled_date": 1, "created_date": 1, "total_amount": 1, "net_amount": 1, "created_by": 1, "cancelled_by": 1, "deleted_by": 1, "cancel_reason": 1, "edit_reason": 1}
+        ))
+
         # 3. Gather all unique UHIDs
         uhids = []
         for b in discharge_bills:
@@ -1358,6 +1406,10 @@ def bill_cancel_report(request):
         for a in admissions:
             uhid = a.get("uhid")
             if uhid: uhids.append(uhid)
+        for col_docs in (invest_refunds, op_refunds, adv_refunds, inv_cancelled, ph_cancelled):
+            for d in col_docs:
+                uhid = d.get("uhid")
+                if uhid: uhids.append(uhid)
             
         uhids = list(set(uhids))
         
@@ -1451,6 +1503,116 @@ def bill_cancel_report(request):
                         "remarks": pay.get("remarks") or pay.get("disc_reason") or "",
                         "status": "Cancelled"
                     })
+
+        # C. Investigation Refunds
+        for ir in invest_refunds:
+            uhid = ir.get("uhid") or ""
+            p = patient_map.get(uhid, {})
+            b_dt = ir.get("investBillDate") or ir.get("refundBillDate") or ir.get("created_date")
+            c_dt = ir.get("refundBillDate") or ir.get("created_date")
+            results.append({
+                "bill_no": ir.get("refundBillNo") or ir.get("investBillNo") or "N/A",
+                "uhid": uhid,
+                "patient_name": f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or "Unknown",
+                "age": p.get("age"),
+                "gender": p.get("gender"),
+                "bill_type": f"Investigation Refund ({ir.get('billTypeNo') or 'Lab'})",
+                "bill_date": _format_dt(b_dt),
+                "cancelled_date": _format_dt(c_dt),
+                "net_amount": _to_float(ir.get("refund_finalPrice") or ir.get("refund_amount") or ir.get("amount")),
+                "created_by": ir.get("created_by") or "",
+                "cancelled_by": ir.get("approved_by") or ir.get("lastmodified_by") or ir.get("created_by") or "",
+                "remarks": ir.get("refundRemarks") or ir.get("remarks") or f"Refund for Bill {ir.get('investBillNo') or ''}",
+                "status": "Refunded"
+            })
+
+        # D. OP Consultation / Registration Refunds
+        for op_r in op_refunds:
+            uhid = op_r.get("uhid") or ""
+            p = patient_map.get(uhid, {})
+            b_dt = op_r.get("refund_date") or op_r.get("created_date")
+            c_dt = op_r.get("paid_date") or b_dt
+            results.append({
+                "bill_no": op_r.get("refund_bill_no") or op_r.get("bill_no") or "N/A",
+                "uhid": uhid,
+                "patient_name": f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or "Unknown",
+                "age": p.get("age"),
+                "gender": p.get("gender"),
+                "bill_type": "OP Refund",
+                "bill_date": _format_dt(b_dt),
+                "cancelled_date": _format_dt(c_dt),
+                "net_amount": _to_float(op_r.get("refund_amount") or op_r.get("amount")),
+                "created_by": op_r.get("created_by") or "",
+                "cancelled_by": op_r.get("CashierID") or op_r.get("lastmodified_by") or op_r.get("created_by") or "",
+                "remarks": op_r.get("remarks") or f"Refund for Bill {op_r.get('bill_no') or ''}",
+                "status": "Refunded"
+            })
+
+        # E. IP Advance Refunds
+        for ar in adv_refunds:
+            uhid = ar.get("uhid") or ""
+            p = patient_map.get(uhid, {})
+            c_dt = ar.get("refund_date") or ar.get("created_date")
+            results.append({
+                "bill_no": ar.get("refund_bill_no") or ar.get("bill_no") or "N/A",
+                "uhid": uhid,
+                "patient_name": f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or "Unknown",
+                "age": p.get("age"),
+                "gender": p.get("gender"),
+                "bill_type": "IP Advance Refund",
+                "bill_date": _format_dt(c_dt),
+                "cancelled_date": _format_dt(c_dt),
+                "net_amount": _to_float(ar.get("refund_amount") or ar.get("advance_amount")),
+                "created_by": ar.get("created_by") or "",
+                "cancelled_by": ar.get("created_by") or "",
+                "remarks": ar.get("remarks") or "IP Advance Refund",
+                "status": "Refunded"
+            })
+
+        # F. Cancelled Investigation & Pharmacy Bills
+        for inv_c in inv_cancelled:
+            uhid = inv_c.get("uhid") or ""
+            p = patient_map.get(uhid, {})
+            b_dt = inv_c.get("investBillDate") or inv_c.get("created_date")
+            c_dt = inv_c.get("cancelled_date") or inv_c.get("lastmodified_date") or b_dt
+            pname = f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or f"{inv_c.get('firstName', '')} {inv_c.get('lastName', '')}".strip() or "Unknown"
+            results.append({
+                "bill_no": inv_c.get("investBillNo") or inv_c.get("bill_no") or "N/A",
+                "uhid": uhid,
+                "patient_name": pname,
+                "age": p.get("age"),
+                "gender": p.get("gender"),
+                "bill_type": "Investigation",
+                "bill_date": _format_dt(b_dt),
+                "cancelled_date": _format_dt(c_dt),
+                "net_amount": _to_float(inv_c.get("finalPrice") or inv_c.get("total")),
+                "created_by": inv_c.get("created_by") or "",
+                "cancelled_by": inv_c.get("cancelled_by") or inv_c.get("lastmodified_by") or inv_c.get("created_by") or "",
+                "remarks": inv_c.get("cancellation_reason") or inv_c.get("remarks") or "Investigation Cancelled",
+                "status": "Cancelled"
+            })
+
+        for ph_c in ph_cancelled:
+            uhid = ph_c.get("uhid") or ""
+            p = patient_map.get(uhid, {})
+            b_dt = ph_c.get("bill_date") or ph_c.get("created_date")
+            c_dt = ph_c.get("cancelled_date") or b_dt
+            pname = ph_c.get("patientname") or ph_c.get("patient_name") or f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or "Unknown"
+            results.append({
+                "bill_no": ph_c.get("bill_no") or ph_c.get("estimate_no") or "N/A",
+                "uhid": uhid,
+                "patient_name": pname,
+                "age": p.get("age"),
+                "gender": p.get("gender"),
+                "bill_type": "Pharmacy",
+                "bill_date": _format_dt(b_dt),
+                "cancelled_date": _format_dt(c_dt),
+                "net_amount": _to_float(ph_c.get("total_amount") or ph_c.get("net_amount")),
+                "created_by": ph_c.get("created_by") or "",
+                "cancelled_by": ph_c.get("cancelled_by") or ph_c.get("deleted_by") or ph_c.get("created_by") or "",
+                "remarks": ph_c.get("cancel_reason") or ph_c.get("edit_reason") or "Cancelled Pharmacy Bill",
+                "status": "Cancelled"
+            })
                     
         client.close()
         
@@ -2657,6 +2819,99 @@ def miscellaneous_payment_report(request):
                 "cashier_name": cashier_map.get(str(r.CashierID), r.CashierID or ""),
                 "description": desc_str,
             })
+
+        # Also include Sales Returns, Investigation Refunds, OP Refunds, and IP Advance Refunds as Payments
+        include_refunds = (not receipt_type_f or receipt_type_f.lower() in ("all", "payment"))
+        if include_refunds:
+            client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
+            try:
+                hms_db = client["HMS"]
+                f_date_obj = _parse_date(from_f) if from_f else None
+                t_date_obj = _parse_date(to_f) if to_f else None
+                utc_rng = {}
+                if f_date_obj:
+                    utc_rng["$gte"] = datetime.combine(f_date_obj, datetime.min.time()) - timedelta(hours=5, minutes=30)
+                if t_date_obj:
+                    utc_rng["$lte"] = datetime.combine(t_date_obj, datetime.max.time()) - timedelta(hours=5, minutes=30)
+
+                def _match_head(head_name):
+                    return not account_head_f or account_head_f.lower() == "all" or account_head_f.lower() == head_name.lower()
+
+                # 1. Pharmacy Sales Return
+                if _match_head("Sales Return"):
+                    sr_q = {}
+                    if utc_rng:
+                        f_iso = f_date_obj.strftime("%Y-%m-%d") if f_date_obj else "1900-01-01"
+                        t_iso = (t_date_obj.strftime("%Y-%m-%d") + "T23:59:59.999Z") if t_date_obj else "2999-12-31T23:59:59.999Z"
+                        sr_q["$or"] = [
+                            {"return_bill_date": utc_rng}, {"return_date": utc_rng}, {"created_date": utc_rng},
+                            {"return_date": {"$gte": f_iso, "$lte": t_iso}}, {"created_date": {"$gte": f_iso, "$lte": t_iso}},
+                        ]
+                    if outlet_code and outlet_code.lower() != "all":
+                        sr_q["outlet_code"] = outlet_code
+                    for sr in hms_db["hospital_salesreturn"].find(sr_q):
+                        amt = _to_float(sr.get("refund_amount") or sr.get("return_amount") or sr.get("total_amount"))
+                        if amt <= 0:
+                            continue
+                        dt = sr.get("return_date") or sr.get("return_bill_date") or sr.get("created_date")
+                        data.append({
+                            "voucher_no": sr.get("sales_return_number") or sr.get("return_no") or sr.get("return_bill_no") or "N/A",
+                            "voucher_date": dt.isoformat() if isinstance(dt, datetime) else str(dt or ""),
+                            "receipt_type": "Payment",
+                            "account_head": "Sales Return",
+                            "amount": amt,
+                            "shiftno": sr.get("shiftno") or "",
+                            "cashier_name": cashier_map.get(str(sr.get("created_by")), sr.get("created_by") or ""),
+                            "description": f"Pharmacy Sales Return (Bill: {sr.get('bill_no') or '-'})",
+                        })
+
+                # 2. Investigation Refunds
+                if _match_head("Investigation Refund"):
+                    ir_q = {"is_active": {"$ne": False}}
+                    if utc_rng:
+                        ir_q["$or"] = [{"refundBillDate": utc_rng}, {"created_date": utc_rng}]
+                    if outlet_code and outlet_code.lower() != "all":
+                        ir_q["outlet_code"] = outlet_code
+                    for ir in hms_db["hospital_investrefund"].find(ir_q):
+                        amt = _to_float(ir.get("refund_finalPrice") or ir.get("refund_amount") or ir.get("amount"))
+                        if amt <= 0:
+                            continue
+                        dt = ir.get("refundBillDate") or ir.get("created_date")
+                        data.append({
+                            "voucher_no": ir.get("refundBillNo") or ir.get("investBillNo") or "N/A",
+                            "voucher_date": dt.isoformat() if isinstance(dt, datetime) else str(dt or ""),
+                            "receipt_type": "Payment",
+                            "account_head": "Investigation Refund",
+                            "amount": amt,
+                            "shiftno": ir.get("shiftno") or "",
+                            "cashier_name": cashier_map.get(str(ir.get("created_by")), ir.get("created_by") or ""),
+                            "description": ir.get("refundRemarks") or f"Investigation Refund (Bill: {ir.get('investBillNo') or '-'})",
+                        })
+
+                # 3. OP Refunds
+                if _match_head("OP Refund"):
+                    op_q = {}
+                    if utc_rng:
+                        op_q["$or"] = [{"refund_date": utc_rng}, {"paid_date": utc_rng}, {"created_date": utc_rng}]
+                    if outlet_code and outlet_code.lower() != "all":
+                        op_q["outlet_code"] = outlet_code
+                    for op_r in hms_db["hospital_refund"].find(op_q):
+                        amt = _to_float(op_r.get("refund_amount") or op_r.get("amount"))
+                        if amt <= 0:
+                            continue
+                        dt = op_r.get("refund_date") or op_r.get("paid_date") or op_r.get("created_date")
+                        data.append({
+                            "voucher_no": op_r.get("refund_bill_no") or op_r.get("bill_no") or "N/A",
+                            "voucher_date": dt.isoformat() if isinstance(dt, datetime) else str(dt or ""),
+                            "receipt_type": "Payment",
+                            "account_head": "OP Refund",
+                            "amount": amt,
+                            "shiftno": op_r.get("shiftno") or "",
+                            "cashier_name": cashier_map.get(str(op_r.get("CashierID") or op_r.get("created_by")), op_r.get("CashierID") or ""),
+                            "description": op_r.get("remarks") or f"OP Refund (Bill: {op_r.get('bill_no') or '-'})",
+                        })
+            finally:
+                client.close()
 
         total_receipts = sum(d["amount"] for d in data if d["receipt_type"] == "Receipt")
         total_payments = sum(d["amount"] for d in data if d["receipt_type"] == "Payment")
