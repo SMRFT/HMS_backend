@@ -17,6 +17,7 @@ import ast
 from collections import OrderedDict
 from typing import Any
 from rest_framework.decorators import api_view, permission_classes,parser_classes
+from rest_framework.permissions import AllowAny
 from django.views.decorators.csrf import csrf_exempt
 
 # Auth/permissions
@@ -1240,6 +1241,12 @@ def grn_view(request, pk=None):
                         {"outlet_code": "OLET002"},
                         {"grn_number": {"$regex": r"^OP/", "$options": "i"}},
                     ]
+                elif "OPENING" in cat_upper:
+                    cat_or = [
+                        {"purchase_category": {"$regex": r"OPENING", "$options": "i"}},
+                        {"grn_type": {"$regex": r"OPENING", "$options": "i"}},
+                        {"grn_number": {"$regex": r"OPEN", "$options": "i"}},
+                    ]
                 elif "DRUG" in cat_upper or cat_upper == "OLET006":
                     cat_or = [
                         {"purchase_category": {"$regex": r"DRUG", "$options": "i"}},
@@ -1326,6 +1333,30 @@ def grn_view(request, pk=None):
         payload["edited_by"]     = ""
         payload["edited_date"]   = None
         payload["edited_reason"] = ""
+
+        # Check if invoice number is already generated
+        inv_no = str(payload.get("invoice_no") or "").strip()
+        force_save = bool(payload.get("force_save") or request.GET.get("force_save"))
+        if inv_no and not force_save:
+            client, hms_db = get_hms_db()
+            dup = hms_db["hospital_grn"].find_one(
+                {
+                    "invoice_no": {"$regex": f"^{re.escape(inv_no)}$", "$options": "i"},
+                    "is_deleted": {"$ne": True},
+                    "is_active": {"$ne": False},
+                },
+                {"draft_number": 1, "grn_number": 1, "vendor_name": 1, "status": 1}
+            )
+            if dup:
+                dup_no = dup.get("grn_number") or dup.get("draft_number") or ""
+                v_name = dup.get("vendor_name") or ""
+                return Response({
+                    "success": False,
+                    "already_exists": True,
+                    "error": f"GRN for invoice number '{inv_no}' already generated ({dup_no}).",
+                    "existing_grn": dup_no,
+                    "vendor_name": v_name
+                }, status=400)
  
         serializer = GRNSerializer(data=payload)
  
@@ -1506,6 +1537,58 @@ def grn_view(request, pk=None):
                     logger.error("Failed to update MongoDB received_by: %s", e)
 
         return Response({"success": True, "data": _enrich_grn_items([GRNSerializer(saved).data])[0]})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def check_grn_invoice(request):
+    """
+    Checks if a GRN with the given invoice_no already exists in the database.
+    Query params:
+        invoice_no: str (required)
+        draft_number: str (optional, to exclude current draft being edited)
+    """
+    invoice_no = str(request.GET.get("invoice_no", "")).strip()
+    exclude_draft = str(request.GET.get("draft_number", "")).strip()
+
+    if not invoice_no:
+        return Response({"success": True, "exists": False})
+
+    client, hms_db = get_hms_db()
+    query = {
+        "invoice_no": {"$regex": f"^{re.escape(invoice_no)}$", "$options": "i"},
+        "is_deleted": {"$ne": True},
+        "is_active": {"$ne": False},
+    }
+    if exclude_draft:
+        query["draft_number"] = {"$ne": exclude_draft}
+
+    existing = hms_db["hospital_grn"].find_one(query, {
+        "draft_number": 1,
+        "grn_number": 1,
+        "vendor_name": 1,
+        "vendor_id": 1,
+        "invoice_no": 1,
+        "invoice_date": 1,
+        "date": 1,
+        "status": 1,
+    })
+
+    if existing:
+        return Response({
+            "success": True,
+            "exists": True,
+            "grn": {
+                "draft_number": existing.get("draft_number") or "",
+                "grn_number": existing.get("grn_number") or "",
+                "vendor_name": existing.get("vendor_name") or "",
+                "vendor_id": str(existing.get("vendor_id") or ""),
+                "invoice_no": existing.get("invoice_no") or "",
+                "status": existing.get("status") or "",
+            }
+        })
+
+    return Response({"success": True, "exists": False})
 
 
 @api_view(["POST"])
