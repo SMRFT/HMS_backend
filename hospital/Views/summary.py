@@ -539,8 +539,8 @@ def get_summaries(request):
         branch_code   = request.data.get("auth-branch-code",   "system")
         hospital_code = request.data.get("auth-hospital-code", "system")
 
-        # ✅ Base filter
-        query = {"is_active": True}
+        # ✅ Base filter – include deleted (is_active=False) summaries too
+        query = {}
 
         # ✅ Apply hospital + branch filter
         if hospital_code:
@@ -982,7 +982,7 @@ def delete_summary(request, ip_no):
         
         # Update the document to set is_active to False
         result = collection.update_one(
-            {"ipNo": ip_no, "is_active": True},  # Only update if currently active
+            {"ipNo": unquote(ip_no).strip(), "is_active": True},  # Only update if currently active
             {
                 "$set": {
                     "is_active": False,
@@ -2258,6 +2258,43 @@ def preliminary_approve_summary(request, ip_no):
             }}
         )
         return Response({"message": "Summary preliminarily approved"}, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        if client:
+            client.close()
+
+
+@api_view(['PATCH'])
+@permission_classes([HasRoleAndDataPermission])
+def revert_summary(request, ip_no):
+    """Restore a soft-deleted summary (is_active False -> True)"""
+    client = None
+    try:
+        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+        collection = client['HMS']['hospital_summary']
+        decoded_ip_no = unquote(ip_no).strip()
+        user_id = request.data.get('auth-user-id', "system")
+
+        # Safety: don't revive if an active summary already exists for this IP
+        if collection.find_one({"ipNo": decoded_ip_no, "is_active": {"$ne": False}}, {"_id": 1}):
+            return Response(
+                {"error": "An active summary already exists for this IP number"},
+                status=status.HTTP_409_CONFLICT
+            )
+
+        result = collection.update_one(
+            {"ipNo": decoded_ip_no, "is_active": False},
+            {"$set": {
+                "is_active": True,
+                "reverted_by": user_id,
+                "reverted_date": datetime.utcnow(),
+            }}
+        )
+        if result.matched_count == 0:
+            return Response({"error": "Deleted summary not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({"message": "Summary restored successfully"}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
     finally:
