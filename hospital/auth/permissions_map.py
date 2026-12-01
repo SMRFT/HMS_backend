@@ -710,16 +710,18 @@ PAGE_MAPPING = DynamicPageMapping({
         '/_b_a_c_k_e_n_d/HMS/get_last_billed_uhid/': 'HMS-P-PGLBU',   
          '/_b_a_c_k_e_n_d/HMS/pharmacy_deletebill/': 'HMS-P-PDB',
           '/_b_a_c_k_e_n_d/HMS/pharmacy_medicinechart/': 'HMS-P-PMC',
+          '/_b_a_c_k_e_n_d/HMS/get_medicine_chart/': 'HMS-P-PMC',
+          '/_b_a_c_k_e_n_d/HMS/get_ward_bill/': 'HMS-P-PMC',
          '/_b_a_c_k_e_n_d/HMS/get_doctor_prescriptions/': 'HMS-P-PMC',
          r'^/_b_a_c_k_e_n_d/HMS/get_doctor_prescriptions/?(\?.*)?$': 'HMS-P-PMC',
          '/_b_a_c_k_e_n_d/HMS/substitute_medicine/': 'HMS-P-PSM',
          '/_b_a_c_k_e_n_d/HMS/convert_to_bill/': 'HMS-P-PMC',
+         '/_b_a_c_k_e_n_d/HMS/convert_ward_to_bill/': 'HMS-P-PMC',
          '/_b_a_c_k_e_n_d/HMS/finalize_bill/': 'HMS-P-PFB',
          r'^/_b_a_c_k_e_n_d/HMS/searchby_ip/?(\?.*)?$': 'HMS-P-PSIP',
           r'^/_b_a_c_k_e_n_d/HMS/ipadvance_bills/?(\?.*)?$': 'HMS-P-CCIPAB',
           r'/_b_a_c_k_e_n_d/HMS/pharmacy_view_bills/?(\?.*)?$': 'HMS-P-PHVSB',
           r'/_b_a_c_k_e_n_d/HMS/PharmacyBillanalysis/?(\?.*)?$': 'HMS-P-PHVSB',
-
          r'/_b_a_c_k_e_n_d/HMS/admissionstatus/?(\?.*)?$': 'HMS-P-PAS',
 
         #  salesreturn urls

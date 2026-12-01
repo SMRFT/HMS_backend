@@ -2437,6 +2437,8 @@ def update_medicine_ward_request(request):
 
             current.pop("quantity", None)
             current.pop("pending_qty", None)
+            current.pop("deleted_is", None)
+            current.pop("is_save_later", None)
 
             if audit_entry:
 
@@ -2454,20 +2456,14 @@ def update_medicine_ward_request(request):
 
         bill.medicine_particulars = existing
 
-        # Recalculate totals from non-deleted items
-
+        # Recalculate totals from non-deleted items only
         new_total = sum(
-
-            float(itm.get("quantity", itm.get("qty", 0))) * float(itm.get("price", 0))
-
+            float(itm.get("quantity") if itm.get("quantity") is not None else itm.get("qty", 0)) * float(itm.get("price") or itm.get("mrp") or 0)
             for itm in existing
-
-            if isinstance(itm, dict) and not itm.get("is_deleted")
-
+            if isinstance(itm, dict) and not itm.get("is_deleted") and not itm.get("deleted_is")
         )
 
         bill.total_amount = round(new_total, 2)
-
         bill.net_amount = round(new_total, 2)
 
         bill.lastmodified_by = changed_by
@@ -4483,6 +4479,8 @@ def get_pending_ward_returns(request):
 
                 "room_no": doc.get("room_no", ""),
 
+                "outlet_code": doc.get("outlet_code", ""),
+
                 "return_request_id": pr.get("return_request_id"),
 
                 "requested_by": (get_employee_name_by_id(pr.get("requested_by")) if (get_employee_name_by_id(pr.get("requested_by")) and get_employee_name_by_id(pr.get("requested_by")) != "Unknown") else pr.get("requested_by")) or "Ward Staff",
@@ -4668,7 +4666,13 @@ def approve_ward_return(request):
 
         processed_at = now_dt.isoformat()
 
-        outlet_code = (bill_doc.get("outlet_code") if bill_doc else None) or getattr(bill, "outlet_code", None)
+        outlet_code = (
+            (bill_doc.get("outlet_code") if bill_doc else None)
+            or getattr(bill, "outlet_code", None)
+            or data.get("outlet_code")
+            or data.get("auth-outlet_code")
+            or request.headers.get("auth-outlet_code")
+        )
 
         hospital_code = (bill_doc.get("hospital_code") if bill_doc else None) or getattr(bill, "hospital_code", None)
 
@@ -4780,7 +4784,7 @@ def approve_ward_return(request):
 
                 existing[idx] = current
 
-            # 2. Reduce blocked_quantity in hospital_pharmacystock based on outlet_code, item_id, batch_number
+            # 2. Add sales_return_quantity in hospital_pharmacystock based on item_id, outlet_code, batch_number
 
             item_outlet = incoming.get("outlet_code") or outlet_code
 
@@ -4804,11 +4808,17 @@ def approve_ward_return(request):
 
             iid_candidates = list(set(iid_candidates))
 
+            batch_candidates = [batch_val]
+
+            if batch_val:
+
+                batch_candidates = list(set([batch_val, batch_val.strip(), batch_val.upper(), batch_val.lower()]))
+
             stock_filter = {
 
                 "item_id": {"$in": iid_candidates},
 
-                "batch_number": batch_val,
+                "batch_number": {"$in": batch_candidates},
 
             }
 
@@ -4834,7 +4844,19 @@ def approve_ward_return(request):
 
                     "item_id": {"$in": iid_candidates},
 
-                    "batch_number": batch_val,
+                    "batch_number": {"$in": batch_candidates},
+
+                })
+
+            if not stock_doc and item_outlet and batch_val:
+
+                stock_doc = mongo_db["hospital_pharmacystock"].find_one({
+
+                    "outlet_code": str(item_outlet).strip(),
+
+                    "item_id": {"$in": iid_candidates},
+
+                    "batch_number": {"$regex": f"^{re.escape(batch_val)}$", "$options": "i"},
 
                 })
 
@@ -4844,7 +4866,7 @@ def approve_ward_return(request):
 
                     "item_id": {"$in": iid_candidates},
 
-                    "batch_number": batch_val,
+                    "batch_number": {"$in": batch_candidates},
 
                 })
 
@@ -4862,25 +4884,77 @@ def approve_ward_return(request):
 
                     item_name = stock_doc.get("item_name") or ""
 
-                current_blocked = _safe_float(stock_doc.get("blocked_quantity", 0) or 0)
+                return_qty_val = int(return_qty) if float(return_qty).is_integer() else round(float(return_qty), 2)
 
-                new_blocked = max(0.0, current_blocked - return_qty)
+                # Ensure sales_return_quantity is not null/None in Mongo document before $inc
+                if stock_doc.get("sales_return_quantity") is None:
+
+                    mongo_db["hospital_pharmacystock"].update_one(
+
+                        {"_id": stock_doc["_id"]},
+
+                        {"$set": {"sales_return_quantity": 0}}
+
+                    )
 
                 mongo_db["hospital_pharmacystock"].update_one(
 
                     {"_id": stock_doc["_id"]},
 
-                    {"$set": {"blocked_quantity": new_blocked}}
+                    {
+
+                        "$inc": {"sales_return_quantity": return_qty_val},
+
+                        "$set": {
+
+                            "lastmodified_date": timezone.now(),
+
+                            "lastmodified_by": str(changed_by)
+
+                        }
+
+                    }
 
                 )
 
+                # Also sync Django PharmacyStock model
                 try:
 
-                    PharmacyStock.objects.filter(id=stock_doc.get("id")).update(blocked_quantity=new_blocked)
+                    from django.db.models import F, Q
 
-                except Exception:
+                    stock_id_to_sync = stock_doc.get("stock_id") or stock_doc.get("id")
 
-                    pass
+                    if stock_id_to_sync:
+
+                        PharmacyStock.objects.filter(
+
+                            Q(stock_id=stock_id_to_sync) | Q(id=stock_id_to_sync)
+
+                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+
+                    else:
+
+                        p_filter = PharmacyStock.objects.filter(
+
+                            item_id__in=iid_candidates,
+
+                            batch_number__in=batch_candidates
+
+                        )
+
+                        if item_outlet:
+
+                            p_filter = p_filter.filter(outlet_code=str(item_outlet).strip())
+
+                        p_filter.update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+
+                except Exception as sync_err:
+
+                    print(f"[approve_ward_return] PharmacyStock sync error: {sync_err}")
+
+            else:
+
+                print(f"[approve_ward_return] Warning: Stock not found for item_id={item_id_val}, outlet_code={item_outlet}, batch={batch_val}")
 
             item_return_amount = round(return_qty * item_price, 2)
 

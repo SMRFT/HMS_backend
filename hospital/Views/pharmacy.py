@@ -92,10 +92,14 @@ def _enrich_bill_item_names(serialized_doc):
         for s_m in meds:
             if isinstance(s_m, dict) and not s_m.get("item_name"):
                 iid = s_m.get("item_id")
-                if iid:
-                    itm_doc = mongo_db["hospital_pharmacyitem"].find_one({"item_id": iid})
-                    if not itm_doc and str(iid).isdigit():
+                if iid is not None:
+                    itm_doc = None
+                    try:
                         itm_doc = mongo_db["hospital_pharmacyitem"].find_one({"item_id": int(iid)})
+                    except (ValueError, TypeError):
+                        pass
+                    if not itm_doc:
+                        itm_doc = mongo_db["hospital_pharmacyitem"].find_one({"item_id": str(iid)})
                     if itm_doc:
                         inm = str(itm_doc.get("item_name") or "").strip()
                         s_m["item_name"] = inm
@@ -111,33 +115,43 @@ def resolve_request_outlet(request, data=None):
     if data is None:
         data = getattr(request, "data", {}) if isinstance(getattr(request, "data", None), dict) else {}
 
-    # 1. Primary: Active outlet from headers, GET query param, or body
-    active_outlet = (
-        (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
-        or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
-        or (request.META.get("HTTP_OUTLET_CODE") if hasattr(request, "META") else None)
-        or (request.META.get("HTTP_AUTH_OUTLET_CODE") if hasattr(request, "META") else None)
-        or (request.GET.get("outlet_code") if hasattr(request, "GET") else None)
-        or (data.get("outlet_code") if isinstance(data, dict) else None)
-    )
+    # 1. Primary: Authenticated or active outlet from auth data, request body, query params, or headers
+    outlet = None
+    if isinstance(data, dict):
+        outlet = (
+            data.get("auth-outlet-code")
+            
+        )
 
-    if active_outlet and str(active_outlet).strip().lower() not in ("null", "undefined", "none", "", "all"):
-        return str(active_outlet).strip()
+    if not outlet and hasattr(request, "headers"):
+        outlet = request.headers.get("Outlet-Code") or request.headers.get("outlet-code") or request.headers.get("auth-outlet-code")
 
-    # 2. Fallback: auth-outlet-code from token
-    auth_outlet = (
-        data.get("auth-outlet-code") if isinstance(data, dict) else None
-    ) or (
-        request.data.get("auth-outlet-code") if hasattr(request, "data") and isinstance(request.data, dict) else None
-    )
+    if not outlet and hasattr(request, "GET"):
+        outlet = request.GET.get("outlet_code") or request.GET.get("outlet") or request.GET.get("outletCode")
 
-    if isinstance(auth_outlet, (list, tuple)):
-        if "OLET002" in auth_outlet:
-            return "OLET002"
-        elif "OLET001" in auth_outlet:
-            return "OLET001"
-        return auth_outlet[0] if auth_outlet else None
-    return auth_outlet
+    if not outlet and hasattr(request, "META"):
+        outlet = request.META.get("HTTP_OUTLET_CODE") or request.META.get("HTTP_AUTH_OUTLET_CODE")
+
+    if outlet:
+        if isinstance(outlet, (list, tuple)):
+            outlet = outlet[0] if outlet else None
+        out_str = str(outlet).strip()
+        if out_str and out_str.lower() not in ("null", "undefined", "none", "", "all"):
+            return out_str
+
+    # 2. Fallback: check request.data if data was passed separately
+    if hasattr(request, "data") and isinstance(request.data, dict):
+        req_out = (
+            request.data.get("auth-outlet-code")
+            or request.data.get("auth-outlet_code")
+            or request.data.get("outlet_code")
+        )
+        if isinstance(req_out, (list, tuple)):
+            req_out = req_out[0] if req_out else None
+        if req_out and str(req_out).strip().lower() not in ("null", "undefined", "none", "", "all"):
+            return str(req_out).strip()
+
+    return None
 
 
 @api_view(["POST","GET"])
@@ -145,15 +159,19 @@ def resolve_request_outlet(request, data=None):
 def get_pharmacy_stock(request):
     try:
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
-        hospital_code = (
-            data.get("auth-hospital-code")
-            
+        hospital_code = data.get("auth-hospital-code")
+        branch_code   = data.get("auth-branch-code")
+        active_outlet = (
+            data.get("outlet_code")
+            or request.GET.get("outlet_code")
+            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
+            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
+            or request.META.get("HTTP_OUTLET_CODE")
         )
-        branch_code = (
-            data.get("auth-branch-code")
-           
-        )
-        outlet_code = resolve_request_outlet(request, data) or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None) or "OLET001"
+        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            outlet_code = str(active_outlet).strip()
+        else:
+            outlet_code = data.get("auth-outlet-code")
         if isinstance(outlet_code, (list, tuple)):
             if len(outlet_code) == 1:
                 outlet_code = outlet_code[0]
@@ -244,6 +262,28 @@ def get_pharmacy_stock(request):
                     "data": []
                 })
             match_stage["item_id"] = {"$in": matching_ids}
+
+        # Dynamically determine shelf & rack mapping based on the authenticated outlet
+        outlet_code_str = (
+            str(outlet_code).strip()
+            if isinstance(outlet_code, str)
+            else (str(outlet_code.get("$in", [""])[0]).strip() if isinstance(outlet_code, dict) else "")
+        )
+        outlet_doc = mongo_db.hospital_outlets.find_one({"outlet_code": outlet_code_str}) if outlet_code_str else None
+        outlet_name = str(outlet_doc.get("outlet_name") or "").upper() if outlet_doc else ""
+
+        is_op_outlet = "OP" in outlet_name or outlet_code_str == "OLET002"
+        is_ip_outlet = "IP" in outlet_name or outlet_code_str == "OLET001"
+
+        if is_op_outlet:
+            shelf_expr = {"$ifNull": ["$item_details.OP_shelf_no", {"$ifNull": ["$item_details.G_shelf_no", ""]}]}
+            rack_expr  = {"$ifNull": ["$item_details.OP_rack_no", {"$ifNull": ["$item_details.G_rack_no", ""]}]}
+        elif is_ip_outlet:
+            shelf_expr = {"$ifNull": ["$item_details.IP_shelf_no", {"$ifNull": ["$item_details.G_shelf_no", ""]}]}
+            rack_expr  = {"$ifNull": ["$item_details.IP_rack_no", {"$ifNull": ["$item_details.G_rack_no", ""]}]}
+        else:
+            shelf_expr = {"$ifNull": ["$item_details.G_shelf_no", {"$ifNull": ["$item_details.OP_shelf_no", {"$ifNull": ["$item_details.IP_shelf_no", ""]}]}]}
+            rack_expr  = {"$ifNull": ["$item_details.G_rack_no", {"$ifNull": ["$item_details.OP_rack_no", {"$ifNull": ["$item_details.IP_rack_no", ""]}]}]}
 
         pipeline = [
 
@@ -337,37 +377,13 @@ def get_pharmacy_stock(request):
                     }
                 }
             },
-# ✅ SHELF SELECTION BASED ON OUTLET (HARDCODE LOGIC)
-    {
-        "$addFields": {
-            "shelf_no": {
-                "$cond": [
-                    {"$eq": ["$outlet_code", "OLET001"]},
-                    "$item_details.IP_shelf_no",
-                    {
-                        "$cond": [
-                            {"$eq": ["$outlet_code", "OLET002"]},
-                            "$item_details.OP_shelf_no",
-                            ""
-                        ]
-                    }
-                ]
+            # ✅ DYNAMIC SHELF & RACK SELECTION BASED ON OUTLET
+            {
+                "$addFields": {
+                    "shelf_no": shelf_expr,
+                    "rack_no": rack_expr,
+                }
             },
-            "rack_no": {
-                "$cond": [
-                    {"$eq": ["$outlet_code", "OLET001"]},
-                    "$item_details.IP_rack_no",
-                    {
-                        "$cond": [
-                            {"$eq": ["$outlet_code", "OLET002"]},
-                            "$item_details.OP_rack_no",
-                            ""
-                        ]
-                    }
-                ]
-            }
-        }
-    },
 
     # ✅ JOIN CHEMICAL COMPOSITION
 {
@@ -553,6 +569,66 @@ from pymongo import MongoClient
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 import os
+
+FORBIDDEN_MEDICINE_FIELDS = {
+    "item_name",
+    "name",
+    "medicine_name",
+    "product_value",
+    "taxable_value",
+    "deleted_is",
+    "is_save_later",
+}
+
+FORBIDDEN_BILL_DOC_FIELDS = {
+    "doctor_name",
+    "total_taxable_value",
+    "taxable_value",
+}
+
+def clean_medicine_particulars(medicines):
+    """
+    Strips forbidden fields and duplicate redundant keys (deleted_is, save_later, is_save_later,
+    name, medicine_name, product_value, taxable_value)
+    so only canonical keys (is_deleted, is_out_of_stock) are stored in MongoDB.
+    """
+    if not isinstance(medicines, list):
+        return medicines
+    clean_list = []
+    for med in medicines:
+        if isinstance(med, dict):
+            m = dict(med)
+            if "deleted_is" in m:
+                if "is_deleted" not in m:
+                    m["is_deleted"] = bool(m["deleted_is"])
+                m.pop("deleted_is", None)
+            if m.get("save_later") or m.get("is_save_later"):
+                if not m.get("is_deleted"):
+                    m["is_out_of_stock"] = True
+            m.pop("save_later", None)
+            m.pop("is_save_later", None)
+            if m.get("is_deleted"):
+                m["is_out_of_stock"] = False
+            for k in FORBIDDEN_MEDICINE_FIELDS:
+                m.pop(k, None)
+            clean_list.append(m)
+        else:
+            clean_list.append(med)
+    return clean_list
+
+def clean_bill_document(doc):
+    """
+    Strips doctor_name, total_taxable_value, and taxable_value from root,
+    and cleans medicine_particulars so forbidden fields are NEVER stored in MongoDB.
+    """
+    if not isinstance(doc, dict):
+        return doc
+    for k in FORBIDDEN_BILL_DOC_FIELDS:
+        doc.pop(k, None)
+    if "medicine_particulars" in doc:
+        doc["medicine_particulars"] = clean_medicine_particulars(doc["medicine_particulars"])
+    return doc
+
 
 # ----------------------------------------------------------
 # SANITIZE MEDICINES
@@ -863,14 +939,13 @@ def sanitize_medicines(medicines, outlet_code=None):
 
         clean_item = {
             "item_id": item_id_val,
+            "item_name": item_name_val,
             "batch_number": bn_val,
             "expiry_date": expiry_val,
             "hsn_code": hsn_val,
             "qty": qty_val,
             "mrp": mrp_val,
             "calculated_price": calc_price,
-            "product_value": round(product_val, 4),
-            "taxable_value": round(taxable_val, 4),
             "CGST_Percentage": cgst_pct,
             "SGST_Percentage": sgst_pct,
             "CGST_Amt": round(cgst_amt, 2),
@@ -882,6 +957,11 @@ def sanitize_medicines(medicines, outlet_code=None):
             "discount": disc_val,
             "total": line_total,
         }
+        # Avoid storing duplicate redundant keys (name, medicine_name) and internal calculated fields
+        clean_item.pop("name", None)
+        clean_item.pop("medicine_name", None)
+        clean_item.pop("product_value", None)
+        clean_item.pop("taxable_value", None)
         if is_del:
             clean_item["is_deleted"] = True
         if med.get("dosage"):
@@ -890,16 +970,33 @@ def sanitize_medicines(medicines, outlet_code=None):
             clean_item["noOfDays"] = med.get("noOfDays") or med.get("no_of_days")
         if med_is_consumable:
             clean_item["is_consumable_items"] = True
+        is_oos = bool(
+            med.get("is_out_of_stock")
+            or med.get("is_nil_stock")
+            or med.get("save_later")
+            or med.get("is_save_later")
+            or (med.get("available_stock") is not None and med.get("available_stock") != 9999 and _safe_float(med.get("available_stock")) <= 0)
+        )
         if med.get("dispatched_qty") is not None:
             try:
                 clean_item["dispatched_qty"] = float(med.get("dispatched_qty"))
             except Exception:
                 clean_item["dispatched_qty"] = med.get("dispatched_qty")
-        if med.get("save_later"):
-            clean_item["save_later"] = True
-        if med.get("is_save_later"):
-            clean_item["is_save_later"] = True
-        if med.get("billed_qty") is not None:
+        if not is_del and is_oos:
+            clean_item["is_out_of_stock"] = True
+            clean_item["dispatched_qty"] = 0.0
+            clean_item["billed_qty"] = 0.0
+            clean_item["calculated_price"] = 0.0
+            clean_item["total"] = 0.0
+            clean_item["CGST_Amt"] = 0.0
+            clean_item["SGST_Amt"] = 0.0
+            clean_item["discount_amount"] = 0.0
+        else:
+            clean_item["is_out_of_stock"] = False
+        clean_item.pop("save_later", None)
+        clean_item.pop("is_save_later", None)
+        clean_item.pop("deleted_is", None)
+        if med.get("billed_qty") is not None and not (not is_del and is_oos):
             try:
                 clean_item["billed_qty"] = float(med.get("billed_qty"))
             except Exception:
@@ -940,18 +1037,22 @@ def adjust_blocked_stock(old_meds, new_meds, hospital_code, branch_code, outlet_
     old_map = {}
     for m in (old_meds or []):
         if isinstance(m, dict):
+            if m.get("is_deleted") or m.get("deleted_is") or m.get("is_out_of_stock"):
+                continue
             iid = _clean_iid(m.get("item_id"))
             bn = _clean_bn(m.get("batch_number") or m.get("batch_no") or m.get("batch"))
             if iid is not None and bn:
-                old_map[(iid, bn)] = _get_qty(m)
+                old_map[(iid, bn)] = old_map.get((iid, bn), 0.0) + _get_qty(m)
 
     new_map = {}
     for m in (new_meds or []):
         if isinstance(m, dict):
+            if m.get("is_deleted") or m.get("deleted_is") or m.get("is_out_of_stock"):
+                continue
             iid = _clean_iid(m.get("item_id"))
             bn = _clean_bn(m.get("batch_number") or m.get("batch_no") or m.get("batch"))
             if iid is not None and bn:
-                new_map[(iid, bn)] = _get_qty(m)
+                new_map[(iid, bn)] = new_map.get((iid, bn), 0.0) + _get_qty(m)
 
     keys = set(old_map.keys()).union(new_map.keys())
 
@@ -1034,8 +1135,8 @@ def build_edit_history(old_meds, new_meds, employee_id):
         except (ValueError, TypeError):
             return 0
 
-    unmatched_old = [m for m in old_meds if isinstance(m, dict) and not m.get("is_deleted")]
-    unmatched_new = [m for m in new_meds if isinstance(m, dict)]
+    unmatched_old = [m for m in old_meds if isinstance(m, dict) and not m.get("is_deleted") and not m.get("deleted_is")]
+    unmatched_new = [m for m in new_meds if isinstance(m, dict) and not m.get("is_deleted") and not m.get("deleted_is")]
 
     pairs = []  # (old_item, new_item)
 
@@ -1126,7 +1227,7 @@ def build_edit_history(old_meds, new_meds, employee_id):
         })
         updated.append(old_item)
 
-    return updated
+    return clean_medicine_particulars(updated)
 
 
 # ----------------------------------------------------------
@@ -1209,11 +1310,9 @@ def save_pharmacy_bill(request):
         "inpatient_number":         data.get("inpatient_number"),
         "bill_type":                data.get("bill_type"),
         "doctor_id":                resolved_doctor_id,
-        "doctor_name":              doc_name,
         # FIX 3: age stored as integer; also returned in every response
         "age":                      int(data.get("age", 0) or 0),
         "room_no":                  data.get("room_no"),
-        "total_taxable_value":      float(data.get("total_taxable_value") or data.get("taxable_value") or tot_taxable),
         "total_cgst_amount":        float(data.get("total_cgst_amount") or tot_cgst),
         "total_sgst_amount":        float(data.get("total_sgst_amount") or tot_sgst),
         "total_amount":             float(data.get("total_amount", 0)),
@@ -1280,7 +1379,8 @@ def save_pharmacy_bill(request):
                         prev_disp = float(om.get("dispatched_qty", 0) or 0)
                         req_q = float(om.get("requested_qty") or om.get("qty") or om.get("quantity") or 0)
                         is_um_sl = bool(
-                            um.get("save_later")
+                            um.get("is_out_of_stock")
+                            or um.get("save_later")
                             or um.get("is_save_later")
                             or um.get("billed_qty") == 0
                             or (float(um.get("total") or 0) == 0 and float(um.get("calculated_price") or 0) == 0 and float(um.get("mrp") or 0) == 0)
@@ -1293,10 +1393,10 @@ def save_pharmacy_bill(request):
                                 um["dispatched_qty"] = curr_disp
                             elif prev_disp > 0:
                                 um["dispatched_qty"] = prev_disp
-                        if req_q > 0:
-                            um["qty"] = req_q
+                        # Do NOT override qty — the pharmacist's edited qty (from frontend)
+                        # must always be preserved, whether saving as Estimate or converting to Bill.
+                        # req_q is kept for dispatched_qty reference only (above).
                 if isinstance(um, dict):
-                    um.pop("item_name", None)
                     um.pop("name", None)
                     um.pop("medicine_name", None)
 
@@ -1334,8 +1434,44 @@ def save_pharmacy_bill(request):
         if branch_code or record.get("branch_code"):
             update_data["branch_code"]      = branch_code or record.get("branch_code")
 
+        def _recalc_patch_totals(target_data):
+            active_items = []
+            for it in (target_data.get("medicine_particulars") or []):
+                if isinstance(it, dict) and not it.get("is_deleted") and not it.get("is_out_of_stock"):
+                    q_val = float(it.get("qty") or 0)
+                    mrp_v = float(it.get("mrp") or 0)
+                    if mrp_v > 0 and q_val > 0:
+                        calc_p = round(mrp_v * q_val, 2)
+                        disc_a = float(it.get("discount_amount") or 0)
+                        it["calculated_price"] = calc_p
+                        it["total"] = round(max(0.0, calc_p - disc_a), 2)
+                    if q_val > 0:
+                        active_items.append(it)
+            if active_items:
+                p_gross = round(sum(float(it.get("calculated_price") or (float(it.get("mrp") or 0) * float(it.get("qty") or 0))) for it in active_items), 2)
+                p_item_disc = round(sum(float(it.get("discount_amount") or 0) for it in active_items), 2)
+                p_overall_disc = float(target_data.get("overall_discount_amount") or 0)
+                p_total_disc = round(p_item_disc + p_overall_disc, 2)
+                p_cgst = round(sum(float(it.get("CGST_Amt") or 0) for it in active_items), 2)
+                p_sgst = round(sum(float(it.get("SGST_Amt") or 0) for it in active_items), 2)
+                p_total_amt = round(max(0.0, p_gross - p_item_disc), 2)
+                p_raw_net = max(0.0, p_total_amt - p_overall_disc)
+                p_rounded_net = float(round(p_raw_net))
+                target_data["total_amount"] = p_total_amt
+                target_data["total_item_discount"] = p_item_disc
+                target_data["discount_amount"] = p_total_disc
+                target_data["total_cgst_amount"] = p_cgst
+                target_data["total_sgst_amount"] = p_sgst
+                target_data["net_amount"] = p_rounded_net
+                target_data["round_off"] = round(p_rounded_net - p_raw_net, 2)
+
         # 🔥 UPDATE ESTIMATE
         if status == "Estimate":
+            for it in (update_data.get("medicine_particulars") or []):
+                if isinstance(it, dict):
+                    it["billed_qty"] = None
+                    it["dispatched_qty"] = None
+            _recalc_patch_totals(update_data)
             if not record.get("estimate_no"):
                 update_data["estimate_no"] = generate_estimate_no()
             update_data["billing_status"] = "Estimate"
@@ -1354,6 +1490,12 @@ def save_pharmacy_bill(request):
 
         # 🔥 CONVERT TO BILL
         elif status == "Billed":
+            for it in (update_data.get("medicine_particulars") or []):
+                if isinstance(it, dict) and not it.get("is_deleted") and not it.get("is_out_of_stock"):
+                    q_val = float(it.get("qty") or 0)
+                    it["billed_qty"] = q_val
+                    it["dispatched_qty"] = q_val
+            _recalc_patch_totals(update_data)
             if not record.get("bill_no") or str(record.get("bill_no", "")).startswith("MR"):
                 update_data["bill_no"] = get_next_pharmacy_bill_no(
                     outlet_code=current_outlet_code,
@@ -1392,12 +1534,19 @@ def save_pharmacy_bill(request):
             # Release all blocked stock for this estimate
             adjust_blocked_stock(old_meds, [], hospital_code or record.get("hospital_code"), branch_code or record.get("branch_code"), current_outlet_code)
 
+        update_data = clean_bill_document(update_data)
         patch_update_ops = {"$set": update_data}
         unset_map = {
+            "taxable_value": "",
+            "total_taxable_value": "",
+            "doctor_name": "",
             "billed_bill_no": "",
             "converted_bill_no": "",
             "dispatch_history": ""
         }
+        update_data.pop("doctor_name", None)
+        update_data.pop("total_taxable_value", None)
+        update_data.pop("taxable_value", None)
         if uhid or record.get("uhid"):
             update_data.pop("patient_name", None)
             update_data.pop("patientname", None)
@@ -1489,9 +1638,10 @@ def save_pharmacy_bill(request):
         doc_id = resolved_doctor_id
         if not doc_name and doc_id:
             doc_name = get_doctor_name_by_id(doc_id)
-        if doc_name:
-            record_doc["doctor_name"] = doc_name
         record_doc["doctor_id"] = doc_id
+        record_doc.pop("doctor_name", None)
+        record_doc.pop("total_taxable_value", None)
+        record_doc.pop("taxable_value", None)
 
         emp_name = get_employee_name_by_id(employee_id) if employee_id else ""
         if emp_name == "Unknown":
@@ -1499,6 +1649,114 @@ def save_pharmacy_bill(request):
 
         # 🔥 DIRECT BILL
         if status == "Billed":
+            outlet_norm = str(outlet_code or "").strip().upper()
+            is_olet001 = outlet_norm == "OLET001"
+            is_olet002 = outlet_norm == "OLET002"
+
+            billed_meds = []
+            oos_meds = []
+            for m in medicines:
+                if not isinstance(m, dict) or m.get("deleted_is") or m.get("is_deleted"):
+                    continue
+                is_oos = bool(
+                    m.get("is_out_of_stock")
+                    or m.get("save_later")
+                    or m.get("is_save_later")
+                    or m.get("is_nil_stock")
+                    or (m.get("available_stock") is not None and m.get("available_stock") != 9999 and float(m.get("available_stock", 0) or 0) <= 0)
+                    or float(m.get("billed_qty") if m.get("billed_qty") is not None else (m.get("qty") or 0)) <= 0
+                )
+                if is_oos:
+                    oos_entry = dict(m)
+                    oos_entry["is_out_of_stock"] = True
+                    oos_entry["dispatched_qty"] = 0.0
+                    oos_entry["billed_qty"] = 0.0
+                    oos_entry["calculated_price"] = 0.0
+                    oos_entry["total"] = 0.0
+                    oos_entry["CGST_Amt"] = 0.0
+                    oos_entry["SGST_Amt"] = 0.0
+                    oos_entry["discount_amount"] = 0.0
+                    oos_entry.pop("save_later", None)
+                    oos_entry.pop("is_save_later", None)
+                    oos_meds.append(oos_entry)
+                else:
+                    b_entry = dict(m)
+                    b_qty = float(b_entry.get("qty") or 0)
+                    b_entry["is_out_of_stock"] = False
+                    b_entry["dispatched_qty"] = b_qty
+                    b_entry["billed_qty"] = b_qty
+                    b_entry.pop("save_later", None)
+                    b_entry.pop("is_save_later", None)
+                    billed_meds.append(b_entry)
+
+            is_ward_or_ot_req = bool(
+                data.get("is_ward_request")
+                or str(data.get("billing_mode") or "").strip().upper() in ("WARD REQUEST", "OT REQUEST")
+                or str(data.get("request_no") or "").strip().upper().startswith(("MR", "OT"))
+            )
+            if (is_olet002 or not is_ward_or_ot_req) and len(oos_meds) > 0:
+                return Response({
+                    "success": False,
+                    "error": "Out of stock items cannot be billed. Please delete the out-of-stock item(s) to proceed with billing."
+                }, status=400)
+
+            if len(billed_meds) == 0:
+                if is_olet001 and len(oos_meds) > 0:
+                    # OLET001: Store out-of-stock items with item_id as Pending (not displayed in ViewBills/Print; shown in Medicine Chart when restocked)
+                    existing_bm = str(data.get("billing_mode") or "").strip().upper()
+                    req_no = str(data.get("request_no") or "").strip().upper()
+                    is_ward = data.get("is_ward_request") or existing_bm == "WARD REQUEST" or req_no.startswith("MR")
+                    is_ot = existing_bm == "OT REQUEST" or req_no.startswith("OT")
+                    resolved_bm = "OT REQUEST" if is_ot else ("WARD REQUEST" if is_ward else (existing_bm or ("IP CREDIT" if norm_pm == "Credit" else "DIRECT")))
+                    record_doc.update({
+                        "bill_no":              None,
+                        "estimate_no":          None,
+                        "billing_status":       "Pending",
+                        "billing_mode":         resolved_bm,
+                        "payment_mode":         norm_pm or "Cash",
+                        "billed_id":            employee_id,
+                        "is_active":            True,
+                        "is_dispatched":        False,
+                        "medicine_particulars": oos_meds,
+                        "total_cgst_amount":    0.0,
+                        "total_sgst_amount":    0.0,
+                        "total_amount":         0.0,
+                        "total_item_discount":  0.0,
+                        "discount_amount":      0.0,
+                        "net_amount":           0.0,
+                        "round_off":            0.0,
+                    })
+                    while bill_collection.find_one({"Bill_id": int(record_doc["Bill_id"])}, {"_id": 1}) is not None:
+                        next_Bill_id = get_next_pharmacy_bill_id(db_instance=mongo_db)
+                        record_doc["Bill_id"] = next_Bill_id
+                    record_doc = clean_bill_document(record_doc)
+                    bill_collection.insert_one(record_doc)
+                    saved_doc = bill_collection.find_one({"Bill_id": record_doc["Bill_id"]})
+                    serialized_saved_bill = _enrich_bill_item_names(convert_decimals(saved_doc) if saved_doc else convert_decimals(record_doc))
+                    if "_id" in serialized_saved_bill:
+                        serialized_saved_bill["_id"] = str(serialized_saved_bill["_id"])
+                    return Response({
+                        "success":         True,
+                        "message":         "Out-of-stock item(s) saved. They will appear in Medicine Chart when restocked.",
+                        "bill_no":         None,
+                        "Bill_id":         record_doc["Bill_id"],
+                        "bill_date":       to_utc_iso(record_doc.get("bill_date")),
+                        "created_date":    to_utc_iso(record_doc.get("created_date")),
+                        "age":             record_doc.get("age", 0),
+                        "doctor_id":       doc_id,
+                        "doctor_name":     doc_name,
+                        "created_by":      employee_id,
+                        "created_by_name": emp_name,
+                        "billed_id":       employee_id,
+                        "billed_name":     emp_name,
+                        "employee_name":   emp_name,
+                        "saved_bill":      serialized_saved_bill,
+                    })
+                return Response({
+                    "success": False,
+                    "error": "Cannot create bill: all items are out of stock."
+                }, status=400)
+
             bill_no = get_next_pharmacy_bill_no(
                 outlet_code=outlet_code,
                 fy=get_financial_year(),
@@ -1518,20 +1776,41 @@ def save_pharmacy_bill(request):
             else:
                 resolved_bm = "IP CREDIT" if norm_pm == "Credit" else "DIRECT"
 
+            stored_meds = (billed_meds + oos_meds) if (is_olet001 and oos_meds) else billed_meds
+            bill_status_to_save = "Processing" if (is_olet001 and oos_meds) else "Billed"
+
             record_doc.update({
-                "bill_no":      bill_no,
-                "estimate_no":  None,
-                "billing_mode": resolved_bm,
-                "payment_mode": norm_pm or "Cash",
-                "billed_id":    employee_id,
-                "is_active":    True,
+                "bill_no":              bill_no,
+                "estimate_no":          None,
+                "billing_status":       bill_status_to_save,
+                "billing_mode":         resolved_bm,
+                "payment_mode":         norm_pm or "Cash",
+                "billed_id":            employee_id,
+                "is_active":            True,
+                "is_dispatched":        False if (is_olet001 and oos_meds) else False,
+                "medicine_particulars": stored_meds,
             })
 
+            calc_tot = round(sum(float(it.get("total") or it.get("calculated_price") or 0) for it in billed_meds), 2)
+            disc_tot = round(sum(float(it.get("discount_amount") or it.get("discount") or 0) for it in billed_meds), 2)
+            cgst_tot = round(sum(float(it.get("CGST_Amt") or 0) for it in billed_meds), 2)
+            sgst_tot = round(sum(float(it.get("SGST_Amt") or 0) for it in billed_meds), 2)
+            net_tot = round(max(0.0, calc_tot - disc_tot))
+            record_doc["total_cgst_amount"] = cgst_tot
+            record_doc["total_sgst_amount"] = sgst_tot
+            record_doc["total_amount"] = calc_tot
+            record_doc["total_item_discount"] = disc_tot
+            record_doc["discount_amount"] = disc_tot
+            record_doc["net_amount"] = net_tot
+            record_doc["round_off"] = round(net_tot - (calc_tot - disc_tot), 2)
+
             # Verify if Bill_id is already present. If present, create new Bill_id!
+            next_Bill_id = record_doc["Bill_id"]
             while bill_collection.find_one({"Bill_id": int(record_doc["Bill_id"])}, {"_id": 1}) is not None:
                 next_Bill_id = get_next_pharmacy_bill_id(db_instance=mongo_db)
                 record_doc["Bill_id"] = next_Bill_id
 
+            record_doc = clean_bill_document(record_doc)
             while True:
                 try:
                     bill_collection.insert_one(record_doc)
@@ -1545,7 +1824,7 @@ def save_pharmacy_bill(request):
 
             adjust_blocked_stock(
                 [],
-                medicines,
+                billed_meds,
                 hospital_code,
                 branch_code,
                 outlet_code
@@ -1559,6 +1838,7 @@ def save_pharmacy_bill(request):
 
             return Response({
                 "success":         True,
+                "message":         f"Bill finalized #{bill_no}",
                 "bill_no":         bill_no,
                 "Bill_id":         next_Bill_id,
                 "bill_date":       to_utc_iso(record_doc.get("bill_date")),
@@ -1576,6 +1856,34 @@ def save_pharmacy_bill(request):
 
         # 🔥 ESTIMATE
         if status == "Estimate":
+            valid_est_meds = []
+            for m in medicines:
+                if not isinstance(m, dict) or m.get("deleted_is") or m.get("is_deleted"):
+                    continue
+                is_sl = bool(
+                    m.get("save_later")
+                    or m.get("is_save_later")
+                    or m.get("is_nil_stock")
+                    or (m.get("available_stock") is not None and m.get("available_stock") != 9999 and float(m.get("available_stock", 0) or 0) <= 0)
+                    or float(m.get("qty") or 0) <= 0
+                )
+                if not is_sl:
+                    m_est = dict(m)
+                    m_est["billed_qty"] = None
+                    m_est["dispatched_qty"] = None
+                    valid_est_meds.append(m_est)
+
+            if len(valid_est_meds) == 0:
+                return Response({
+                    "success": False,
+                    "error": "Cannot create estimate: out-of-stock items cannot be saved into an estimate."
+                }, status=400)
+
+            record_doc["medicine_particulars"] = valid_est_meds
+            record_doc.pop("doctor_name", None)
+            record_doc.pop("total_taxable_value", None)
+            record_doc.pop("taxable_value", None)
+
             estimate_no = generate_estimate_no()
 
             record_doc.update({
@@ -1586,10 +1894,12 @@ def save_pharmacy_bill(request):
             })
 
             # Verify if Bill_id is already present. If present, create new Bill_id!
+            next_Bill_id = record_doc["Bill_id"]
             while bill_collection.find_one({"Bill_id": int(record_doc["Bill_id"])}, {"_id": 1}) is not None:
                 next_Bill_id = get_next_pharmacy_bill_id(db_instance=mongo_db)
                 record_doc["Bill_id"] = next_Bill_id
 
+            record_doc = clean_bill_document(record_doc)
             while True:
                 try:
                     bill_collection.insert_one(record_doc)
@@ -1871,6 +2181,26 @@ def save_oppharmacy_estimate(request):
         if not m.get("is_deleted") and not m.get("deleted_is")
     ), 2)
 
+    valid_est_meds = []
+    for m in medicines:
+        if not isinstance(m, dict) or m.get("deleted_is") or m.get("is_deleted"):
+            continue
+        is_sl = bool(
+            m.get("save_later")
+            or m.get("is_save_later")
+            or m.get("is_nil_stock")
+            or (m.get("available_stock") is not None and m.get("available_stock") != 9999 and float(m.get("available_stock", 0) or 0) <= 0)
+            or float(m.get("qty") or 0) <= 0
+        )
+        if not is_sl:
+            valid_est_meds.append(m)
+
+    if len(valid_est_meds) == 0:
+        return Response({
+            "success": False,
+            "error": "Cannot create estimate: out-of-stock items cannot be saved into an estimate."
+        }, status=400)
+
     record_doc = {
         "Bill_id": next_Bill_id,
         "uhid": data.get("uhid"),
@@ -1878,7 +2208,6 @@ def save_oppharmacy_estimate(request):
         "bill_type": data.get("bill_type"),
         "doctor_id": resolve_doctor_id(data.get("doctor_id")),
         "room_no": data.get("room_no"),
-        "total_taxable_value": float(data.get("total_taxable_value") or data.get("taxable_value") or tot_taxable),
         "total_cgst_amount": float(data.get("total_cgst_amount") or tot_cgst),
         "total_sgst_amount": float(data.get("total_sgst_amount") or tot_sgst),
         "total_amount": float(data.get("total_amount", 0)),
@@ -1889,7 +2218,7 @@ def save_oppharmacy_estimate(request):
         "overall_discount_amount": float(data.get("overall_discount_amount", 0)),
         "round_off": float(data.get("round_off", 0)),
         "net_amount": float(data.get("net_amount", 0)),
-        "medicine_particulars": medicines,
+        "medicine_particulars": valid_est_meds,
         "billing_status": "Estimate",
         "billing_mode": "ESTIMATE",
         "estimate_no": generate_estimate_no(),
@@ -1916,6 +2245,7 @@ def save_oppharmacy_estimate(request):
         next_Bill_id = get_next_pharmacy_bill_id(db_instance=mongo_db)
         record_doc["Bill_id"] = next_Bill_id
 
+    record_doc = clean_bill_document(record_doc)
     while True:
         try:
             result = bill_collection.insert_one(record_doc)
@@ -2094,6 +2424,194 @@ def process_expired_estimate_bills(hospital_code=None, branch_code=None, outlet_
     except Exception as e:
         print("[ERROR] process_expired_estimate_bills:", e)
         return 0
+
+
+# Background worker for 24-hour estimate expiry
+import threading
+_expired_estimates_worker_started = False
+_expired_estimates_worker_lock = threading.Lock()
+
+def _start_expired_estimates_worker():
+    global _expired_estimates_worker_started
+    with _expired_estimates_worker_lock:
+        if _expired_estimates_worker_started:
+            return
+        _expired_estimates_worker_started = True
+
+    def _worker():
+        import time
+        while True:
+            try:
+                time.sleep(1800)  # Check every 30 minutes
+                process_expired_estimate_bills()
+            except Exception as e:
+                print("[BACKGROUND_WORKER] process_expired_estimate_bills error:", e)
+
+    t = threading.Thread(target=_worker, daemon=True, name="ExpiredEstimatesWorker")
+    t.start()
+
+try:
+    _start_expired_estimates_worker()
+except Exception:
+    pass
+
+
+@api_view(["POST", "GET"])
+@permission_classes([HasRoleAndDataPermission])
+def release_expired_estimates_api(request):
+    try:
+        deleted_count = process_expired_estimate_bills()
+        return Response({
+            "success": True,
+            "message": f"Processed expired estimates. {deleted_count} estimate(s) expired and blocked stock released.",
+            "deleted_count": deleted_count
+        })
+    except Exception as e:
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+# ----------------------------------------------------------
+# DISPATCH PENDING (SAVE-LATER) ITEMS FROM VIEW BILLS
+# ----------------------------------------------------------
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def dispatch_pending_items(request):
+    """
+    Dispatches save_later=true items on a Paid/Billed bill where stock is now available.
+    Updates:
+      - medicine_particulars[]: save_later=False, is_save_later=False, dispatched_qty=qty, billed_qty=qty
+      - hospital_pharmacystock: sold_quantity += qty, blocked_quantity released
+    """
+    try:
+        data = request.data
+        hospital_code = data.get("auth-hospital-code")
+        branch_code   = data.get("auth-branch-code")
+        outlet_code   = resolve_request_outlet(request, data)
+        employee_id   = data.get("auth-user-id")
+        Bill_id       = data.get("Bill_id")
+
+        if not Bill_id:
+            return Response({"success": False, "error": "Bill_id required"}, status=400)
+
+        try:
+            Bill_id_int = int(Bill_id)
+        except (ValueError, TypeError):
+            return Response({"success": False, "error": "Invalid Bill_id"}, status=400)
+
+        # Fetch the bill
+        bill = bill_collection.find_one({"Bill_id": Bill_id_int})
+        if not bill:
+            return Response({"success": False, "error": "Bill not found"}, status=404)
+
+        billing_status = str(bill.get("billing_status") or "").strip()
+        if billing_status.lower() not in ["paid", "billed", "completed"]:
+            return Response({"success": False, "error": f"Cannot dispatch items for bill with status '{billing_status}'"}, status=400)
+
+        bill_outlet = str(bill.get("outlet_code") or outlet_code or "").strip()
+        bill_hospital = str(bill.get("hospital_code") or hospital_code or "").strip()
+        bill_branch = str(bill.get("branch_code") or branch_code or "").strip()
+
+        meds = bill.get("medicine_particulars") or []
+        updated_meds = []
+        dispatched_items = []
+
+        for med in meds:
+            if not isinstance(med, dict):
+                updated_meds.append(med)
+                continue
+
+            is_deleted = bool(med.get("is_deleted") or med.get("deleted_is"))
+            is_sl = bool(med.get("save_later") or med.get("is_save_later"))
+            curr_disp = float(med.get("dispatched_qty", 0) or 0)
+            curr_billed = float(med.get("billed_qty", 0) or 0) if med.get("billed_qty") is not None else None
+            orig_qty = float(med.get("qty") or med.get("quantity") or 0)
+
+            # Only process save_later items that have not been dispatched yet
+            if is_sl and not is_deleted and curr_disp <= 0 and orig_qty > 0:
+                item_id_val = med.get("item_id")
+                batch_number = str(med.get("batch_number") or "").strip()
+
+                # Check stock availability
+                stock_q = {"item_id": item_id_val, "batch_number": batch_number}
+                if bill_outlet:
+                    stock_q["outlet_code"] = bill_outlet
+                stk = stock_collection.find_one(stock_q)
+                if not stk:
+                    stock_q_no_outlet = {"item_id": item_id_val, "batch_number": batch_number}
+                    stk = stock_collection.find_one(stock_q_no_outlet)
+
+                avail = 0.0
+                if stk:
+                    total_stk = float(stk.get("quantity") or stk.get("available_stock") or 0)
+                    sold_stk = float(stk.get("sold_quantity") or 0)
+                    blocked_stk = float(stk.get("blocked_quantity") or 0)
+                    avail = max(0.0, total_stk - sold_stk - blocked_stk)
+
+                dispatch_qty = min(orig_qty, avail) if avail > 0 else 0.0
+
+                # Update stock: sold_quantity += dispatch_qty, blocked_quantity -= any blocked
+                if dispatch_qty > 0 and stk:
+                    stk_filter = {"_id": stk["_id"]}
+                    inc_ops = {"sold_quantity": dispatch_qty}
+                    # Also release any blocked quantity for this item (was set when estimate was saved)
+                    blocked_this = float(stk.get("blocked_quantity") or 0)
+                    if blocked_this > 0:
+                        inc_ops["blocked_quantity"] = -min(blocked_this, orig_qty)
+                    stock_collection.update_one(stk_filter, {"$inc": inc_ops})
+
+                # Update medicine entry
+                updated_med = dict(med)
+                updated_med["save_later"] = False
+                updated_med["is_save_later"] = False
+                updated_med["dispatched_qty"] = dispatch_qty
+                updated_med["billed_qty"] = dispatch_qty
+
+                # Add edit_history entry
+                history = list(updated_med.get("edit_history") or [])
+                history.append({
+                    "action": "dispatched",
+                    "qty": dispatch_qty,
+                    "timestamp": datetime.utcnow().isoformat(),
+                    "edited_by": employee_id,
+                    "note": "Dispatched from View Bills (stock available)"
+                })
+                updated_med["edit_history"] = history
+
+                dispatched_items.append({
+                    "item_id": item_id_val,
+                    "batch_number": batch_number,
+                    "dispatch_qty": dispatch_qty,
+                    "available_stock": avail
+                })
+
+                updated_meds.append(updated_med)
+            else:
+                updated_meds.append(med)
+
+        if not dispatched_items:
+            return Response({
+                "success": False,
+                "error": "No pending save-later items found to dispatch, or stock is insufficient."
+            }, status=400)
+
+        # Save updated medicine_particulars to bill
+        bill_collection.update_one(
+            {"Bill_id": Bill_id_int},
+            {"$set": {
+                "medicine_particulars": updated_meds,
+                "lastmodified_by": employee_id,
+                "lastmodified_date": datetime.utcnow()
+            }}
+        )
+
+        return Response({
+            "success": True,
+            "message": f"Dispatched {len(dispatched_items)} item(s) successfully.",
+            "dispatched": dispatched_items
+        })
+
+    except Exception as e:
+        return Response({"success": False, "error": str(e)}, status=500)
 
 
 @api_view(["GET"])
@@ -3021,6 +3539,28 @@ def collect_oppharmacy_payment(request):
                     {"$inc": {"sold_quantity": qty, "blocked_quantity": -qty}}
                 )
 
+            # Sync Django ORM PharmacyStock model
+            try:
+                from ..models import PharmacyStock
+                p_qs = PharmacyStock.objects.filter(
+                    outlet_code=resolved_outlet,
+                    batch_number=bn_str
+                )
+                try:
+                    p_qs = p_qs.filter(item_id=int(item_id))
+                except Exception:
+                    p_qs = p_qs.filter(item_id=item_id)
+                for p_obj in p_qs:
+                    cur_b = float(p_obj.blocked_quantity or 0)
+                    cur_s = float(p_obj.sold_quantity or 0)
+                    rel = min(qty, cur_b) if cur_b > 0 else 0.0
+                    p_obj.sold_quantity = cur_s + qty
+                    if rel > 0:
+                        p_obj.blocked_quantity = max(0.0, cur_b - rel)
+                    p_obj.save(update_fields=["sold_quantity", "blocked_quantity"])
+            except Exception:
+                pass
+
         # =====================================================
         # UPDATE BILL
         # =====================================================
@@ -3397,7 +3937,7 @@ def pharmacy_medicinechart(request):
 
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
+        outlet_code   = resolve_request_outlet(request, data)
 
         # Determine client's explicitly requested / active outlet (from payload, query param, or header)
         requested_outlet = (
@@ -3442,7 +3982,7 @@ def pharmacy_medicinechart(request):
         base_mongo_filter = {
             "hospital_code": hospital_code,
             "branch_code": branch_code,
-            "billing_status": {"$in": ["Pending", "Processing", "Billed", "Completed", "Paid"]},
+            "billing_status": {"$in": ["Pending", "Processing", "Billed", "Completed", "Paid", "Estimate"]},
             "is_cancelled": {"$ne": True},
             "is_deleted": {"$ne": True},
             "is_ward_request": True
@@ -3861,18 +4401,27 @@ def pharmacy_medicinechart(request):
 
             # Check if this bill has any pending or save-later items
             has_pending_items = False
+            has_dispatched_items = False
             for itm in items:
                 if isinstance(itm, dict):
+                    if itm.get("is_deleted") or itm.get("deleted_is"):
+                        continue
                     i_orig = float(itm.get("qty") or itm.get("quantity") or 0)
                     i_disp = float(itm.get("dispatched_qty", 0) or 0)
-                    i_sl = bool(itm.get("save_later") or itm.get("is_save_later"))
-                    if (i_orig - i_disp > 0) or i_sl:
+                    i_sl = bool(itm.get("is_out_of_stock") or itm.get("save_later") or itm.get("is_save_later"))
+                    if (i_orig > i_disp) or (i_sl and i_disp <= 0):
                         has_pending_items = True
-                        break
+                    if i_disp > 0:
+                        has_dispatched_items = True
 
             is_completed_bill = (not has_pending_items) and str(bill.get("billing_status", "")).strip().lower() in ["billed", "paid", "completed"]
             if has_pending_items:
-                bill["billing_status"] = "Processing"
+                # Only mark as Processing if at least one item has been dispatched;
+                # otherwise keep as Pending (nothing dispatched yet)
+                if has_dispatched_items:
+                    bill["billing_status"] = "Processing"
+                else:
+                    bill["billing_status"] = "Pending"
                 bill["is_dispatched"] = False
 
             for item in items:
@@ -3883,9 +4432,9 @@ def pharmacy_medicinechart(request):
                 orig_qty = float(item.get("qty") or item.get("quantity") or 0)
                 disp_qty = float(item.get("dispatched_qty", 0) or 0)
                 pending_qty = max(0.0, orig_qty - disp_qty)
-                is_sl = bool(item.get("save_later") or item.get("is_save_later"))
+                is_sl = bool(item.get("is_out_of_stock") or item.get("save_later") or item.get("is_save_later"))
 
-                # Only truly deleted items without pending quantity or save_later are excluded
+                # Only truly deleted items without pending quantity or out-of-stock pending are excluded
                 if (item.get("is_deleted") or item.get("deleted_is")) and not is_sl and pending_qty <= 0:
                     continue
 
@@ -3895,6 +4444,11 @@ def pharmacy_medicinechart(request):
                         continue
 
                 stock_info = resolve_medicine_stock_details(item, items_stock_data)
+
+                # For OLET001 out-of-stock items: only display in Medicine Chart once restocked (available_stock > 0)
+                if not is_completed_bill and is_sl and disp_qty <= 0:
+                    if _safe_float(stock_info.get("available_stock")) <= 0:
+                        continue
 
                 clean_orig = int(orig_qty) if orig_qty.is_integer() else orig_qty
                 clean_disp = int(disp_qty) if disp_qty.is_integer() else disp_qty
@@ -3910,10 +4464,11 @@ def pharmacy_medicinechart(request):
                 mapped_items.append({
                     **item,
                     **stock_info,
-                    "qty": line_qty,
+                    "qty": clean_orig,
                     "requested_qty": clean_orig,
                     "dispatched_qty": clean_disp,
                     "pending_qty": clean_pending,
+                    "line_qty": line_qty,
                     "unit_cgst_amt": unit_c,
                     "unit_sgst_amt": unit_s,
                     "CGST_Amt": line_c,
@@ -4274,7 +4829,7 @@ def substitute_medicine(request):
         # ── Auth context ──────────────────────────────────────────────
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
+        outlet_code   = resolve_request_outlet(request, data)
         employee_id = data.get("auth-user-id")
 
         if not hospital_code or not branch_code or not outlet_code:
@@ -4355,7 +4910,11 @@ def substitute_medicine(request):
                 })
 
                 # Replace in-place: substitute carries the history, old entry dropped
-                substitute_item_clean = {k: v for k, v in substitute_item.items() if k != "item_name"}
+                # Do not store batch_number / available_stock on Medicine Chart — FEFO allocates at Convert to Bill
+                substitute_item_clean = {
+                    k: v for k, v in substitute_item.items()
+                    if k not in ("item_name", "medicine_name", "batch_number", "batch_no", "batch", "expiry_date", "available_stock", "stock_qty")
+                }
                 substitute_item_clean["edit_history"] = med_edit_history
                 # Carry forward prescription details (dosage, noOfDays, dose, doseunit, instruction, etc.)
                 for field in ["dosage", "noOfDays", "no_of_days", "dose", "doseunit", "doseUnit", "instruction", "route", "remark", "dispatched_qty"]:
@@ -4370,18 +4929,13 @@ def substitute_medicine(request):
             return Response({"error": "Matching medicine not found in bill"}, status=404)
 
         # ── Persist ───────────────────────────────────────────────────
-        sub_outlet = bill.get("outlet_code") or (outlet_code[0] if isinstance(outlet_code, (list, tuple)) and outlet_code else (outlet_code or "OLET001"))
+        updated_medicines = clean_medicine_particulars(updated_medicines)
         bill_collection.update_one(
             {"_id": bill["_id"]},
             {
                 "$set": {
                     "medicine_particulars": updated_medicines,
                     "lastmodified_date":    datetime.utcnow(),
-                    "lastmodified_context": {
-                        "hospital_code": hospital_code,
-                        "branch_code":   branch_code,
-                        "outlet_code":   sub_outlet,
-                    },
                 }
             }
         )
@@ -4447,7 +5001,7 @@ def finalize_bill(request):
         # =====================================================
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
+        outlet_code   = resolve_request_outlet(request, data)
         employee_id   = data.get("auth-user-id")
 
         print("hospital_code_finalize_bill:", hospital_code)
@@ -4714,20 +5268,37 @@ def finalize_bill(request):
         orig_particulars = bill.get("medicine_particulars", [])
 
         # Build lookup of actual items billed in this transaction
+        outlet_norm_fin = str(outlet_code or "").strip().upper()
+        if outlet_norm_fin == "OLET002":
+            for med in medicines_to_use:
+                if not isinstance(med, dict) or med.get("is_deleted") or med.get("deleted_is"):
+                    continue
+                is_oos_fin = bool(
+                    med.get("is_out_of_stock")
+                    or med.get("is_nil_stock")
+                    or (med.get("available_stock") is not None and med.get("available_stock") != 9999 and float(med.get("available_stock", 0) or 0) <= 0)
+                    or float(med.get("billed_qty") if med.get("billed_qty") is not None else (med.get("qty") or med.get("quantity") or 0)) <= 0
+                )
+                if is_oos_fin:
+                    return Response({
+                        "success": False,
+                        "error": "Out of stock items cannot be billed. Please delete the out-of-stock item(s) to proceed with billing."
+                    }, status=400)
+
         billed_items_map = {}
         for med in medicines_to_use:
             if not isinstance(med, dict) or med.get("is_deleted") or med.get("deleted_is"):
                 continue
+            m_iid = med.get("item_id")
+            m_qty = float(med.get("billed_qty") if med.get("billed_qty") is not None else (med.get("qty") or med.get("quantity") or 0))
             is_sl = bool(
-                med.get("save_later")
+                med.get("is_out_of_stock")
+                or med.get("save_later")
                 or med.get("is_save_later")
-                or med.get("billed_qty") == 0
-                or (float(med.get("total") or 0) == 0 and float(med.get("calculated_price") or 0) == 0 and float(med.get("mrp") or 0) == 0)
+                or m_qty <= 0
             )
             if is_sl:
                 continue
-            m_iid = med.get("item_id")
-            m_qty = float(med.get("billed_qty") if med.get("billed_qty") is not None else (med.get("qty") or med.get("quantity") or 0))
             if m_iid is not None and m_qty > 0:
                 billed_items_map[str(m_iid)] = m_qty
                 try:
@@ -4776,29 +5347,43 @@ def finalize_bill(request):
                 orig_req_qty = float(orig_m.get("requested_qty") or orig_m.get("qty") or orig_m.get("quantity") or 0)
                 prev_disp = float(orig_m.get("dispatched_qty", 0) or 0)
 
-                # Check if item is marked save_later
-                sm_match = next((dm for dm in medicines_to_use if str(dm.get("item_id")) == str(m_iid)), None)
-                is_sm_sl = bool(
-                    (sm_match and (sm_match.get("save_later") or sm_match.get("is_save_later"))) or
-                    orig_m.get("save_later") or
-                    orig_m.get("is_save_later")
-                )
-
                 # Check if item is deleted either in orig or in frontend payload
-                is_del = (
-                    not is_sm_sl and (
-                        orig_m.get("deleted_is") is True or
-                        orig_m.get("is_deleted") is True or
-                        any((str(dm.get("item_id")) == str(m_iid) and (dm.get("deleted_is") or dm.get("is_deleted")) and not (dm.get("save_later") or dm.get("is_save_later"))) for dm in medicines_to_use)
-                    )
+                sm_match = next((dm for dm in medicines_to_use if str(dm.get("item_id")) == str(m_iid)), None)
+                is_del = bool(
+                    orig_m.get("deleted_is") is True
+                    or orig_m.get("is_deleted") is True
+                    or (sm_match and (sm_match.get("deleted_is") is True or sm_match.get("is_deleted") is True))
                 )
-
-                # If the item still has undispached requested quantity (out of stock / pending), it is NOT deleted!
-                if orig_req_qty > prev_disp and is_sm_sl:
-                    is_del = False
 
                 if is_del:
-                    continue  # Only genuinely cancelled/deleted items do NOT count towards pending dispatch!
+                    del_item = dict(sm_match if sm_match else orig_m)
+                    del_item["is_deleted"] = True
+                    del_item["save_later"] = False
+                    del_item["dispatched_qty"] = prev_disp
+                    del_item["billed_qty"] = 0.0
+                    del_item["calculated_price"] = 0.0
+                    del_item["total"] = 0.0
+                    del_item["discount_amount"] = 0.0
+                    del_item["discount_value"] = 0.0
+                    del_item["discount"] = 0.0
+                    del_item["CGST_Amt"] = 0.0
+                    del_item["SGST_Amt"] = 0.0
+                    del_item["taxable_value"] = 0.0
+                    del_item.pop("deleted_is", None)
+                    del_item.pop("is_save_later", None)
+                    updated_orig_meds.append(del_item)
+                    continue
+
+                # Check if item is marked save_later
+                if sm_match is not None:
+                    sm_b_qty = float(sm_match.get("billed_qty") if sm_match.get("billed_qty") is not None else (sm_match.get("qty") or sm_match.get("quantity") or 0))
+                    is_sm_sl = bool(
+                        sm_match.get("save_later")
+                        or sm_match.get("is_save_later")
+                        or sm_b_qty <= 0
+                    )
+                else:
+                    is_sm_sl = bool(orig_m.get("save_later") or orig_m.get("is_save_later"))
 
                 # Actual quantity entered and billed right now
                 billed_qty = float(
@@ -4825,251 +5410,6 @@ def finalize_bill(request):
                 u_item.pop("last_billed_qty", None)
                 updated_orig_meds.append(u_item)
 
-        # =====================================================
-        # ✅ GENERATE BILL NO
-        # =====================================================
-        is_save_later_only = bool(data.get("save_later_only")) or (is_ward and not billed_items_map)
-
-        fy = get_financial_year()
-        new_bill_no = bill.get("bill_no")
-        bill_date   = bill.get("bill_date")
-        if not is_save_later_only:
-            if not new_bill_no or str(new_bill_no).startswith("MR"):
-                new_bill_no = get_next_pharmacy_bill_no(
-                    outlet_code=bill_outlet,
-                    fy=fy,
-                    db_instance=mongo_db
-                )
-                bill_date = datetime.utcnow()
-            elif not bill_date:
-                bill_date = datetime.utcnow()
-
-        # =====================================================
-        # ✅ PREPARE MEDICINE HISTORY
-        # =====================================================
-        # Build a map of DB medicines so we can detect qty changes
-        db_medicines_map = {
-            (str(m.get("item_id")), str(m.get("batch_number", ""))): m
-            for m in bill.get("medicine_particulars", [])
-        }
-
-        medicine_history = []
-
-        for med in medicines_to_use:
-
-            if med.get("is_deleted"):
-                continue
-
-            try:
-                item_id = int(med.get("item_id", 0))
-            except Exception:
-                item_id = 0
-
-            try:
-                qty = float(
-                    med.get("qty")
-                    or med.get("quantity")
-                    or 0
-                )
-            except Exception:
-                qty = 0
-
-            try:
-                price = float(
-                    med.get("price")
-                    or med.get("mrp")
-                    or med.get("rate")
-                    or 0
-                )
-            except Exception:
-                price = 0
-
-            calculated_price = round(qty * price, 2)
-
-            # ── Carry forward existing edit_history for this item ─────────
-            edit_history = list(med.get("edit_history") or [])
-
-            # ── FIX 3: Only record qty change if something actually changed ─
-            # Do NOT add any entry just because billing happened.
-            # edit_history inside medicine_particulars = changes only.
-            db_key = (str(item_id), str(med.get("batch_number", "")))
-            db_med = db_medicines_map.get(db_key)
-            if db_med is not None:
-                db_qty = float(
-                    db_med.get("qty")
-                    or db_med.get("quantity")
-                    or 0
-                )
-                if db_qty != qty:
-                    # Only then record — qty was actually changed by the user
-                    diff = qty - db_qty
-                    edit_history.append({
-                        "action":        "qty_changed_at_billing",
-                        "old_qty":        db_qty,
-                        "new_qty":        qty,
-                        "blocked_change": diff,
-                        "timestamp":      now_ts.isoformat(),
-                        "edited_by":      employee_id,
-                    })
-
-            bn_val = str(med.get("batch_number") or med.get("batch_no") or "").strip()
-            if not bn_val or bn_val.lower() == "none" or bn_val.lower() == "null" or bn_val == "N/A":
-                try:
-                    stk = bill_collection.database["hospital_pharmacystock"].find_one({"item_id": item_id})
-                    if stk and stk.get("batch_number"):
-                        bn_val = str(stk["batch_number"]).strip()
-                except Exception:
-                    pass
-
-            # Resolve MRP directly from hospital_pharmacystock
-            resolved_mrp = None
-            resolved_sp = None
-            if item_id and bn_val:
-                try:
-                    stk_rec = bill_collection.database["hospital_pharmacystock"].find_one({"item_id": item_id, "batch_number": bn_val})
-                    if not stk_rec and str(item_id).isdigit():
-                        stk_rec = bill_collection.database["hospital_pharmacystock"].find_one({"item_id": int(item_id), "batch_number": bn_val})
-                    if stk_rec and stk_rec.get("mrp") is not None:
-                        val = float(str(stk_rec["mrp"]))
-                        if val > 0:
-                            resolved_mrp = val
-                except Exception:
-                    pass
-
-            final_mrp = resolved_mrp if resolved_mrp is not None else float(med.get("mrp") or med.get("price") or price or 0)
-            final_price = final_mrp
-            calculated_price = round(qty * final_mrp, 2)
-
-            med_is_consumable = med.get("is_consumable_items")
-            if med_is_consumable is None:
-                p_item = mongo_db["hospital_pharmacyitem"].find_one(
-                    {"item_id": item_id, "hospital_code": hospital_code},
-                    {"is_consumable_items": 1}
-                )
-                med_is_consumable = bool(p_item.get("is_consumable_items", False)) if p_item else False
-            else:
-                med_is_consumable = bool(med_is_consumable)
-
-            dosage_val = med.get("dosage") or (db_med.get("dosage") if db_med else "") or ""
-            no_days_val = med.get("noOfDays") or med.get("no_of_days") or (db_med.get("noOfDays") if db_med else "") or ""
-            dose_val = med.get("dose") or (db_med.get("dose") if db_med else "") or ""
-            doseunit_val = med.get("doseunit") or med.get("doseUnit") or (db_med.get("doseunit") if db_med else "") or ""
-            instruction_val = med.get("instruction") or (db_med.get("instruction") if db_med else "") or ""
-            route_val = med.get("route") or (db_med.get("route") if db_med else "") or ""
-
-            med_entry = {
-                "item_id":          item_id,
-                "batch_number":     bn_val,
-                "qty":              qty,
-                "calculated_price": calculated_price,
-                "discount":         med.get("discount", 0),
-                "tax":              med.get("tax", 0),
-                "mrp":              final_mrp,
-                "expiry_date":      med.get("expiry_date"),
-                "dosage":           dosage_val,
-                "noOfDays":         no_days_val,
-                "dose":             dose_val,
-                "doseunit":         doseunit_val,
-                "instruction":      instruction_val,
-                "route":            route_val,
-                "action":           "finalized",
-                "edited_by":        employee_id,
-                "edited_at":        now_ts,
-            }
-            if med_is_consumable:
-                med_entry["is_consumable_items"] = True
-
-            # ✅ FIX 3: Only store edit_history inside medicine_particulars
-            # if there were actual changes (qty edited before billing).
-            # If nothing changed — no edit_history key stored at all.
-            if edit_history:
-                med_entry["edit_history"] = edit_history
-
-            medicine_history.append(med_entry)
-
-        # =====================================================
-        # ✅ STOCK UPDATE
-        # =====================================================
-        for med in medicines_to_use:
-
-            if med.get("is_deleted"):
-                continue
-
-            try:
-                item_id = int(med.get("item_id"))
-                batch   = str(med.get("batch_number")).strip()
-                qty     = float(
-                    med.get("qty")
-                    or med.get("quantity")
-                    or 0
-                )
-
-            except Exception as e:
-                print("Skipping invalid med:", med, "Error:", e)
-                continue
-
-            if qty <= 0:
-                continue
-
-            result = stock_collection.update_one(
-                {
-                    "item_id":       item_id,
-                    "batch_number":  batch,
-                    "hospital_code": hospital_code,
-                    "branch_code":   branch_code,
-                    "outlet_code":   bill_outlet,
-                },
-                {
-                    "$inc": {
-                        "blocked_quantity": qty
-                    }
-                },
-                upsert=False,
-            )
-
-            print("STOCK FILTER:", {
-                "item_id":       item_id,
-                "batch_number":  batch,
-                "hospital_code": hospital_code,
-                "branch_code":   branch_code,
-                "outlet_code":   bill_outlet,
-            })
-
-            print(
-                "MATCHED:",   result.matched_count,
-                "MODIFIED:",  result.modified_count,
-            )
-
-        # =====================================================
-        # ✅ UPDATE BILL
-        # =====================================================
-        set_payload = {
-
-            "billing_status":       "Billed",
-
-            "billed_id":            employee_id,
-
-            # ✅ NEW: mark as dispatched when billing is finalised
-            "is_dispatched":        True,
-
-            "lastmodified_date":    now_ts,
-            "lastmodified_by":      employee_id,
-
-            # ✅ Store updated medicine list (with edit_history per item)
-            "medicine_particulars": medicine_history,
-        }
-
-        # Persist updated total / net amounts if frontend sent them
-        if frontend_total is not None:
-            set_payload["total_amount"] = total_amount_to_use
-        if frontend_net_amount is not None:
-            set_payload["net_amount"] = float(frontend_net_amount)
-        if frontend_overall_discount_type is not None:
-            set_payload["overall_discount_type"] = frontend_overall_discount_type
-        if frontend_overall_discount_value is not None:
-            set_payload["overall_discount_value"] = float(frontend_overall_discount_value)
-        if frontend_overall_discount_amount is not None:
-            set_payload["overall_discount_amount"] = float(frontend_overall_discount_amount)
         # Determine if patient is an insurance patient
         cust_type_val = str(
             data.get("customer_type")
@@ -5105,6 +5445,384 @@ def finalize_bill(request):
         is_ot = existing_bm == "OT REQUEST" or req_no.startswith("OT")
         is_discharge = "DISCHARGE" in existing_bm
 
+        # Resolve patient name and age
+        resolved_p_name = (
+            bill.get("patientname")
+            or bill.get("patient_name")
+            or data.get("patient_name")
+            or data.get("patientname")
+        )
+        if not resolved_p_name and bill.get("uhid"):
+            try:
+                p_doc = mongo_db["hospital_patient"].find_one({"uhid": bill.get("uhid")})
+                if p_doc:
+                    sal = (p_doc.get("salutation") or "").strip()
+                    fn  = (p_doc.get("firstName") or "").strip()
+                    ln  = (p_doc.get("lastName") or "").strip()
+                    resolved_p_name = " ".join(f"{sal} {fn} {ln}".split()).strip()
+            except Exception:
+                pass
+
+        resolved_age = bill.get("age") or data.get("age")
+
+        # Sanitize medicines so ALL normal billing fields are stored (taxable_value, product_value, CGST, SGST, discount, total, etc.)
+        sanitized_meds = sanitize_medicines(medicines_to_use, outlet_code=bill.get("outlet_code") or data.get("outlet_code"))
+
+        billed_particulars = []
+        out_of_stock_particulars = []
+
+        if is_ward:
+            billed_map = {}
+            for sm in sanitized_meds:
+                m_iid = sm.get("item_id")
+                if m_iid is not None:
+                    billed_map[str(m_iid)] = sm
+                    try:
+                        billed_map[int(m_iid)] = sm
+                    except Exception:
+                        pass
+
+            handled_iids = set()
+
+            for orig_m in orig_particulars:
+                if not isinstance(orig_m, dict):
+                    continue
+                m_iid = orig_m.get("item_id")
+                handled_iids.add(str(m_iid))
+                try:
+                    handled_iids.add(int(m_iid))
+                except Exception:
+                    pass
+
+                orig_req_qty = float(orig_m.get("requested_qty") or orig_m.get("qty") or orig_m.get("quantity") or 0)
+                prev_disp = float(orig_m.get("dispatched_qty", 0) or 0)
+
+                billed_sm = (
+                    billed_map.get(m_iid)
+                    or billed_map.get(str(m_iid))
+                    or (billed_map.get(int(m_iid)) if str(m_iid).isdigit() else None)
+                )
+                if billed_sm is not None:
+                    sm_b_qty = float(billed_sm.get("billed_qty") if billed_sm.get("billed_qty") is not None else (billed_sm.get("qty") or billed_sm.get("quantity") or 0))
+                    is_sm_sl = bool(
+                        billed_sm.get("is_nil_stock")
+                        or (billed_sm.get("available_stock") is not None and billed_sm.get("available_stock") != 9999 and float(billed_sm.get("available_stock", 0) or 0) <= 0)
+                        or sm_b_qty <= 0
+                    )
+                else:
+                    is_sm_sl = bool(orig_m.get("save_later") or orig_m.get("is_save_later"))
+
+                # Check if item was deleted in frontend or marked deleted
+                is_del = bool(
+                    orig_m.get("deleted_is") is True
+                    or orig_m.get("is_deleted") is True
+                    or (billed_sm and (billed_sm.get("deleted_is") is True or billed_sm.get("is_deleted") is True))
+                )
+
+                if is_del:
+                    del_entry = dict(billed_sm if billed_sm else orig_m)
+                    del_entry.pop("item_name", None)
+                    del_entry.pop("name", None)
+                    del_entry.pop("medicine_name", None)
+                    del_entry["qty"] = orig_req_qty if orig_req_qty > 0 else float(orig_m.get("qty", 1))
+                    del_entry["is_deleted"] = True
+                    del_entry["save_later"] = False
+                    del_entry["billed_qty"] = 0.0
+                    del_entry["dispatched_qty"] = prev_disp
+                    del_entry["calculated_price"] = 0.0
+                    del_entry["total"] = 0.0
+                    del_entry["discount_amount"] = 0.0
+                    del_entry["discount_value"] = 0.0
+                    del_entry["discount"] = 0.0
+                    del_entry["CGST_Amt"] = 0.0
+                    del_entry["SGST_Amt"] = 0.0
+                    del_entry["taxable_value"] = 0.0
+                    del_entry.pop("deleted_is", None)
+                    del_entry.pop("is_save_later", None)
+                    del_entry.pop("product_value", None)
+                    del_entry.pop("taxable_value", None)
+                    del_entry.pop("requested_qty", None)
+                    del_entry.pop("pending_qty", None)
+                    del_entry.pop("last_billed_qty", None)
+                    del_eh = list(del_entry.get("edit_history") or [])
+                    if not any(isinstance(h, dict) and h.get("action") == "medicine_deleted" for h in del_eh):
+                        del_eh.append({
+                            "action": "medicine_deleted",
+                            "qty_deleted": del_entry["qty"],
+                            "blocked_change": -del_entry["qty"],
+                            "timestamp": datetime.utcnow().isoformat(),
+                            "edited_by": employee_id,
+                        })
+                    del_entry["edit_history"] = del_eh
+                    billed_particulars.append(del_entry)
+                    continue
+
+                if billed_sm and not is_sm_sl:
+                    billed_qty = float(billed_sm.get("billed_qty") if billed_sm.get("billed_qty") is not None else billed_sm.get("qty", 0))
+                else:
+                    billed_qty = 0.0
+
+                frontend_disp = float(billed_sm.get("dispatched_qty", 0) or 0) if billed_sm else 0.0
+                if frontend_disp > 0:
+                    new_disp = min(orig_req_qty, frontend_disp) if orig_req_qty > 0 else frontend_disp
+                else:
+                    new_disp = min(orig_req_qty, prev_disp + billed_qty) if orig_req_qty > 0 else (prev_disp + billed_qty)
+                pending_qty = max(0.0, orig_req_qty - new_disp)
+
+                if billed_sm and billed_qty > 0 and not is_sm_sl:
+                    item_entry = dict(billed_sm)
+                    item_entry.pop("item_name", None)
+                    item_entry.pop("name", None)
+                    item_entry.pop("medicine_name", None)
+                    item_entry["qty"] = orig_req_qty if orig_req_qty > 0 else float(orig_m.get("qty", billed_qty))
+                    item_entry["dispatched_qty"] = new_disp
+                    item_entry["billed_qty"] = billed_qty
+                    item_entry["is_deleted"] = False
+                    item_entry["is_out_of_stock"] = False
+                    item_entry.pop("save_later", None)
+                    item_entry.pop("is_save_later", None)
+                    unit_mrp = float(item_entry.get("mrp") or item_entry.get("price") or 0)
+                    if unit_mrp > 0 and billed_qty > 0:
+                        calc_p = round(unit_mrp * billed_qty, 2)
+                        item_entry["calculated_price"] = calc_p
+                        cgst_p = float(item_entry.get("CGST_Percentage") or 0)
+                        sgst_p = float(item_entry.get("SGST_Percentage") or 0)
+                        tot_gst = cgst_p + sgst_p
+                        p_val = round(calc_p / (1.0 + tot_gst / 100.0), 4) if tot_gst > 0 else calc_p
+                        disc_a = float(item_entry.get("discount_amount") or 0)
+                        taxable_val = max(0.0, p_val - disc_a)
+                        if cgst_p > 0:
+                            item_entry["CGST_Amt"] = round((taxable_val * cgst_p) / 100.0, 2)
+                        if sgst_p > 0:
+                            item_entry["SGST_Amt"] = round((taxable_val * sgst_p) / 100.0, 2)
+                        item_entry["total"] = calc_p
+                    item_entry.pop("product_value", None)
+                    item_entry.pop("taxable_value", None)
+                    item_entry.pop("deleted_is", None)
+                    item_entry.pop("is_save_later", None)
+                    item_entry.pop("requested_qty", None)
+                    item_entry.pop("pending_qty", None)
+                    item_entry.pop("last_billed_qty", None)
+                    eh = list(item_entry.get("edit_history") or [])
+                    expected_pending = max(0.0, orig_req_qty - prev_disp) if orig_req_qty > 0 else float(orig_m.get("qty", billed_qty))
+                    if billed_qty != expected_pending:
+                        diff_q = billed_qty - expected_pending
+                        eh.append({
+                            "action": "qty_added" if diff_q > 0 else "qty_deleted",
+                            "old_qty": expected_pending,
+                            "new_qty": billed_qty,
+                            "blocked_change": diff_q,
+                            "timestamp": datetime.utcnow().isoformat(),
+                            "edited_by": employee_id,
+                        })
+                    item_entry["edit_history"] = eh
+                    billed_particulars.append(item_entry)
+                else:
+                    item_entry = dict(orig_m)
+                    item_entry.pop("item_name", None)
+                    item_entry.pop("name", None)
+                    item_entry.pop("medicine_name", None)
+                    item_entry["qty"] = orig_req_qty if orig_req_qty > 0 else float(orig_m.get("qty", 1))
+                    item_entry["dispatched_qty"] = prev_disp
+                    # Maintain previously billed quantity (or prev_disp if already dispatched), NEVER reset to 0!
+                    prev_billed = float(orig_m.get("billed_qty") if orig_m.get("billed_qty") is not None else prev_disp)
+                    if prev_disp > 0 and prev_billed == 0.0:
+                        prev_billed = prev_disp
+                    item_entry["billed_qty"] = prev_billed
+                    item_entry["is_deleted"] = False
+                    if prev_disp > 0:
+                        item_entry["is_out_of_stock"] = False
+                    else:
+                        item_entry["is_out_of_stock"] = bool(orig_m.get("is_out_of_stock") or orig_m.get("save_later") or orig_m.get("is_save_later"))
+                    item_entry.pop("save_later", None)
+                    item_entry.pop("name", None)
+                    item_entry.pop("medicine_name", None)
+                    item_entry.pop("product_value", None)
+                    item_entry.pop("taxable_value", None)
+                    item_entry.pop("deleted_is", None)
+                    item_entry.pop("is_save_later", None)
+                    item_entry.pop("requested_qty", None)
+                    item_entry.pop("pending_qty", None)
+                    item_entry.pop("last_billed_qty", None)
+                    billed_particulars.append(item_entry)
+
+            for sm in sanitized_meds:
+                sm_iid = sm.get("item_id")
+                if sm_iid not in handled_iids and str(sm_iid) not in handled_iids:
+                    if sm.get("deleted_is") or sm.get("is_deleted"):
+                        continue
+                    is_sm_sl = bool(
+                        sm.get("save_later")
+                        or sm.get("is_save_later")
+                        or sm.get("is_nil_stock")
+                        or (sm.get("available_stock") is not None and sm.get("available_stock") != 9999 and float(sm.get("available_stock", 0) or 0) <= 0)
+                        or sm.get("billed_qty") == 0
+                        or (float(sm.get("total") or 0) == 0 and float(sm.get("calculated_price") or 0) == 0 and float(sm.get("mrp") or 0) == 0)
+                    )
+                    b_qty = float(sm.get("billed_qty") if sm.get("billed_qty") is not None else sm.get("qty", 0)) if not is_sm_sl else 0.0
+                    item_entry = dict(sm)
+                    item_entry.pop("item_name", None)
+                    item_entry.pop("name", None)
+                    item_entry.pop("medicine_name", None)
+                    item_entry.pop("product_value", None)
+                    item_entry.pop("taxable_value", None)
+                    item_entry.pop("requested_qty", None)
+                    item_entry.pop("pending_qty", None)
+                    item_entry.pop("last_billed_qty", None)
+                    eh = item_entry.pop("edit_history", None) or []
+                    item_entry["edit_history"] = eh
+                    if not is_sm_sl and b_qty > 0:
+                        item_entry["qty"] = b_qty
+                        item_entry["dispatched_qty"] = b_qty
+                        item_entry["billed_qty"] = b_qty
+                        item_entry["is_out_of_stock"] = False
+                        item_entry.pop("save_later", None)
+                        item_entry.pop("is_save_later", None)
+                        billed_particulars.append(item_entry)
+                    else:
+                        item_entry["qty"] = float(sm.get("qty", 1))
+                        item_entry["dispatched_qty"] = 0
+                        item_entry["billed_qty"] = 0.0
+                        item_entry["is_out_of_stock"] = True
+                        item_entry.pop("save_later", None)
+                        item_entry.pop("deleted_is", None)
+                        item_entry.pop("is_save_later", None)
+                        billed_particulars.append(item_entry)
+        else:
+            for sm in sanitized_meds:
+                if sm.get("deleted_is") or sm.get("is_deleted"):
+                    continue
+                is_sm_sl = bool(
+                    sm.get("is_out_of_stock")
+                    or sm.get("save_later")
+                    or sm.get("is_save_later")
+                    or sm.get("is_nil_stock")
+                    or (sm.get("available_stock") is not None and sm.get("available_stock") != 9999 and float(sm.get("available_stock", 0) or 0) <= 0)
+                    or sm.get("billed_qty") == 0
+                    or (float(sm.get("total") or 0) == 0 and float(sm.get("calculated_price") or 0) == 0 and float(sm.get("mrp") or 0) == 0)
+                )
+                b_qty = 0.0 if is_sm_sl else float(sm.get("billed_qty") if sm.get("billed_qty") is not None else sm.get("qty", 0))
+                item_entry = dict(sm)
+                item_entry.pop("item_name", None)
+                item_entry.pop("name", None)
+                item_entry.pop("medicine_name", None)
+                item_entry.pop("product_value", None)
+                item_entry.pop("taxable_value", None)
+                item_entry.pop("requested_qty", None)
+                item_entry.pop("pending_qty", None)
+                item_entry.pop("last_billed_qty", None)
+                eh = item_entry.pop("edit_history", None) or []
+                item_entry["edit_history"] = eh
+                if not is_sm_sl and b_qty > 0:
+                    item_entry["qty"] = b_qty
+                    item_entry["dispatched_qty"] = b_qty
+                    item_entry["billed_qty"] = b_qty
+                    item_entry["is_out_of_stock"] = False
+                    item_entry.pop("save_later", None)
+                    item_entry.pop("is_save_later", None)
+                    billed_particulars.append(item_entry)
+                else:
+                    item_entry["qty"] = float(sm.get("qty", 1))
+                    item_entry["dispatched_qty"] = 0
+                    item_entry["billed_qty"] = 0.0
+                    item_entry["is_out_of_stock"] = True
+                    item_entry.pop("save_later", None)
+                    item_entry.pop("deleted_is", None)
+                    item_entry.pop("is_save_later", None)
+                    billed_particulars.append(item_entry)
+
+        has_billed = any(float(m.get("billed_qty") or 0) > 0 for m in billed_particulars if not m.get("is_deleted") and not m.get("deleted_is"))
+        has_pending = any(
+            float(m.get("qty", 0) or 0) > float(m.get("dispatched_qty", 0) or 0)
+            for m in billed_particulars
+            if not m.get("is_deleted") and not m.get("deleted_is")
+        )
+        has_out_of_stock = has_pending
+        is_save_later_only = bool(data.get("save_later_only")) or not has_billed
+        created_estimate_no = None
+
+        if has_billed:
+            fy = get_financial_year()
+            new_bill_no = bill.get("bill_no")
+            bill_date   = bill.get("bill_date")
+            if not new_bill_no or str(new_bill_no).startswith("MR"):
+                new_bill_no = get_next_pharmacy_bill_no(
+                    outlet_code=bill_outlet,
+                    fy=fy,
+                    db_instance=mongo_db
+                )
+                bill_date = datetime.utcnow()
+            elif not bill_date:
+                bill_date = datetime.utcnow()
+
+            # Stock update ONLY for items billed in THIS transaction
+            # When converting an Estimate -> Bill, only adjust blocked_quantity by the net qty diff
+            # (adds blocked_quantity if qty increased, releases if decreased/deleted, untouched if unchanged)
+            is_from_estimate = (
+                str(bill.get("billing_status") or "").strip().lower() == "estimate"
+                or bool(bill.get("estimate_no"))
+            )
+            if is_from_estimate:
+                est_new_meds = [
+                    {**m, "qty": float(m.get("billed_qty") if m.get("billed_qty") is not None else (m.get("qty") or 0))}
+                    for m in billed_particulars if isinstance(m, dict)
+                ]
+                adjust_blocked_stock(
+                    bill.get("medicine_particulars") or [],
+                    est_new_meds,
+                    hospital_code,
+                    branch_code,
+                    bill_outlet,
+                )
+                billed_particulars = track_medicine_edits(
+                    bill.get("medicine_particulars") or [],
+                    est_new_meds,
+                    employee_id,
+                )
+            else:
+                for med in billed_particulars:
+                    try:
+                        item_id = int(med.get("item_id"))
+                        batch   = str(med.get("batch_number")).strip()
+                        m_iid = med.get("item_id")
+                        curr_tx_qty = float(
+                            billed_items_map.get(m_iid)
+                            or billed_items_map.get(str(m_iid))
+                            or (billed_items_map.get(int(m_iid)) if str(m_iid).isdigit() else 0)
+                            or 0
+                        ) if is_ward else float(med.get("billed_qty") if med.get("billed_qty") is not None else 0)
+                    except Exception:
+                        continue
+                    if curr_tx_qty <= 0:
+                        continue
+                    stock_collection.update_one(
+                        {
+                            "item_id":       item_id,
+                            "batch_number":  batch,
+                            "hospital_code": hospital_code,
+                            "branch_code":   branch_code,
+                            "outlet_code":   bill_outlet,
+                        },
+                        {
+                            "$inc": {
+                                "blocked_quantity": curr_tx_qty
+                            }
+                        },
+                        upsert=False,
+                    )
+        else:
+            # All items out of stock: keep pending in Medicine Chart (never save as estimate)
+            new_bill_no = None
+            bill_date = None
+            created_estimate_no = None
+
+        # Build set_payload
+        set_payload = {
+            "billed_id":            employee_id,
+            "lastmodified_date":    now_ts,
+            "lastmodified_by":      employee_id,
+        }
+
         if is_ot:
             set_payload["billing_mode"] = "OT REQUEST"
         elif is_discharge:
@@ -5130,279 +5848,99 @@ def finalize_bill(request):
         else:
             set_payload["payment_mode"] = "Cash"
 
-        # Resolve patient name and age
-        resolved_p_name = (
-            bill.get("patientname")
-            or bill.get("patient_name")
-            or data.get("patient_name")
-            or data.get("patientname")
-        )
-        if not resolved_p_name and bill.get("uhid"):
-            try:
-                p_doc = mongo_db["hospital_patient"].find_one({"uhid": bill.get("uhid")})
-                if p_doc:
-                    sal = (p_doc.get("salutation") or "").strip()
-                    fn  = (p_doc.get("firstName") or "").strip()
-                    ln  = (p_doc.get("lastName") or "").strip()
-                    resolved_p_name = " ".join(f"{sal} {fn} {ln}".split()).strip()
-            except Exception:
-                pass
-
-        resolved_age = bill.get("age") or data.get("age")
-
-        # Sanitize medicines so ALL normal billing fields are stored (taxable_value, product_value, CGST, SGST, discount, total, etc.)
-        sanitized_meds = sanitize_medicines(medicines_to_use, outlet_code=bill.get("outlet_code") or data.get("outlet_code"))
-
-        if is_ward:
-            # Build lookup of billed items from sanitized_meds
-            billed_map = {}
-            for sm in sanitized_meds:
-                m_iid = sm.get("item_id")
-                if m_iid is not None:
-                    billed_map[str(m_iid)] = sm
-                    try:
-                        billed_map[int(m_iid)] = sm
-                    except Exception:
-                        pass
-
-            final_particulars = []
-            handled_iids = set()
-
-            for orig_m in orig_particulars:
-                if not isinstance(orig_m, dict):
-                    continue
-                m_iid = orig_m.get("item_id")
-                handled_iids.add(str(m_iid))
-                try:
-                    handled_iids.add(int(m_iid))
-                except Exception:
-                    pass
-
-                orig_req_qty = float(orig_m.get("requested_qty") or orig_m.get("qty") or orig_m.get("quantity") or 0)
-                prev_disp = float(orig_m.get("dispatched_qty", 0) or 0)
-
-                billed_sm = (
-                    billed_map.get(m_iid)
-                    or billed_map.get(str(m_iid))
-                    or (billed_map.get(int(m_iid)) if str(m_iid).isdigit() else None)
-                )
-                is_sm_sl = False
-                if billed_sm:
-                    is_sm_sl = bool(
-                        billed_sm.get("save_later")
-                        or billed_sm.get("is_save_later")
-                        or billed_sm.get("billed_qty") == 0
-                        or (float(billed_sm.get("total") or 0) == 0 and float(billed_sm.get("calculated_price") or 0) == 0 and float(billed_sm.get("mrp") or 0) == 0)
-                    )
-                is_sm_sl = is_sm_sl or bool(orig_m.get("save_later") or orig_m.get("is_save_later"))
-
-                # Check if item was deleted in frontend or marked deleted
-                is_del = (
-                    not is_sm_sl and (
-                        orig_m.get("deleted_is") is True or
-                        orig_m.get("is_deleted") is True or
-                        any((str(dm.get("item_id")) == str(m_iid) and (dm.get("deleted_is") or dm.get("is_deleted")) and not (dm.get("save_later") or dm.get("is_save_later"))) for dm in sanitized_meds)
-                    )
-                )
-
-                # Never delete an item that has remaining requested quantity
-                if orig_req_qty > prev_disp and is_sm_sl:
-                    is_del = False
-
-                if is_del:
-                    item_entry = dict(orig_m)
-                    item_entry["deleted_is"] = True
-                    item_entry["is_deleted"] = True
-                    item_entry.pop("requested_qty", None)
-                    item_entry.pop("pending_qty", None)
-                    item_entry.pop("last_billed_qty", None)
-                    eh = item_entry.pop("edit_history", None) or []
-                    item_entry["edit_history"] = eh
-                    final_particulars.append(item_entry)
-                    continue
-
-                if billed_sm and not is_sm_sl:
-                    billed_qty = float(billed_sm.get("billed_qty") if billed_sm.get("billed_qty") is not None else billed_sm.get("qty", 0))
-                else:
-                    billed_qty = 0.0
-
-                new_disp = min(orig_req_qty, prev_disp + billed_qty) if orig_req_qty > 0 else (prev_disp + billed_qty)
-                pending_qty = max(0.0, orig_req_qty - new_disp)
-
-                if billed_sm and billed_qty > 0 and not is_sm_sl:
-                    # Item was billed: copy full billing fields (pricing, batch, tax) and set quantities
-                    item_entry = dict(billed_sm)
-                    item_entry["qty"] = orig_req_qty if orig_req_qty > 0 else (prev_disp + billed_qty)
-                    item_entry["dispatched_qty"] = new_disp
-                    item_entry["deleted_is"] = False
-                    item_entry["is_deleted"] = False
-                    unit_mrp = float(item_entry.get("mrp") or item_entry.get("price") or 0)
-                    if unit_mrp > 0 and new_disp > 0:
-                        calc_p = round(unit_mrp * new_disp, 2)
-                        item_entry["calculated_price"] = calc_p
-                        cgst_p = float(item_entry.get("CGST_Percentage") or 0)
-                        sgst_p = float(item_entry.get("SGST_Percentage") or 0)
-                        tot_gst = cgst_p + sgst_p
-                        p_val = round(calc_p / (1.0 + tot_gst / 100.0), 4) if tot_gst > 0 else calc_p
-                        item_entry["product_value"] = p_val
-                        disc_a = float(item_entry.get("discount_amount") or 0)
-                        taxable_val = max(0.0, p_val - disc_a)
-                        item_entry["taxable_value"] = taxable_val
-                        if cgst_p > 0:
-                            item_entry["CGST_Amt"] = round((taxable_val * cgst_p) / 100.0, 2)
-                        if sgst_p > 0:
-                            item_entry["SGST_Amt"] = round((taxable_val * sgst_p) / 100.0, 2)
-                        item_entry["total"] = calc_p
-                else:
-                    # Item was NOT billed in this transaction (e.g. out of stock / save later): preserve original request item with updated dispatch
-                    item_entry = dict(orig_m)
-                    item_entry["qty"] = orig_req_qty
-                    item_entry["dispatched_qty"] = prev_disp
-                    item_entry["deleted_is"] = False
-                    item_entry["is_deleted"] = False
-                    item_entry["save_later"] = True
-                    item_entry["is_save_later"] = True
-
-                # Ensure unwanted intermediate fields are not stored
-                item_entry.pop("item_name", None)
-                item_entry.pop("name", None)
-                item_entry.pop("medicine_name", None)
-                item_entry.pop("requested_qty", None)
-                item_entry.pop("pending_qty", None)
-                item_entry.pop("last_billed_qty", None)
-
-                # Store edit_history after dispatched_qty
-                eh = item_entry.pop("edit_history", None) or []
-                item_entry["edit_history"] = eh
-
-                final_particulars.append(item_entry)
-
-            # Also include any newly added items (e.g. substitutes or additional items) not in orig_particulars
-            for sm in sanitized_meds:
-                sm_iid = sm.get("item_id")
-                if sm_iid not in handled_iids and str(sm_iid) not in handled_iids:
-                    item_entry = dict(sm)
-                    if sm.get("deleted_is") or sm.get("is_deleted"):
-                        item_entry["deleted_is"] = True
-                        item_entry["is_deleted"] = True
-                    else:
-                        is_sm_sl = bool(
-                            sm.get("save_later")
-                            or sm.get("is_save_later")
-                            or sm.get("billed_qty") == 0
-                            or (float(sm.get("total") or 0) == 0 and float(sm.get("calculated_price") or 0) == 0 and float(sm.get("mrp") or 0) == 0)
-                        )
-                        b_qty = float(sm.get("billed_qty") if sm.get("billed_qty") is not None else sm.get("qty", 0)) if not is_sm_sl else 0.0
-                        item_entry["qty"] = float(sm.get("qty", 0))
-                        item_entry["dispatched_qty"] = b_qty
-                    item_entry.pop("item_name", None)
-                    item_entry.pop("name", None)
-                    item_entry.pop("medicine_name", None)
-                    item_entry.pop("requested_qty", None)
-                    item_entry.pop("pending_qty", None)
-                    item_entry.pop("last_billed_qty", None)
-                    eh = item_entry.pop("edit_history", None) or []
-                    item_entry["edit_history"] = eh
-                    final_particulars.append(item_entry)
-
-            set_payload["medicine_particulars"] = final_particulars
-            if is_save_later_only or not all_items_fully_dispatched:
-                set_payload["billing_status"] = "Processing"
-                set_payload["is_dispatched"] = False
+        if has_billed:
+            if has_pending:
+                set_payload["billing_status"]       = "Processing"
+                set_payload["is_dispatched"]        = False
             else:
-                set_payload["billing_status"] = "Billed"
-                set_payload["is_dispatched"] = True
+                set_payload["billing_status"]       = "Billed"
+                set_payload["is_dispatched"]        = True
+            set_payload["medicine_particulars"] = billed_particulars
+            if new_bill_no:
+                set_payload["bill_no"]          = new_bill_no
+            if bill_date:
+                set_payload["bill_date"]        = bill_date
+
+            items_to_sum = [
+                it for it in billed_particulars
+                if not it.get("is_deleted") and not it.get("deleted_is") and float(it.get("billed_qty") or 0) > 0
+            ]
+            cumulative_bill_total = round(sum(
+                float(it.get("total") or it.get("calculated_price") or 0)
+                for it in items_to_sum
+            ), 2)
+
+            tot_item_disc = round(sum(
+                float(it.get("discount_amount") or it.get("discount") or 0)
+                for it in items_to_sum
+                if not it.get("is_deleted") and not it.get("deleted_is")
+            ), 2)
+            overall_disc = float(
+                frontend_overall_discount_amount
+                or data.get("overall_discount_amount")
+                or bill.get("overall_discount_amount")
+                or 0.0
+            )
+            total_disc = round(tot_item_disc + overall_disc, 2)
+            if total_disc == 0:
+                total_disc = float(data.get("discount_amount") or bill.get("discount_amount") or 0.0)
+
+            if cumulative_bill_total > 0:
+                computed_net = max(0.0, cumulative_bill_total - total_disc)
+                rounded_net = float(round(computed_net))
+                set_payload["total_amount"]         = cumulative_bill_total
+                set_payload["total_item_discount"]  = tot_item_disc
+                set_payload["discount_amount"]      = total_disc
+                set_payload["net_amount"]           = rounded_net
+                set_payload["round_off"]            = round(rounded_net - computed_net, 2)
+            else:
+                set_payload["total_amount"]         = total_amount_to_use
+                set_payload["net_amount"]           = float(frontend_net_amount if frontend_net_amount is not None else total_amount_to_use)
+
+            tot_taxable = round(sum(
+                float(it.get("taxable_value") or 0.0)
+                for it in items_to_sum
+                if not it.get("is_deleted") and not it.get("deleted_is")
+            ), 2)
+            tot_cgst = round(sum(
+                float(it.get("CGST_Amt") or 0.0)
+                for it in items_to_sum
+                if not it.get("is_deleted") and not it.get("deleted_is")
+            ), 2)
+            tot_sgst = round(sum(
+                float(it.get("SGST_Amt") or 0.0)
+                for it in items_to_sum
+                if not it.get("is_deleted") and not it.get("deleted_is")
+            ), 2)
+            set_payload["total_cgst_amount"]    = tot_cgst
+            set_payload["total_sgst_amount"]    = tot_sgst
         else:
-            for sm in sanitized_meds:
-                is_sm_sl = bool(
-                    sm.get("save_later")
-                    or sm.get("is_save_later")
-                    or sm.get("billed_qty") == 0
-                    or (float(sm.get("total") or 0) == 0 and float(sm.get("calculated_price") or 0) == 0 and float(sm.get("mrp") or 0) == 0)
-                )
-                b_qty = 0.0 if is_sm_sl else float(sm.get("billed_qty") if sm.get("billed_qty") is not None else sm.get("qty", 0))
-                sm["dispatched_qty"] = b_qty
-                sm.pop("item_name", None)
-                sm.pop("name", None)
-                sm.pop("medicine_name", None)
-                sm.pop("requested_qty", None)
-                sm.pop("pending_qty", None)
-                sm.pop("last_billed_qty", None)
-                eh = sm.pop("edit_history", None) or []
-                sm["edit_history"] = eh
-            set_payload["medicine_particulars"] = sanitized_meds
-            set_payload["billing_status"]       = "Billed"
-            set_payload["is_dispatched"]        = True
-
-        if new_bill_no and not is_save_later_only:
-            set_payload["bill_no"]              = new_bill_no
-        if bill_date and not is_save_later_only:
-            set_payload["bill_date"]            = bill_date
-        set_payload["billed_id"]            = employee_id
-        set_payload["lastmodified_date"]    = now_ts
-        set_payload["lastmodified_by"]      = employee_id
-        items_to_sum = final_particulars if is_ward else sanitized_meds
-        cumulative_bill_total = round(sum(
-            float(it.get("total") or it.get("calculated_price") or 0)
-            for it in items_to_sum
-            if not it.get("is_deleted") and not it.get("deleted_is")
-        ), 2)
-
-        tot_item_disc = round(sum(
-            float(it.get("discount_amount") or it.get("discount") or 0)
-            for it in items_to_sum
-            if not it.get("is_deleted") and not it.get("deleted_is")
-        ), 2)
-        overall_disc = float(
-            frontend_overall_discount_amount
-            or data.get("overall_discount_amount")
-            or bill.get("overall_discount_amount")
-            or 0.0
-        )
-        total_disc = round(tot_item_disc + overall_disc, 2)
-        if total_disc == 0:
-            total_disc = float(data.get("discount_amount") or bill.get("discount_amount") or 0.0)
-
-        if cumulative_bill_total > 0:
-            computed_net = max(0.0, cumulative_bill_total - total_disc)
-            rounded_net = float(round(computed_net))
-            set_payload["total_amount"]         = cumulative_bill_total
-            set_payload["total_item_discount"]  = tot_item_disc
-            set_payload["discount_amount"]      = total_disc
-            set_payload["net_amount"]           = rounded_net
-            set_payload["round_off"]            = round(rounded_net - computed_net, 2)
-        else:
-            set_payload["total_amount"]         = total_amount_to_use
-            set_payload["net_amount"]           = float(frontend_net_amount if frontend_net_amount is not None else total_amount_to_use)
-
-        tot_taxable = round(sum(
-            float(it.get("taxable_value") or 0.0)
-            for it in items_to_sum
-            if not it.get("is_deleted") and not it.get("deleted_is")
-        ), 2)
-        tot_cgst = round(sum(
-            float(it.get("CGST_Amt") or 0.0)
-            for it in items_to_sum
-            if not it.get("is_deleted") and not it.get("deleted_is")
-        ), 2)
-        tot_sgst = round(sum(
-            float(it.get("SGST_Amt") or 0.0)
-            for it in items_to_sum
-            if not it.get("is_deleted") and not it.get("deleted_is")
-        ), 2)
-        set_payload["total_taxable_value"]  = float(data.get("total_taxable_value") or data.get("taxable_value") or tot_taxable)
-        set_payload["total_cgst_amount"]    = float(data.get("total_cgst_amount") or tot_cgst)
-        set_payload["total_sgst_amount"]    = float(data.get("total_sgst_amount") or tot_sgst)
+            set_payload["billing_status"]       = "Processing"
+            set_payload["is_dispatched"]        = False
+            set_payload["bill_no"]              = None
+            set_payload["medicine_particulars"] = billed_particulars
+            set_payload["total_amount"]         = 0.0
+            set_payload["net_amount"]           = 0.0
+            set_payload["total_item_discount"]  = 0.0
+            set_payload["discount_amount"]      = 0.0
+            set_payload["round_off"]            = 0.0
+            set_payload["total_cgst_amount"]    = 0.0
+            set_payload["total_sgst_amount"]    = 0.0
 
         # Do NOT save patient details when UHID is present (dynamically compared & displayed from patient collection by UHID).
         # Do NOT save billed_bill_no, converted_bill_no, or dispatch_history.
-        # Do NOT store root taxable_value variable on pharmacy billing documents.
+        # Do NOT store root taxable_value, total_taxable_value, or doctor_name on pharmacy billing documents.
         unset_payload = {
             "taxable_value": "",
+            "total_taxable_value": "",
+            "doctor_name": "",
             "billed_bill_no": "",
             "converted_bill_no": "",
             "dispatch_history": ""
         }
+        set_payload.pop("doctor_name", None)
+        set_payload.pop("total_taxable_value", None)
+        set_payload.pop("taxable_value", None)
         uhid_val = str(bill.get("uhid") or data.get("uhid") or "").strip()
         has_uhid = bool(uhid_val)
         if has_uhid:
@@ -5415,6 +5953,7 @@ def finalize_bill(request):
             if resolved_age:
                 set_payload["age"] = resolved_age
 
+        set_payload = clean_bill_document(set_payload)
         bill_collection.update_one(
             {"_id": bill["_id"]},
             {
@@ -5428,6 +5967,7 @@ def finalize_bill(request):
                 billing_status=set_payload.get("billing_status", "Billed"),
                 billed_id=employee_id,
                 bill_no=new_bill_no,
+                estimate_no=set_payload.get("estimate_no"),
                 bill_date=bill_date,
                 payment_mode=set_payload.get("payment_mode", "Cash"),
                 total_amount=set_payload.get("total_amount", float(bill.get("total_amount", 0))),
@@ -5451,12 +5991,25 @@ def finalize_bill(request):
         if emp_name == "Unknown":
             emp_name = ""
 
-        res_msg = "Prescriptions saved for later in Medicine Chart" if is_save_later_only else "Bill finalized, dispatched & stock updated"
+        if not has_billed:
+            res_msg = "Prescription items are out of stock. Kept pending in Medicine Chart"
+        elif has_out_of_stock:
+            res_msg = f"Bill finalized #{new_bill_no}. Remaining out-of-stock items kept pending in Medicine Chart"
+        else:
+            res_msg = f"Bill finalized #{new_bill_no}, dispatched & stock updated"
 
         final_saved_doc = bill_collection.find_one({"_id": bill["_id"]})
         serialized_saved_bill = _enrich_bill_item_names(convert_decimals(final_saved_doc) if final_saved_doc else {})
         if "_id" in serialized_saved_bill:
             serialized_saved_bill["_id"] = str(serialized_saved_bill["_id"])
+
+        if has_billed:
+            # Ensure saved_bill returned to frontend has ONLY billed particulars with billed_qty > 0 so the invoice/print preview only shows currently billed items
+            serialized_saved_bill["medicine_particulars"] = [
+                convert_decimals(dict(b)) for b in billed_particulars
+                if float(b.get("billed_qty") or 0) > 0 or not has_pending
+            ]
+            _enrich_bill_item_names(serialized_saved_bill)
 
         # =====================================================
         # ✅ RESPONSE
@@ -5464,14 +6017,17 @@ def finalize_bill(request):
         return Response({
 
             "status":          "success",
+            "success":         True,
 
             "message":         res_msg,
 
             "bill_no":         new_bill_no,
 
+            "estimate_no":     created_estimate_no,
+
             "Bill_id":         final_returned_bill_id,
 
-            "bill_date":       to_utc_iso(bill_date),
+            "bill_date":       to_utc_iso(bill_date) if bill_date else None,
 
             "doctor_id":       doc_id,
 
@@ -5943,9 +6499,11 @@ def pharmacy_view_bills(request):
     profile_collection = global_db["backend_diagnostics_profile"]
 
     hms_db = client["HMS"]
+    mongo_db = hms_db  # alias used by fallback doctor lookup
     billtype_collection      = hms_db["hospital_billtype"]
     pharmacy_item_collection = hms_db["hospital_pharmacyitem"]
     oppharmacy_collection    = hms_db["hospital_pharmacybilling"]
+    stock_collection         = hms_db["hospital_pharmacystock"]
     patient_collection       = hms_db["hospital_patient"]
     admission_collection     = hms_db["hospital_admission"]
     insurance_collection     = hms_db["hospital_insuranceprovider"]
@@ -6462,8 +7020,16 @@ def pharmacy_view_bills(request):
                 continue
             it = dict(item)
 
-            # Exclude deleted medicines from particulars
+            # Exclude deleted medicines and out-of-stock/unbilled items from particulars
             if it.get("is_deleted") is True or it.get("deleted_is") is True or it.get("is_active") is False:
+                continue
+            if it.get("is_out_of_stock") is True or it.get("save_later") is True or it.get("is_save_later") is True:
+                continue
+            b_qty_chk = it.get("billed_qty")
+            d_qty_chk = it.get("dispatched_qty")
+            if b_qty_chk is not None and to_num(b_qty_chk) <= 0:
+                continue
+            if b_qty_chk is None and d_qty_chk is not None and to_num(d_qty_chk) <= 0:
                 continue
             del_qty = sum(
                 float(h.get("qty_deleted") or h.get("qty") or 0)
@@ -7099,6 +7665,7 @@ def get_doctor_prescriptions(request):
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+
 from hospital.Views.dbcollection import clean_patient_name
 
 # Indian Standard Timezone (Asia/Kolkata)
@@ -7215,7 +7782,17 @@ def PharmacyBillanalysis(request):
         data = request.data
         hospital_code = data.get("auth-hospital-code") 
         branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
+        active_outlet = (
+            data.get("outlet_code")
+            or request.GET.get("outlet_code")
+            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
+            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
+            or request.META.get("HTTP_OUTLET_CODE")
+        )
+        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            outlet_code = str(active_outlet).strip()
+        else:
+            outlet_code = data.get("auth-outlet-code")
         raw_outlet    = outlet_code
 
         if isinstance(raw_outlet, (list, tuple)):
@@ -7809,6 +8386,7 @@ def PharmacyBillanalysis(request):
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+
 @api_view(["POST", "GET"])
 @permission_classes([HasRoleAndDataPermission])
 def search_pharmacy_items(request):
@@ -7875,6 +8453,7 @@ def search_pharmacy_items(request):
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+
 @api_view(["POST", "GET"])
 # @permission_classes([HasRoleAndDataPermission])
 def PharmacyItemPatientAnalysis(request):
@@ -7887,7 +8466,17 @@ def PharmacyItemPatientAnalysis(request):
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
         hospital_code = data.get("auth-hospital-code") 
         branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code") 
+        active_outlet = (
+            data.get("outlet_code")
+            or request.GET.get("outlet_code")
+            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
+            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
+            or request.META.get("HTTP_OUTLET_CODE")
+        )
+        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            outlet_code = str(active_outlet).strip()
+        else:
+            outlet_code = data.get("auth-outlet-code") 
         raw_outlet    = outlet_code
 
         if isinstance(raw_outlet, (list, tuple)):
@@ -8326,3 +8915,688 @@ def PharmacyItemPatientAnalysis(request):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ===========================================================================
+# SEPARATE MEDICINE CHART & FEFO CONVERT-TO-BILL API
+# ===========================================================================
+
+import os
+import traceback
+from datetime import datetime, timedelta, date
+from decimal import Decimal
+from bson import ObjectId
+from bson.decimal128 import Decimal128
+
+from pymongo import MongoClient
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.response import Response
+from rest_framework import status
+
+from pyauth.auth import HasRoleAndDataPermission
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _get_db():
+    client = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=8000)
+    return client["HMS"], client
+
+
+def _resolve_outlet(request):
+    data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+    for key in ("auth-outlet_code", "auth-outlet-code", "outlet_code"):
+        v = data.get(key)
+        if v and str(v).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            return str(v).strip()
+    for key in ("Outlet-Code", "outlet-code", "auth-outlet-code"):
+        v = (request.headers or {}).get(key)
+        if v and str(v).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            return str(v).strip()
+    for key in ("HTTP_OUTLET_CODE", "HTTP_AUTH_OUTLET_CODE"):
+        v = (request.META or {}).get(key)
+        if v and str(v).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            return str(v).strip()
+    return None
+
+
+def _resolve_auth_context(request):
+    data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+    headers = getattr(request, "headers", {}) or {}
+    meta = getattr(request, "META", {}) or {}
+    hospital_code = (
+        data.get("auth-hospital-code")
+        or data.get("hospital_code")
+        or headers.get("auth-hospital-code")
+        or headers.get("Hospital-Code")
+        or meta.get("HTTP_AUTH_HOSPITAL_CODE")
+        or meta.get("HTTP_HOSPITAL_CODE")
+    )
+    branch_code = (
+        data.get("auth-branch-code")
+        or data.get("branch_code")
+        or headers.get("auth-branch-code")
+        or headers.get("Branch-Code")
+        or meta.get("HTTP_AUTH_BRANCH_CODE")
+        or meta.get("HTTP_BRANCH_CODE")
+    )
+    return (
+        str(hospital_code).strip() if hospital_code else None,
+        str(branch_code).strip() if branch_code else None,
+        _resolve_outlet(request),
+    )
+
+
+def _to_iso(val):
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.isoformat()
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day).isoformat()
+    return str(val)
+
+
+def _to_float(val, default=0.0):
+    if val is None:
+        return default
+    if isinstance(val, Decimal128):
+        return float(val.to_decimal())
+    if isinstance(val, Decimal):
+        return float(val)
+    try:
+        return float(val)
+    except Exception:
+        return default
+
+
+def _calc_available_stock(bat: dict) -> float:
+    """Exact stock formula matching get_pharmacy_stock in pharmacy.py."""
+    return (
+        _to_float(bat.get("total_stock"))
+        - _to_float(bat.get("sold_quantity"))
+        - _to_float(bat.get("transferred_out_quantity"))
+        - _to_float(bat.get("grn_return_quantity"))
+        - _to_float(bat.get("blocked_quantity"))
+        + _to_float(bat.get("sales_return_quantity"))
+    )
+
+
+def _strip_batch_from_item(item: dict) -> dict:
+    """Return a copy of the medicine item with batch / stock fields removed."""
+    out = {k: v for k, v in item.items()}
+    for field in (
+        "batch_number", "batch_no", "batch",
+        "expiry_date", "expiry",
+        "available_stock", "stock_qty",
+        "hsn_code", "hsn",
+    ):
+        out.pop(field, None)
+    return out
+
+
+def _serialize_bill(bill: dict, strip_batch: bool = True) -> dict:
+    b = dict(bill)
+    b["_id"] = str(b.get("_id", ""))
+    for dk in ("created_date", "lastmodified_date", "bill_date", "ward_request_date"):
+        b[dk] = _to_iso(b.get(dk))
+    meds = b.get("medicine_particulars") or []
+    if strip_batch:
+        meds = [_strip_batch_from_item(m) for m in meds if isinstance(m, dict)]
+    b["medicine_particulars"] = meds
+    return b
+
+
+def _parse_expiry(val) -> datetime:
+    """Return a datetime for sorting; far future if unparseable."""
+    if val is None:
+        return datetime(9999, 12, 31)
+    if isinstance(val, datetime):
+        return val
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day)
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%d/%m/%Y", "%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s[:len(fmt)], fmt)
+        except Exception:
+            pass
+    return datetime(9999, 12, 31)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. GET MEDICINE CHART (no batch numbers)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def get_ward_bill(request):
+    """
+    Fetch WARD REQUEST / OT REQUEST medicine chart records.
+    Does NOT return or assign batch numbers.
+    Supports billing_mode filter: "WARD REQUEST", "OT REQUEST", or both (default).
+    """
+    try:
+        data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+
+        hospital_code, branch_code, outlet_code = _resolve_auth_context(request)
+
+        if not hospital_code or not branch_code:
+            return Response(
+                {"success": False, "message": "Missing hospital_code / branch_code"},
+                status=400,
+            )
+
+        db, client = _get_db()
+
+        # ── Date range ──────────────────────────────────────────────────────
+        from_date_str = data.get("from_date") or request.GET.get("from_date")
+        to_date_str   = data.get("to_date")   or request.GET.get("to_date")
+
+        date_conds = []
+        if from_date_str:
+            try:
+                f_dt = datetime.strptime(str(from_date_str).strip()[:10], "%Y-%m-%d") - timedelta(hours=6)
+                date_conds.append({"$or": [
+                    {"created_date":      {"$gte": f_dt}},
+                    {"ward_request_date": {"$gte": f_dt}},
+                    {"bill_date":         {"$gte": f_dt}},
+                ]})
+            except Exception:
+                pass
+        if to_date_str:
+            try:
+                t_dt = datetime.strptime(str(to_date_str).strip()[:10], "%Y-%m-%d") + timedelta(days=1, hours=6)
+                date_conds.append({"$or": [
+                    {"created_date":      {"$lt": t_dt}},
+                    {"ward_request_date": {"$lt": t_dt}},
+                    {"bill_date":         {"$lt": t_dt}},
+                ]})
+            except Exception:
+                pass
+
+        # ── Billing mode filter ─────────────────────────────────────────────
+        # Accepts "WARD REQUEST", "OT REQUEST", or None/ALL (both)
+        billing_mode_filter = (data.get("billing_mode") or "").strip().upper()
+
+        # ── Build query ─────────────────────────────────────────────────────
+        query: dict = {
+            "hospital_code":   hospital_code,
+            "branch_code":     branch_code,
+            "billing_status":  {"$in": ["Pending", "Processing", "Billed", "Completed", "Paid", "Estimate"]},
+            "is_cancelled":    {"$ne": True},
+            "is_deleted":      {"$ne": True},
+            "$or": [
+                {"is_ward_request": True},
+                {"billing_mode":    {"$in": ["WARD REQUEST", "OT REQUEST"]}},
+            ],
+        }
+
+        # Apply billing_mode sub-filter
+        if billing_mode_filter in ("WARD REQUEST", "OT REQUEST"):
+            query["billing_mode"] = billing_mode_filter
+            if billing_mode_filter == "WARD REQUEST":
+                query["$or"] = [
+                    {"is_ward_request": True, "billing_mode": {"$nin": ["OT REQUEST"]}},
+                    {"billing_mode": "WARD REQUEST"},
+                ]
+            else:
+                query["$or"] = [{"billing_mode": "OT REQUEST"}]
+
+        if outlet_code:
+            query["outlet_code"] = outlet_code
+
+        if date_conds:
+            query["$and"] = date_conds
+
+        col = db["hospital_pharmacybilling"]
+        cursor = col.find(query).sort("created_date", -1)
+        if not date_conds:
+            cursor = cursor.limit(400)
+
+        raw_bills = list(cursor)
+
+        # ── Bulk patient lookup ─────────────────────────────────────────────
+        uhids = {str(b.get("uhid", "")).strip() for b in raw_bills if b.get("uhid")}
+        patient_map = {}
+        if uhids:
+            for p in db["hospital_patient"].find(
+                {"uhid": {"$in": list(uhids)}},
+                {"uhid": 1, "salutation": 1, "firstName": 1, "lastName": 1,
+                 "mobilePhone": 1, "dob": 1, "age": 1, "customer_type": 1}
+            ):
+                fn = (p.get("firstName") or "").strip()
+                ln = (p.get("lastName") or "").strip()
+                name = f"{p.get('salutation') or ''} {fn} {ln}".strip()
+                patient_map[str(p["uhid"]).strip()] = {
+                    "patient_name": name,
+                    "mobile":       p.get("mobilePhone") or "",
+                    "customer_type": p.get("customer_type") or "General",
+                }
+
+        # ── Bulk item name lookup ───────────────────────────────────────────
+        item_ids = set()
+        for b in raw_bills:
+            for m in (b.get("medicine_particulars") or []):
+                if isinstance(m, dict) and m.get("item_id") is not None:
+                    try:
+                        item_ids.add(int(m["item_id"]))
+                    except Exception:
+                        item_ids.add(m["item_id"])
+
+        item_name_map = {}
+        if item_ids:
+            search_ids = list(item_ids) + [str(i) for i in item_ids]
+            for it in db["hospital_pharmacyitem"].find(
+                {"item_id": {"$in": search_ids}},
+                {"item_id": 1, "item_name": 1}
+            ):
+                raw_id = it.get("item_id")
+                name   = it.get("item_name", "")
+                item_name_map[raw_id]       = name
+                item_name_map[str(raw_id)]  = name
+                try:
+                    item_name_map[int(raw_id)] = name
+                except Exception:
+                    pass
+
+        # ── Serialize (strip batch numbers) ────────────────────────────────
+        from .dbcollection import resolve_created_by_name, get_doctor_name_by_id
+        emp_name_cache = {}
+        doc_name_cache = {}
+
+        result = []
+        for b in raw_bills:
+            s = _serialize_bill(b, strip_batch=True)
+
+            # Resolve Requested By (employee name) via dbcollection.resolve_created_by_name
+            cb_id = str(b.get("created_by") or "").strip()
+            if cb_id:
+                if cb_id not in emp_name_cache:
+                    emp_name_cache[cb_id] = resolve_created_by_name(cb_id)
+                s["created_by_name"] = emp_name_cache[cb_id] or cb_id
+
+            # Resolve Doctor Name via dbcollection.get_doctor_name_by_id
+            doc_id = str(b.get("doctor_id") or "").strip()
+            if doc_id and not s.get("doctor_name"):
+                if doc_id not in doc_name_cache:
+                    doc_name_cache[doc_id] = get_doctor_name_by_id(doc_id)
+                if doc_name_cache[doc_id]:
+                    s["doctor_name"] = doc_name_cache[doc_id]
+
+            # Inject patient details
+            u = str(b.get("uhid") or "").strip()
+            pd = patient_map.get(u, {})
+            s.setdefault("patient_name", pd.get("patient_name", ""))
+            s.setdefault("patient_details", {
+                "patient_name":  pd.get("patient_name", ""),
+                "mobile":        pd.get("mobile", ""),
+                "customer_type": pd.get("customer_type", "General"),
+            })
+
+            # Inject item_name into each medicine (no batch, no stock)
+            enriched_meds = []
+            for m in (s.get("medicine_particulars") or []):
+                if not isinstance(m, dict):
+                    continue
+                if m.get("is_deleted") or m.get("deleted_is"):
+                    continue
+                iid = m.get("item_id")
+                if not m.get("item_name") or str(m.get("item_name", "")).startswith("Item #"):
+                    m["item_name"]     = item_name_map.get(iid, "")
+                    m["medicine_name"] = m["item_name"]
+                enriched_meds.append(m)
+            s["medicine_particulars"] = enriched_meds
+            s["medicine_items"]       = enriched_meds   # alias used by frontend
+
+            result.append(s)
+
+        client.close()
+        return Response(
+            {
+                "success": True,
+                "count":   len(result),
+                "data":    result,
+            },
+            status=200,
+        )
+
+    except Exception as exc:
+        traceback.print_exc()
+        return Response({"success": False, "error": str(exc)}, status=500)
+
+
+get_medicine_chart = get_ward_bill
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. CONVERT WARD → BILL  (FEFO batch allocation)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def convert_ward_to_bill(request):
+    """
+    Allocate stock batches (FEFO) to a pending Medicine Chart and generate a bill.
+
+    Required payload fields:
+      Bill_id              – the medicine chart Bill_id (or MongoDB _id)
+      auth-hospital-code
+      auth-branch-code
+      auth-outlet_code  / auth-outlet-code
+
+    Optional:
+      _id                  – MongoDB ObjectId string (preferred for exact lookup)
+    """
+    try:
+        data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+
+        hospital_code = data.get("auth-hospital-code")
+        branch_code   = data.get("auth-branch-code")
+        active_outlet = (
+            data.get("outlet_code")
+            or request.GET.get("outlet_code")
+            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
+            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
+            or request.META.get("HTTP_OUTLET_CODE")
+        )
+        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
+            outlet_code = str(active_outlet).strip()
+        else:
+            outlet_code = data.get("auth-outlet-code")
+        if isinstance(outlet_code, (list, tuple)):
+            outlet_code = outlet_code[0] if len(outlet_code) == 1 else ({"$in": list(outlet_code)} if outlet_code else None)
+        employee_id   = str(data.get("auth-user-id") or "").strip()
+
+        if not hospital_code or not branch_code or not outlet_code:
+            return Response(
+                {"success": False, "error": "Missing hospital_code / branch_code / outlet_code"},
+                status=400,
+            )
+
+        Bill_id = data.get("Bill_id")
+        if not Bill_id:
+            return Response({"success": False, "error": "Bill_id is required"}, status=400)
+
+        db, client = _get_db()
+        col     = db["hospital_pharmacybilling"]
+        stock_c = db["hospital_pharmacystock"]
+
+        # ── 1. Fetch the medicine chart record ─────────────────────────────
+        bill = None
+        mongo_id_str = str(data.get("_id") or "").strip()
+        if mongo_id_str and ObjectId.is_valid(mongo_id_str):
+            bill = col.find_one({"_id": ObjectId(mongo_id_str)})
+
+        if not bill:
+            try:
+                b_int = int(Bill_id)
+            except (ValueError, TypeError):
+                b_int = None
+            id_clause = {"$in": [b_int, str(Bill_id)]} if b_int is not None else str(Bill_id)
+            bill = col.find_one(
+                {
+                    "Bill_id":       id_clause,
+                    "hospital_code": hospital_code,
+                    "branch_code":   branch_code,
+                    "billing_status": {"$in": ["Pending", "Processing"]},
+                },
+                sort=[("created_date", -1)],
+            )
+            if not bill:
+                # Broaden search (any status)
+                bill = col.find_one(
+                    {"Bill_id": id_clause, "hospital_code": hospital_code, "branch_code": branch_code},
+                    sort=[("created_date", -1)],
+                )
+
+        if not bill:
+            client.close()
+            return Response({"success": False, "error": "Medicine chart record not found"}, status=404)
+
+        if bill.get("is_cancelled") or bill.get("is_deleted"):
+            client.close()
+            return Response({"success": False, "error": "Cannot convert a cancelled / deleted record"}, status=400)
+
+        if str(bill.get("billing_status") or "").strip() in ("Billed", "Paid", "Completed"):
+            client.close()
+            return Response(
+                {"success": False, "error": "This medicine chart has already been billed"},
+                status=400,
+            )
+
+        # Atomically claim the record to prevent duplicate billing / concurrent stock deduction
+        orig_status = str(bill.get("billing_status") or "Pending").strip()
+        claimed = col.find_one_and_update(
+            {
+                "_id": bill["_id"],
+                "billing_status": {"$in": ["Pending", "Processing"]},
+                "is_cancelled": {"$ne": True},
+                "is_deleted": {"$ne": True},
+            },
+            {"$set": {"billing_status": "Processing", "lastmodified_date": datetime.utcnow()}},
+        )
+        if not claimed:
+            client.close()
+            return Response(
+                {"success": False, "error": "This medicine chart is already being processed or has been billed"},
+                status=409,
+            )
+
+        bill_outlet = outlet_code.strip() if isinstance(outlet_code, str) else outlet_code
+
+        # ── 2. FEFO batch allocation ────────────────────────────────────────
+        raw_meds = [m for m in (bill.get("medicine_particulars") or []) if isinstance(m, dict)]
+        if not raw_meds:
+            client.close()
+            return Response({"success": False, "error": "No medicine items in this record"}, status=400)
+
+        allocated_meds  = []   # fully allocated
+        out_of_stock    = []   # item_name, item_id, needed_qty
+        partially_stocked = [] # item_name, item_id, needed_qty, available_qty
+
+        for med in raw_meds:
+            # Skip already deleted items
+            if med.get("is_deleted") or med.get("deleted_is"):
+                continue
+
+            item_id    = med.get("item_id")
+            needed_qty = _to_float(med.get("requested_qty") or med.get("qty") or med.get("quantity") or 0)
+            if needed_qty <= 0:
+                continue
+
+            # Deduct already dispatched qty
+            already_dispatched = _to_float(med.get("dispatched_qty") or 0)
+            needed_qty = max(0.0, needed_qty - already_dispatched)
+            if needed_qty <= 0:
+                continue   # fully dispatched already, skip
+
+            # Fetch available stock batches for this item + outlet, sorted by expiry (FEFO)
+            try:
+                iid_int = int(item_id)
+            except Exception:
+                iid_int = None
+
+            id_cond = {"$in": [iid_int, str(item_id)]} if iid_int is not None else str(item_id)
+            raw_batches = list(stock_c.find(
+                {
+                    "item_id":       id_cond,
+                    "outlet_code":   bill_outlet,
+                    "hospital_code": hospital_code,
+                    "branch_code":   branch_code,
+                    "total_stock":   {"$gt": 0},
+                },
+                {
+                    "batch_number": 1, "batch_no": 1, "expiry_date": 1,
+                    "total_stock": 1, "sold_quantity": 1,
+                    "transferred_out_quantity": 1, "grn_return_quantity": 1,
+                    "blocked_quantity": 1, "sales_return_quantity": 1,
+                    "mrp": 1, "hsn_code": 1, "CGST_Percentage": 1, "SGST_Percentage": 1,
+                    "CGST_Amt": 1, "SGST_Amt": 1, "item_name": 1, "_id": 1,
+                }
+            ))
+
+            # Compute available_stock using get_pharmacy_stock formula & keep only > 0
+            batches = []
+            for bat in raw_batches:
+                avail = _calc_available_stock(bat)
+                if avail > 0:
+                    bat["_avail"] = avail
+                    batches.append(bat)
+
+            # Sort FEFO (nearest expiry date first)
+            batches.sort(key=lambda b: _parse_expiry(b.get("expiry_date")))
+
+            if not batches:
+                item_name = med.get("item_name") or med.get("medicine_name") or f"Item #{item_id}"
+                out_of_stock.append({
+                    "item_id":   item_id,
+                    "item_name": item_name,
+                    "needed_qty": needed_qty,
+                    "reason":    "No stock available in this outlet",
+                })
+                continue
+
+            # Allocate from batches
+            remaining = needed_qty
+            splits    = []  # list of (batch, qty_from_this_batch)
+            for bat in batches:
+                if remaining <= 0:
+                    break
+                avail = bat["_avail"]
+                take  = min(remaining, avail)
+                if take > 0:
+                    splits.append((bat, take))
+                    remaining -= take
+
+            if remaining > 0:
+                # Insufficient stock
+                total_avail = sum(b["_avail"] for b in batches)
+                item_name = med.get("item_name") or med.get("medicine_name") or f"Item #{item_id}"
+                partially_stocked.append({
+                    "item_id":       item_id,
+                    "item_name":     item_name,
+                    "needed_qty":    needed_qty + already_dispatched,
+                    "available_qty": total_avail + already_dispatched,
+                    "reason":        "Insufficient stock",
+                })
+                continue
+
+            # Fetch item master for name / fallback MRP & GST
+            item_master = db["hospital_pharmacyitem"].find_one(
+                {"item_id": id_cond},
+                {"item_name": 1, "mrp": 1, "CGST_Percentage": 1, "SGST_Percentage": 1, "hsn": 1, "hsn_code": 1, "is_consumable_items": 1},
+            ) or {}
+
+            # Build allocated medicine line(s)
+            for bat, qty_alloc in splits:
+                raw_name = (
+                    (med.get("item_name") if med.get("item_name") and not str(med.get("item_name")).startswith("Item #") else None)
+                    or (med.get("medicine_name") if med.get("medicine_name") and not str(med.get("medicine_name")).startswith("Item #") else None)
+                    or bat.get("item_name")
+                    or item_master.get("item_name")
+                    or f"Item #{item_id}"
+                )
+                mrp_val   = _to_float(bat.get("mrp")) or _to_float(med.get("mrp")) or _to_float(item_master.get("mrp"))
+                cgst_pct  = _to_float(bat.get("CGST_Percentage")) or _to_float(med.get("CGST_Percentage")) or _to_float(item_master.get("CGST_Percentage"))
+                sgst_pct  = _to_float(bat.get("SGST_Percentage")) or _to_float(med.get("SGST_Percentage")) or _to_float(item_master.get("SGST_Percentage"))
+                calc_price = round(mrp_val * qty_alloc, 2)
+                taxable    = round(calc_price / (1 + (cgst_pct + sgst_pct) / 100), 4) if (cgst_pct + sgst_pct) > 0 else calc_price
+                cgst_amt   = round(taxable * cgst_pct / 100, 2)
+                sgst_amt   = round(taxable * sgst_pct / 100, 2)
+                unit_taxable = round(mrp_val / (1 + (cgst_pct + sgst_pct) / 100), 4) if (cgst_pct + sgst_pct) > 0 else mrp_val
+                unit_cgst  = _to_float(bat.get("CGST_Amt")) or round(unit_taxable * cgst_pct / 100, 2)
+                unit_sgst  = _to_float(bat.get("SGST_Amt")) or round(unit_taxable * sgst_pct / 100, 2)
+
+                allocated_line = {
+                    **{k: v for k, v in med.items()},
+                    "item_name":        str(raw_name).strip(),
+                    "medicine_name":    str(raw_name).strip(),
+                    "batch_number":     bat.get("batch_number") or bat.get("batch_no") or "",
+                    "expiry_date":      _to_iso(bat.get("expiry_date")),
+                    "hsn_code":         bat.get("hsn_code") or med.get("hsn_code") or item_master.get("hsn_code") or item_master.get("hsn") or "",
+                    "available_stock":  bat["_avail"],
+                    "qty":              qty_alloc,
+                    "requested_qty":    med.get("requested_qty") or med.get("qty") or needed_qty + already_dispatched,
+                    "dispatched_qty":   already_dispatched,
+                    "pending_qty":      qty_alloc,
+                    "mrp":              mrp_val,
+                    "calculated_price": calc_price,
+                    "product_value":    taxable,
+                    "taxable_value":    taxable,
+                    "CGST_Percentage":  cgst_pct,
+                    "SGST_Percentage":  sgst_pct,
+                    "CGST_Amt":         cgst_amt,
+                    "SGST_Amt":         sgst_amt,
+                    "unit_cgst_amt":    unit_cgst,
+                    "unit_sgst_amt":    unit_sgst,
+                    "total":            calc_price,
+                    "is_consumable_items": bool(med.get("is_consumable_items") or item_master.get("is_consumable_items")),
+                    "is_out_of_stock":  False,
+                    "save_later":       False,
+                    "is_deleted":       False,
+                }
+                allocated_meds.append(allocated_line)
+
+        # ── 3. Guard: if any item is out-of-stock / partially stocked → keep pending ──
+        if out_of_stock or partially_stocked:
+            col.update_one(
+                {"_id": bill["_id"]},
+                {"$set": {"billing_status": orig_status, "lastmodified_date": datetime.utcnow()}},
+            )
+            issues = out_of_stock + partially_stocked
+            client.close()
+            return Response(
+                {
+                    "success":  False,
+                    "pending":  True,
+                    "error":    "Stock unavailable for one or more items. Medicine chart kept pending.",
+                    "issues":   issues,
+                },
+                status=200,   # 200 so frontend can inspect `pending` flag
+            )
+
+        if not allocated_meds:
+            col.update_one(
+                {"_id": bill["_id"]},
+                {"$set": {"billing_status": orig_status, "lastmodified_date": datetime.utcnow()}},
+            )
+            client.close()
+            return Response(
+                {"success": False, "error": "No allocatable medicine items found"},
+                status=400,
+            )
+
+        # ── 4. Return FEFO-allocated items to Billing screen (no bill/deduct yet) ──
+        # Stock deduction and bill_no generation happen only when user verifies & saves on Billing page.
+        now_ts = datetime.utcnow()
+        col.update_one(
+            {"_id": bill["_id"]},
+            {
+                "$set": {
+                    "billing_status":    "Processing",
+                    "is_active":         True,
+                    "lastmodified_date": now_ts,
+                    "lastmodified_by":   employee_id,
+                }
+            }
+        )
+
+        client.close()
+        return Response(
+            {
+                "success":              True,
+                "message":              "FEFO batches allocated. Ready for billing verification.",
+                "Bill_id":              bill.get("Bill_id"),
+                "medicine_particulars": allocated_meds,
+            },
+            status=200,
+        )
+
+    except Exception as exc:
+        traceback.print_exc()
+        return Response({"success": False, "error": str(exc)}, status=500)
+
+
