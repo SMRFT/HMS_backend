@@ -2358,6 +2358,13 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
         rd_array = _to_native_list(updated_room_details)
         sd_array = _to_native_list(updated_shifts)
 
+        revert_history_entry = {
+            "previous_status": getattr(adm, "ward_status", None) or "Discharged",
+            "status": "Sent for billing",
+            "updated_by": user_str,
+            "updated_at": now_dt.isoformat() if hasattr(now_dt, "isoformat") else str(now_dt),
+            "source": "discharge_revert",
+        }
         if adm:
             adm.is_discharged = False
             adm.is_admitted = True
@@ -2365,6 +2372,11 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             if hasattr(adm, "discharge_date"):
                 adm.discharge_date = None
             adm.ward_status = "Sent for billing"
+            ws_hist = parse_json_field(getattr(adm, "ward_status_history", []))
+            if not isinstance(ws_hist, list):
+                ws_hist = []
+            ws_hist.append(revert_history_entry)
+            adm.ward_status_history = ws_hist
             adm.status = "Admitted"
             adm.room_details = rd_array
             adm.roomShitingDetails = sd_array
@@ -2385,20 +2397,25 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
         if adm_query:
             db["hospital_admission"].update_many(
                 {"$or": adm_query},
-                {"$set": {
-                    "is_discharged": False,
-                    "is_Discharged": False,
-                    "is_admitted": True,
-                    "is_Admitted": True,
-                    "ward_status": "Sent for billing",
-                    "status": "Admitted",
-                    "dischargeDateTime": None,
-                    "discharge_date": None,
-                    "room_details": rd_array,
-                    "roomShitingDetails": sd_array,
-                    "lastmodified_by": user_str,
-                    "lastmodified_date": now_dt,
-                }}
+                {
+                    "$set": {
+                        "is_discharged": False,
+                        "is_Discharged": False,
+                        "is_admitted": True,
+                        "is_Admitted": True,
+                        "ward_status": "Sent for billing",
+                        "status": "Admitted",
+                        "dischargeDateTime": None,
+                        "discharge_date": None,
+                        "room_details": rd_array,
+                        "roomShitingDetails": sd_array,
+                        "lastmodified_by": user_str,
+                        "lastmodified_date": now_dt,
+                    },
+                    "$push": {
+                        "ward_status_history": revert_history_entry,
+                    },
+                }
             )
 
         # ── 2. Revert Pharmacy Billing (hospital_pharmacybilling) ───────────

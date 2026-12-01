@@ -591,21 +591,25 @@ def _save_admission(adm, room_details, shifting_details, advance_payments, extra
     sd  = shifting_details   if isinstance(shifting_details,   list) else _safe_list(shifting_details)
     ap  = advance_payments   if isinstance(advance_payments,   list) else _safe_list(advance_payments)
     eh  = _safe_list(getattr(adm, "edit_history", []))
+    wsh = _safe_list(getattr(adm, "ward_status_history", []))
 
     if isinstance(rd, str): rd = _safe_list(rd)
     if isinstance(sd, str): sd = _safe_list(sd)
     if isinstance(ap, str): ap = _safe_list(ap)
     if isinstance(eh, str): eh = _safe_list(eh)
+    if isinstance(wsh, str): wsh = _safe_list(wsh)
 
-    rd = make_json_serializable(rd) if isinstance(rd, list) else []
-    sd = make_json_serializable(sd) if isinstance(sd, list) else []
-    ap = make_json_serializable(ap) if isinstance(ap, list) else []
-    eh = make_json_serializable(eh) if isinstance(eh, list) else []
+    rd  = make_json_serializable(rd)  if isinstance(rd, list)  else []
+    sd  = make_json_serializable(sd)  if isinstance(sd, list)  else []
+    ap  = make_json_serializable(ap)  if isinstance(ap, list)  else []
+    eh  = make_json_serializable(eh)  if isinstance(eh, list)  else []
+    wsh = make_json_serializable(wsh) if isinstance(wsh, list) else []
 
-    adm.room_details       = rd
-    adm.roomShitingDetails = sd
-    adm.advance_payments   = ap
-    adm.edit_history       = eh
+    adm.room_details        = rd
+    adm.roomShitingDetails  = sd
+    adm.advance_payments    = ap
+    adm.edit_history        = eh
+    adm.ward_status_history = wsh
 
     adm.save()
     sync_extra = {
@@ -627,8 +631,9 @@ def _save_admission(adm, room_details, shifting_details, advance_payments, extra
         "is_cancelled":       getattr(adm, "is_cancelled", False),
         "cancelled_by":       getattr(adm, "cancelled_by", None),
         "cancelled_Reason":   getattr(adm, "cancelled_Reason", None),
-        "is_day_care":        bool(getattr(adm, "is_day_care", False)),
-        "ward_status":        getattr(adm, "ward_status", None),
+        "is_day_care":          bool(getattr(adm, "is_day_care", False)),
+        "ward_status":          getattr(adm, "ward_status", None),
+        "ward_status_history":  wsh,
     }
     if extra_fields and isinstance(extra_fields, dict):
         sync_extra.update(extra_fields)
@@ -1025,14 +1030,17 @@ def search_rooms(request):
             # Fetch active bookings
             booking_map = {}
             try:
-                for booking in hms_db["hospital_roombooking"].find({"is_active": True}):
+                booking_query = {"is_booked": True, "room_shifted": {"$ne": True}}
+                if hospital_code and hospital_code != "system":
+                    booking_query["hospital_code"] = hospital_code
+                for booking in hms_db["hospital_roombooking"].find(booking_query):
                     raw_rno = str(booking.get("room_number") or "").strip()
                     bno     = str(booking.get("bed_number") or "").strip()
                     if raw_rno and bno:
                         can_rno = room_resolver(raw_rno)
-                        b_dt    = booking.get("booking_date")
+                        b_dt    = booking.get("booked_date") or booking.get("booking_date")
                         b_val   = {
-                            "ip_number": str(booking.get("ipNumber") or ""),
+                            "ip_number": str(booking.get("ip_number") or booking.get("ipNumber") or ""),
                             "booking_date": _to_ist_iso(b_dt) or "",
                         }
                         booking_map[(can_rno, bno)] = b_val
@@ -1081,7 +1089,7 @@ def search_rooms(request):
             hr_dt = admission.get("high_risk_date")
             patient_info["high_risk_date"]    = _to_ist_iso(hr_dt) or ""
 
-            active_shifts = [s for s in shifts if bool(s.get("is_roomActive", False))]
+            active_shifts = [s for s in shifts if bool(s.get("is_roomActive", False))] if is_active_adm else []
             active_shift  = None
             if active_shifts:
                 try:
@@ -1094,7 +1102,7 @@ def search_rooms(request):
                 if not raw_room or not bed_no:
                     continue
                 canonical_room = room_resolver(raw_room)
-                s_active  = bool(shift.get("is_roomActive",  False))
+                s_active  = is_active_adm and bool(shift.get("is_roomActive",  False))
                 s_cleaned = bool(shift.get("is_roomCleaned", False))
                 if active_shift and shift == active_shift:
                     status = "Occupied"; patient_data = patient_info
@@ -1117,7 +1125,7 @@ def search_rooms(request):
                 if not raw_room or not bed_no:
                     continue
                 canonical_room = room_resolver(raw_room)
-                e_active  = bool(entry.get("is_roomActive",  False))
+                e_active  = is_active_adm and bool(entry.get("is_roomActive",  False))
                 e_cleaned = bool(entry.get("is_roomCleaned", False))
                 if e_active:
                     status = "Occupied"; patient_data = patient_info
@@ -1756,6 +1764,13 @@ def admission_view(request):
             is_day_care_flag = str(data.get("is_day_care") or "").strip().lower() in ["true", "1"]
             is_day_care = (is_insurance_cust and is_daycare_series) or is_day_care_flag
             initial_ward_status = "Sent for billing" if is_day_care else (data.get("ward_status") or None)
+            initial_ward_status_history = [{
+                "previous_status": None,
+                "status": initial_ward_status,
+                "updated_by": str(employee_id),
+                "updated_at": _now_ist_iso(),
+                "source": "admission_create",
+            }] if initial_ward_status else []
 
             adm = Admission.objects.create(
                 uhid=uhid, ipNumber=ip_number, admissionDateTime=admission_dt,
@@ -1774,6 +1789,7 @@ def admission_view(request):
                 edit_history=[],
                 is_day_care=is_day_care,
                 ward_status=initial_ward_status,
+                ward_status_history=initial_ward_status_history,
                 is_discharged=False, is_admitted=True,
                 created_by=employee_id, created_date=_now_ist(),
                 lastmodified_by=employee_id, lastmodified_date=_now_ist(),
@@ -1800,6 +1816,7 @@ def admission_view(request):
                 "cancelled_Reason": None,
                 "is_day_care": is_day_care,
                 "ward_status": initial_ward_status,
+                "ward_status_history": initial_ward_status_history,
                 "is_discharged": False,
                 "is_admitted": True,
             })
@@ -2137,7 +2154,17 @@ def admission_detail(request, ipNumber):
                 if (is_ins_cust and is_dc_room) or is_dc_flag:
                     adm.is_day_care = True
                     if not getattr(adm, "ward_status", None) or getattr(adm, "ward_status", None) in ["", "Admitted"]:
+                        prev_ws = getattr(adm, "ward_status", None) or "Admitted"
                         adm.ward_status = "Sent for billing"
+                        ws_hist = _safe_list(getattr(adm, "ward_status_history", []))
+                        ws_hist.append({
+                            "previous_status": prev_ws,
+                            "status": "Sent for billing",
+                            "updated_by": str(employee_id),
+                            "updated_at": _now_ist_iso(),
+                            "source": "admission_edit",
+                        })
+                        adm.ward_status_history = ws_hist
                 elif 'is_day_care' in data:
                     adm.is_day_care = get_val(data.get('is_day_care')) in [True, "true", "True", "1", 1]
 

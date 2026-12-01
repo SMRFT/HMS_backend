@@ -2356,7 +2356,7 @@ def update_medicine_ward_request(request):
 
             return Response({"success": False, "error": "Ward request not found"}, status=404)
 
-        if bill.billing_status in ["Billed", "Cancelled"]:
+        if bill.billing_status in ["Processing", "Billed", "Cancelled"]:
 
             return Response(
 
@@ -4159,18 +4159,16 @@ def check_patient_billing_clearance(request):
 
 
 @api_view(["POST"])
-
 def update_admission_status(request):
-
     try:
-
         ip_number = request.data.get("ip_number") or request.data.get("ipNumber")
-
         ward_status = request.data.get("status")
 
         if not ip_number or not ward_status:
-
             return Response({"error": "ip_number and status are required"}, status=400)
+
+        ip_number = str(ip_number).strip()
+        ward_status = str(ward_status).strip()
 
         # Server-side guard: verify clearance if attempting to mark "Sent for billing"
         if ward_status == "Sent for billing":
@@ -4187,48 +4185,73 @@ def update_admission_status(request):
                     "clearance": clearance
                 }, status=400)
 
-        # Update in Relational Model
-
-        try:
-
-            Admission.objects.filter(ipNumber=ip_number).update(ward_status=ward_status)
-
-        except Exception as e:
-
-            print(f"Error updating Admission model: {e}")
-
-        # Map to specific logical statuses if needed, e.g., Sent for billing -> is_billed = True?
-
-        update_fields = {"ward_status": ward_status}
-
-        
-
-        if ward_status == "Sent for billing":
-
-            update_fields["billing_status"] = "Pending"
-
-            update_fields["is_billed"] = False # Optional, based on existing logic
-
-            
-
-        result = mongo_db["hospital_admission"].update_one(
-
+        existing_doc = mongo_db["hospital_admission"].find_one(
             {"ipNumber": ip_number},
-
-            {"$set": update_fields}
-
+            {"ward_status": 1, "ward_status_history": 1}
         )
-
-        if result.matched_count == 0:
-
+        if not existing_doc:
             return Response({"error": "Admission record not found"}, status=404)
 
-        return Response({"success": True, "message": "Status updated successfully"})
+        ist = pytz.timezone("Asia/Kolkata")
+        now_ist = datetime.now(ist)
+        now_ist_iso = now_ist.isoformat()
+        updated_by = (
+            request.data.get("auth-user-id")
+            or request.headers.get("auth-user-id")
+            or getattr(request.user, "username", None)
+            or getattr(request.user, "user_id", None)
+            or "system"
+        )
+
+        prev_status = existing_doc.get("ward_status") or "Admitted"
+        existing_history = existing_doc.get("ward_status_history")
+        if not isinstance(existing_history, list):
+            existing_history = []
+
+        should_log = (str(prev_status).strip() != ward_status) or (len(existing_history) == 0)
+        history_entry = {
+            "previous_status": prev_status,
+            "status": ward_status,
+            "updated_by": str(updated_by),
+            "updated_at": now_ist_iso,
+            "source": "ward_status_update",
+        }
+        updated_history = existing_history + ([history_entry] if should_log else [])
+
+        # Update in Relational Model
+        try:
+            Admission.objects.filter(ipNumber=ip_number).update(
+                ward_status=ward_status,
+                lastmodified_by=str(updated_by),
+                lastmodified_date=now_ist,
+            )
+        except Exception as e:
+            print(f"Error updating Admission model: {e}")
+
+        update_fields = {
+            "ward_status": ward_status,
+            "lastmodified_by": str(updated_by),
+            "lastmodified_date": now_ist,
+        }
+        if ward_status == "Sent for billing":
+            update_fields["billing_status"] = "Pending"
+            update_fields["is_billed"] = False
+
+        update_op = {"$set": update_fields}
+        if should_log:
+            update_op["$push"] = {"ward_status_history": history_entry}
+
+        mongo_db["hospital_admission"].update_one({"ipNumber": ip_number}, update_op)
+
+        return Response({
+            "success": True,
+            "message": "Status updated successfully",
+            "ward_status": ward_status,
+            "ward_status_history": updated_history,
+        })
 
     except Exception as e:
-
         print(f"Error updating admission status: {e}")
-
         return Response({"error": str(e)}, status=500)
 
 @api_view(["POST"])
