@@ -58,8 +58,9 @@ def get_investigation_prices(request):
         if search:
             escaped_search = re.escape(search)
             query['$or'] = [
-                {'BillType':   {'$regex': escaped_search, '$options': 'i'}},
-                {'billTypeNo': {'$regex': escaped_search, '$options': 'i'}},
+                {'BillType':       {'$regex': escaped_search, '$options': 'i'}},
+                {'billTypeNo':     {'$regex': escaped_search, '$options': 'i'}},
+                {'Items.itemName': {'$regex': escaped_search, '$options': 'i'}},
             ]
 
         records = [

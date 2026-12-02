@@ -563,6 +563,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/velavan/invoices/update(?:/[^/]+)+/$': 'HMS-P-VINE',     
     r'^/_b_a_c_k_e_n_d/HMS/velavan/invoices/approve(?:/[^/]+)+/$': 'HMS-P-VINA',   
     r'^/_b_a_c_k_e_n_d/HMS/implant/requests/report/?(\?.*)?$': 'HMS-P-OTIRV',   
+    r'^/_b_a_c_k_e_n_d/HMS/implant/requests/pending-count/?(\?.*)?$': 'HMS-P-OTIRV',   
     r'^/_b_a_c_k_e_n_d/HMS/velavan/purchase-return/?(\?.*)?$': 'HMS-P-VIN', 
     r'^/_b_a_c_k_e_n_d/HMS/velavan/purchase-return/list/?(\?.*)?$': 'HMS-P-VINR', 
     
