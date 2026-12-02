@@ -2483,9 +2483,13 @@ def pharmacy_item_purchase_history(request):
         stock_cursor = list(db["hospital_pharmacystock"].find({"item_id": {"$in": id_list}}))
 
         grn_candidates = set()
+        missing_grn_batches = []
         for s in stock_cursor:
             gn = str(s.get("grn_number") or "").strip()
             if not gn or gn == "—":
+                bn = str(s.get("batch_number") or s.get("batch_no") or s.get("batch") or "").strip()
+                if bn and bn != "—" and bn not in missing_grn_batches:
+                    missing_grn_batches.append(bn)
                 continue
             grn_candidates.add(gn)
             m = re.search(r'(\d{4})/0*(\d+)', gn)
@@ -2497,10 +2501,14 @@ def pharmacy_item_purchase_history(request):
                     grn_candidates.add(f"OP/{yr}/{s_pad}")
                     grn_candidates.add(f"IP/{yr}/{s_pad}")
 
-        # 2. Indexed lookup on hospital_grn using items.item_id_1 and grn_number_1 (zero full-collection regex scans)
+        # 2. Indexed lookup on hospital_grn using items.item_id_1 and grn_number_1
         or_clauses = [{"items.item_id": {"$in": id_list}}]
         if grn_candidates:
             or_clauses.append({"grn_number": {"$in": list(grn_candidates)}})
+        if missing_grn_batches:
+            or_clauses.append({"items.batch": {"$in": missing_grn_batches}})
+            batch_pattern = "|".join(re.escape(b) for b in missing_grn_batches[:25])
+            or_clauses.append({"items": {"$regex": batch_pattern}})
         query = {"$or": or_clauses} if len(or_clauses) > 1 else or_clauses[0]
         grns = list(db["hospital_grn"].find(
             query,
@@ -2539,6 +2547,7 @@ def pharmacy_item_purchase_history(request):
         all_records = []
         suppliers_set = {}
         seen_grn_batches = set()
+        seen_batches_from_grn = set()
 
         def _safe_fmt(v, decimals=2, fallback="0.00"):
             if v is None or v == "":
@@ -2605,6 +2614,8 @@ def pharmacy_item_purchase_history(request):
                     grn_no = str(g.get("grn_number") or g.get("draft_number") or g.get("invoice_no") or "—").strip()
                     seen_grn_batches.add((grn_no, batch_no))
                     seen_grn_batches.add(_norm_grn_key(grn_no, batch_no))
+                    if batch_no and batch_no != "—":
+                        seen_batches_from_grn.add(batch_no.upper())
 
                     exp = itm.get("expiry")
                     if not exp and (itm.get("expiry_year") or itm.get("expiry_month")):
@@ -2728,6 +2739,8 @@ def pharmacy_item_purchase_history(request):
         for stk in stock_cursor:
             stk_grn = str(stk.get("grn_number") or stk.get("invoice_no") or stk.get("reference_number") or stk.get("ref_no") or "—").strip()
             stk_batch = str(stk.get("batch_number") or stk.get("batch_no") or stk.get("batch") or "—").strip()
+            if (not stk_grn or stk_grn == "—") and stk_batch.upper() in seen_batches_from_grn:
+                continue
             if (stk_grn, stk_batch) not in seen_grn_batches and _norm_grn_key(stk_grn, stk_batch) not in seen_grn_batches and (stk_grn != "—" or stk_batch != "—"):
                 seen_grn_batches.add((stk_grn, stk_batch))
                 seen_grn_batches.add(_norm_grn_key(stk_grn, stk_batch))
