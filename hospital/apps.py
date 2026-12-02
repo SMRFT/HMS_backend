@@ -36,3 +36,82 @@ class HospitalConfig(AppConfig):
 
             t_rollover = threading.Thread(target=_cashcounter_rollover_worker, daemon=True, name="CashCounterAutoRolloverWorker")
             t_rollover.start()
+
+            def _run_ist_worker(initial_delay, should_run, run_fn, sleep_on_run, sleep_idle):
+                import pytz
+                from datetime import datetime
+
+                time.sleep(initial_delay)
+                ist = pytz.timezone("Asia/Kolkata")
+                last_run_date = None
+                while True:
+                    now_ist = datetime.now(ist)
+                    today = now_ist.date()
+                    if should_run(now_ist, last_run_date, today):
+                        try:
+                            run_fn()
+                        except Exception:
+                            pass
+                        last_run_date = today
+                        time.sleep(sleep_on_run)
+                    else:
+                        time.sleep(sleep_idle)
+
+            def _run_pending_payments():
+                from hospital.management.commands.send_pending_payments_report import Command
+                Command().send_report(force=False)
+
+            def _run_doctor_fee_cut():
+                from hospital.management.commands.send_doctor_fee_cut_monthly_emails import Command
+                Command().send_report(force=False)
+
+            def _run_vaccination_reminders():
+                from hospital.Views.vaccination import process_pending_vaccination_reminders
+                process_pending_vaccination_reminders(force=False)
+
+            def _run_mhc_reminders():
+                from hospital.Views.mhc import process_pending_mhc_reminders
+                process_pending_mhc_reminders(force=False)
+
+            workers = [
+                (
+                    "PendingPaymentsReportWorker",
+                    15,
+                    lambda now, last, today: now.hour == 10 and last != today,
+                    _run_pending_payments,
+                    3600,
+                    60,
+                ),
+                (
+                    "DoctorFeeCutMonthlyEmailWorker",
+                    20,
+                    lambda now, last, today: now.day == 1 and now.hour == 8 and last != today,
+                    _run_doctor_fee_cut,
+                    3600,
+                    300,
+                ),
+                (
+                    "VaccinationRemindersWorker",
+                    25,
+                    lambda now, last, today: now.hour >= 10 and last != today,
+                    _run_vaccination_reminders,
+                    60,
+                    60,
+                ),
+                (
+                    "MhcRemindersWorker",
+                    30,
+                    lambda now, last, today: now.hour >= 10 and last != today,
+                    _run_mhc_reminders,
+                    60,
+                    60,
+                ),
+            ]
+
+            for name, delay, should_run, fn, sleep_on_run, sleep_idle in workers:
+                threading.Thread(
+                    target=_run_ist_worker,
+                    args=(delay, should_run, fn, sleep_on_run, sleep_idle),
+                    daemon=True,
+                    name=name,
+                ).start()
