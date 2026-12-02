@@ -6494,8 +6494,13 @@ def OPPharmacy_pending_bills(request):
                     continue
                 it_dict = dict(item)
 
-                # ✅ Exclude deleted medicines from billing and print
+                # ✅ Exclude deleted, out-of-stock, and zero-billed-qty medicines from billing and print
                 if it_dict.get("is_deleted") is True or it_dict.get("deleted_is") is True or it_dict.get("is_active") is False:
+                    continue
+                if it_dict.get("is_out_of_stock") is True or it_dict.get("save_later") is True or it_dict.get("is_save_later") is True:
+                    continue
+                bq_chk = it_dict.get("billed_qty")
+                if bq_chk is not None and convert_decimal(bq_chk) <= 0:
                     continue
                 del_qty = sum(
                     float(h.get("qty_deleted") or h.get("qty") or 0)
