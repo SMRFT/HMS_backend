@@ -191,6 +191,21 @@ def _to_ist_dt(val):
     return dt.astimezone(_IST_TZ)
 
 
+def _extract_sent_for_billing_dt(adm_doc):
+    """Return the IST datetime of the latest 'Sent for billing' entry in ward_status_history."""
+    if not isinstance(adm_doc, dict):
+        return None
+    hist = parse_json_field(adm_doc.get("ward_status_history"))
+    if not isinstance(hist, list):
+        return None
+    for entry in reversed(hist):
+        if isinstance(entry, dict) and str(entry.get("status") or "").strip().lower() == "sent for billing":
+            dt = _to_ist_dt(entry.get("updated_at"))
+            if dt:
+                return dt
+    return None
+
+
 def _parse_discharge_dt(val):
     if not val:
         return None
@@ -249,6 +264,7 @@ def ensure_discharge_indexes():
         _idx("hospital_dischargebilling", [("bill_no", 1)])
         _idx("hospital_dischargebilling", [("estimate_number", 1)])
         _idx("hospital_dischargebilling", [("created_date", -1)])
+        _idx("hospital_dischargebilling", [("status", 1), ("created_date", -1)])
         _idx("hospital_dischargebilling", [("is_insurance_bill", 1), ("bill_date", -1)])
         _idx("hospital_dischargebilling", [("customer_type", 1), ("bill_date", -1)])
         _idx("hospital_dischargebilling", [("is_cancelled", 1), ("status", 1), ("bill_date", -1)])
@@ -256,9 +272,13 @@ def ensure_discharge_indexes():
 
         _idx("hospital_admission", [("ipNumber", 1)])
         _idx("hospital_admission", [("ipNumber", 1), ("is_cancelled", 1)])
+        _idx("hospital_admission", [("is_admitted", 1), ("ward_status", 1), ("is_discharged", 1)])
         _idx("hospital_admission", [("uhid", 1), ("is_admitted", 1)])
         _idx("hospital_admission", [("uhid", 1), ("is_admitted", 1), ("is_cancelled", 1), ("admissionDateTime", -1)])
         _idx("hospital_patient", [("uhid", 1)])
+        _idx("hospital_patient", [("firstName", 1)])
+        _idx("hospital_patient", [("lastName", 1)])
+        _idx("hospital_patient", [("mobilePhone", 1)])
         _idx("hospital_patient", [("mobile", 1)])
         _idx("hospital_patient", [("phone_number", 1)])
         _idx("hospital_patient", [("patient_name", 1)])
@@ -1830,6 +1850,8 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
             adm.dischargeDateTime = disch_target_dt
             if hasattr(adm, "discharge_date"):
                 adm.discharge_date = disch_ymd
+            if hasattr(adm, "ward_status"):
+                adm.ward_status = "Discharged"
             adm.lastmodified_by = user_str
             adm.lastmodified_date = now_dt
 
@@ -1894,6 +1916,20 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
             sd_array = _to_native_list(updated_shifts)
             ap_array = _to_native_list(adv_payments)
 
+            # Update ward_status_history status -> "Discharged" without modifying updated_at
+            ws_hist_raw = parse_json_field(getattr(adm, "ward_status_history", []))
+            ws_hist_updated = []
+            for entry in (ws_hist_raw if isinstance(ws_hist_raw, list) else []):
+                if isinstance(entry, dict):
+                    e_copy = dict(entry)
+                    e_copy["status"] = "Discharged"
+                    ws_hist_updated.append(e_copy)
+                elif entry is not None:
+                    ws_hist_updated.append(entry)
+            ws_hist_array = _to_native_list(ws_hist_updated)
+            if hasattr(adm, "ward_status_history"):
+                adm.ward_status_history = ws_hist_array
+
             adm.room_details       = rd_array
             adm.roomShitingDetails = sd_array
             adm.advance_payments   = ap_array
@@ -1907,6 +1943,8 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                 {"$set": {
                     "is_discharged":       True,
                     "is_admitted":         False,
+                    "ward_status":         "Discharged",
+                    "ward_status_history": ws_hist_array,
                     "dischargeDateTime":   disch_target_dt,
                     "discharge_date":      disch_ymd,
                     "room_details":       rd_array,
@@ -2871,14 +2909,15 @@ def search_discharge_patient(request):
         # Strictly prioritize ip_number lookup: admission episode is uniquely identified by IP number,
         # ensuring that re-admitted patients under the same UHID resolve their specific admission date & room.
         if ip_number:
-            admission_doc = db["hospital_admission"].find_one({
-                "$or": [
-                    {"ipNumber": ip_number},
-                    {"ip_number": ip_number},
-                    {"mr_number": ip_number},
-                    {"legacy_ip": ip_number},
-                ]
-            })
+            admission_doc = db["hospital_admission"].find_one({"ipNumber": ip_number})
+            if not admission_doc:
+                admission_doc = db["hospital_admission"].find_one({
+                    "$or": [
+                        {"ip_number": ip_number},
+                        {"mr_number": ip_number},
+                        {"legacy_ip": ip_number},
+                    ]
+                })
             if not allow_discharged and (not admission_doc or not admission_doc.get("is_admitted") or admission_doc.get("is_cancelled")):
                 return Response({"error": "Not Admitted"}, status=status.HTTP_404_NOT_FOUND)
             elif allow_discharged and (not admission_doc or admission_doc.get("is_cancelled")):
@@ -3130,6 +3169,7 @@ def search_discharge_patient(request):
         "spouse_name":          patient_doc.get("spouse_name") or "",
         "father_name":          patient_doc.get("father_name") or "",
         "ward_status":          ward_status,
+        "sent_for_billing_at":  (lambda dt: dt.strftime("%d/%m/%Y %I:%M %p") if dt else "")(_extract_sent_for_billing_dt(admission_doc)),
         "is_ready_for_billing": ward_status == "Sent for billing",
         "is_insurance":         is_insurance,
     }
@@ -4743,15 +4783,15 @@ def discharge_billing_list_create(request):
 
         # Fallback: if search was specified but returned 0 results because of date filtering,
         # search across all dates so the user can easily find the patient/bill regardless of date
+        used_date_fallback = False
         if not raw_bills and search_or and date_conds:
             and_without_date = list(and_conditions) + [{"$or": search_or}]
             q_fallback = {"$and": and_without_date} if len(and_without_date) > 1 else and_without_date[0]
-            cursor_fallback = db["hospital_dischargebilling"].find(q_fallback)
-            if limit_val > 0:
-                cursor_fallback = cursor_fallback.limit(limit_val)
+            cursor_fallback = db["hospital_dischargebilling"].find(q_fallback).sort("discharge_id", -1).limit(300)
             raw_bills = list(cursor_fallback)
+            used_date_fallback = True
 
-        if from_date_obj or to_date_obj:
+        if (from_date_obj or to_date_obj) and not used_date_fallback:
             filtered_bills = []
             for b in raw_bills:
                 b_dt = b.get("bill_date") or b.get("discharge_date") or b.get("created_date")
@@ -4782,20 +4822,26 @@ def discharge_billing_list_create(request):
         patient_docs = list(db["hospital_patient"].find({"uhid": {"$in": uhids}})) if uhids else []
         patient_map = {str(p.get("uhid")).strip(): p for p in patient_docs if p.get("uhid")}
 
-        adm_docs = list(db["hospital_admission"].find({
-            "$or": [
-                {"ipNumber": {"$in": ip_numbers}},
-                {"ip_number": {"$in": ip_numbers}},
-                {"mr_number": {"$in": ip_numbers}},
-                {"legacy_ip": {"$in": ip_numbers}},
-            ]
-        })) if ip_numbers else []
+        adm_docs = list(db["hospital_admission"].find({"ipNumber": {"$in": ip_numbers}})) if ip_numbers else []
         adm_map = {}
         for a in adm_docs:
             for k in ("ipNumber", "ip_number", "mr_number", "legacy_ip"):
                 val = str(a.get(k) or "").strip()
                 if val:
                     adm_map[val] = a
+        missing_ips = [ip for ip in ip_numbers if ip not in adm_map]
+        if missing_ips:
+            for a in db["hospital_admission"].find({
+                "$or": [
+                    {"ip_number": {"$in": missing_ips}},
+                    {"mr_number": {"$in": missing_ips}},
+                    {"legacy_ip": {"$in": missing_ips}},
+                ]
+            }):
+                for k in ("ipNumber", "ip_number", "mr_number", "legacy_ip"):
+                    val = str(a.get(k) or "").strip()
+                    if val:
+                        adm_map[val] = a
 
         # Single batch fetch for ALL insurance member details (Claim and ID card numbers)
         ins_members = list(db["hospital_insurancemember"].find(
@@ -6847,6 +6893,7 @@ def get_discharge_requests(request):
                 "room_details": 1,
                 "roomShitingDetails": 1,
                 "ward_status": 1,
+                "ward_status_history": 1,
                 "age": 1,
                 "age_type": 1,
             },
@@ -6936,8 +6983,10 @@ def get_discharge_requests(request):
                 room_no = str(last_shift.get("newRoomNo") or room_no)
                 bed_no = str(last_shift.get("newBedNo") or bed_no)
 
+        sent_dt = _extract_sent_for_billing_dt(a)
         req_dt = (
-            _to_ist_dt(a.get("lastmodified_date"))
+            sent_dt
+            or _to_ist_dt(a.get("lastmodified_date"))
             or _to_ist_dt(a.get("admissionDateTime"))
             or _to_ist_dt(a.get("created_date"))
         )
@@ -6970,6 +7019,7 @@ def get_discharge_requests(request):
             "insuranceCompany": comp_req,
             "company_code": str(a.get("company_code") or "") if is_ins_req else "",
             "wardStatus": a.get("ward_status") or "",
+            "sentForBillingAt": sent_dt.strftime("%d/%m/%Y %I:%M %p") if sent_dt else "",
             "requestDate": req_date_str,
             "requestDateDisplay": req_dt.strftime("%d/%m/%Y") if req_dt else "",
             "requestTime": req_dt.strftime("%I:%M %p") if req_dt else "",
