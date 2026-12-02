@@ -1430,9 +1430,7 @@ def build_edit_history(old_meds, new_meds, employee_id):
                 "new_qty":      new_qty,
                 "changed_qty":  diff,
                 "blocked_change": diff,
-                "changed_by":   employee_id,
                 "changed_date": now_dt,
-                "timestamp":    now,
                 "edited_by":    employee_id,
             })
 
@@ -1456,9 +1454,7 @@ def build_edit_history(old_meds, new_meds, employee_id):
             "new_qty":      new_qty,
             "changed_qty":  new_qty,
             "blocked_change": new_qty,
-            "changed_by":   employee_id,
             "changed_date": now_dt,
-            "timestamp":    now,
             "edited_by":    employee_id,
         })
         updated.append(new_item)
@@ -1480,9 +1476,7 @@ def build_edit_history(old_meds, new_meds, employee_id):
             "changed_qty":  old_qty,
             "qty_deleted":  old_qty,
             "blocked_change": -old_qty,
-            "changed_by":   employee_id,
             "changed_date": now_dt,
-            "timestamp":    now,
             "edited_by":    employee_id,
         })
         updated.append(old_item)
@@ -2728,7 +2722,6 @@ def save_estimate_pharmacy_billing(request):
         "lastmodified_by":        employee_id,
         "lastmodified_date":      now_dt,
         "edit_reason":            data.get("edit_reason"),
-        "edited_by":              employee_id,
         **({"last_idempotency_key": idempotency_key} if idempotency_key else {}),
         **totals,
     }
@@ -2748,7 +2741,6 @@ def save_estimate_pharmacy_billing(request):
         update_data["bill_date"] = now_dt
         update_data["billed_id"] = employee_id
         update_data["is_active"] = True
-        update_data["converted_from_estimate"] = record.get("estimate_no")
     else:
         update_data["billing_status"] = "Estimate"
         update_data["billing_mode"] = "ESTIMATE"
@@ -9614,19 +9606,11 @@ def _resolve_auth_context(request):
     meta = getattr(request, "META", {}) or {}
     hospital_code = (
         data.get("auth-hospital-code")
-        or data.get("hospital_code")
-        or headers.get("auth-hospital-code")
-        or headers.get("Hospital-Code")
-        or meta.get("HTTP_AUTH_HOSPITAL_CODE")
-        or meta.get("HTTP_HOSPITAL_CODE")
+        
     )
     branch_code = (
         data.get("auth-branch-code")
-        or data.get("branch_code")
-        or headers.get("auth-branch-code")
-        or headers.get("Branch-Code")
-        or meta.get("HTTP_AUTH_BRANCH_CODE")
-        or meta.get("HTTP_BRANCH_CODE")
+        
     )
     return (
         str(hospital_code).strip() if hospital_code else None,
@@ -9718,7 +9702,7 @@ def _parse_expiry(val) -> datetime:
 
 @api_view(["POST"])
 @permission_classes([HasRoleAndDataPermission])
-def get_ward_bill(request):
+def get_medicine_chart(request):
     """
     Fetch WARD REQUEST / OT REQUEST medicine chart records.
     Does NOT return or assign batch numbers.
@@ -9738,59 +9722,35 @@ def get_ward_bill(request):
         db, client = _get_db()
 
         # ── Date range ──────────────────────────────────────────────────────
-        from_date_str = data.get("from_date") or request.GET.get("from_date")
-        to_date_str   = data.get("to_date")   or request.GET.get("to_date")
+        from_date_str = data.get("from_date") 
+        to_date_str   = data.get("to_date")   
 
         date_conds = []
         if from_date_str:
             try:
                 f_dt = datetime.strptime(str(from_date_str).strip()[:10], "%Y-%m-%d") - timedelta(hours=6)
-                date_conds.append({"$or": [
-                    {"created_date":      {"$gte": f_dt}},
-                    {"ward_request_date": {"$gte": f_dt}},
-                    {"bill_date":         {"$gte": f_dt}},
-                ]})
+                date_conds.append({"ward_request_date": {"$gte": f_dt}})
             except Exception:
                 pass
         if to_date_str:
             try:
                 t_dt = datetime.strptime(str(to_date_str).strip()[:10], "%Y-%m-%d") + timedelta(days=1, hours=6)
-                date_conds.append({"$or": [
-                    {"created_date":      {"$lt": t_dt}},
-                    {"ward_request_date": {"$lt": t_dt}},
-                    {"bill_date":         {"$lt": t_dt}},
-                ]})
+                date_conds.append({"ward_request_date": {"$lt": t_dt}})
             except Exception:
                 pass
 
-        # ── Billing mode filter ─────────────────────────────────────────────
-        # Accepts "WARD REQUEST", "OT REQUEST", or None/ALL (both)
-        billing_mode_filter = (data.get("billing_mode") or "").strip().upper()
+        # ── Build query against dbcollection.hospital_wardrequest ───────────
+        from .dbcollection import hospital_wardrequest, resolve_created_by_name, get_doctor_name_by_id
 
-        # ── Build query ─────────────────────────────────────────────────────
+        req_status = data.get("ward_request_status") or "Pending"
         query: dict = {
-            "hospital_code":   hospital_code,
-            "branch_code":     branch_code,
-            "billing_status":  {"$in": ["Pending", "Processing", "Billed", "Completed", "Paid", "Estimate"]},
-            "is_cancelled":    {"$ne": True},
-            "is_deleted":      {"$ne": True},
-            "ward_request_bill_id": {"$exists": False},
-            "$or": [
-                {"is_ward_request": True},
-                {"billing_mode":    {"$in": ["WARD REQUEST", "OT REQUEST"]}},
-            ],
+            "hospital_code":       hospital_code,
+            "branch_code":         branch_code,
+            "is_ward_request":     True,
+            "ward_request_status": req_status,
+            "is_cancelled":        {"$ne": True},
+            "is_deleted":          {"$ne": True},
         }
-
-        # Apply billing_mode sub-filter
-        if billing_mode_filter in ("WARD REQUEST", "OT REQUEST"):
-            query["billing_mode"] = billing_mode_filter
-            if billing_mode_filter == "WARD REQUEST":
-                query["$or"] = [
-                    {"is_ward_request": True, "billing_mode": {"$nin": ["OT REQUEST"]}},
-                    {"billing_mode": "WARD REQUEST"},
-                ]
-            else:
-                query["$or"] = [{"billing_mode": "OT REQUEST"}]
 
         if outlet_code:
             query["outlet_code"] = outlet_code
@@ -9798,8 +9758,7 @@ def get_ward_bill(request):
         if date_conds:
             query["$and"] = date_conds
 
-        col = db["hospital_pharmacybilling"]
-        cursor = col.find(query).sort("created_date", -1)
+        cursor = hospital_wardrequest.find(query).sort("ward_request_date", -1)
         if not date_conds:
             cursor = cursor.limit(400)
 
@@ -9857,6 +9816,9 @@ def get_ward_bill(request):
         result = []
         for b in raw_bills:
             s = _serialize_bill(b, strip_batch=True)
+            s["billing_status"] = s.get("billing_status") or s.get("ward_request_status") or "Pending"
+            if s.get("Bill_id") is None and s.get("ward_request_id") is not None:
+                s["Bill_id"] = s.get("ward_request_id")
 
             # Resolve Requested By (employee name) via dbcollection.resolve_created_by_name
             cb_id = str(b.get("created_by") or "").strip()
@@ -9894,8 +9856,13 @@ def get_ward_bill(request):
                 if not m.get("item_name") or str(m.get("item_name", "")).startswith("Item #"):
                     m["item_name"]     = item_name_map.get(iid, "")
                     m["medicine_name"] = m["item_name"]
-                orig_q = _to_float(m.get("qty") if m.get("qty") is not None else m.get("quantity"), 0.0)
+                orig_q = _to_float(
+                    m.get("requested_qty") if m.get("requested_qty") is not None else (m.get("qty") if m.get("qty") is not None else m.get("quantity")),
+                    0.0,
+                )
                 disp_q = _to_float(m.get("dispatched_qty"), 0.0)
+                m["qty"] = orig_q
+                m["dispatched_qty"] = disp_q
                 m["pending_qty"] = max(0.0, round(orig_q - disp_q, 4))
                 enriched_meds.append(m)
             s["medicine_particulars"] = enriched_meds
@@ -9916,9 +9883,6 @@ def get_ward_bill(request):
     except Exception as exc:
         traceback.print_exc()
         return Response({"success": False, "error": str(exc)}, status=500)
-
-
-get_medicine_chart = get_ward_bill
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -9971,36 +9935,56 @@ def convert_ward_to_bill(request):
             return Response({"success": False, "error": "Bill_id is required"}, status=400)
 
         db, client = _get_db()
-        col     = db["hospital_pharmacybilling"]
-        stock_c = db["hospital_pharmacystock"]
+        ward_col = db["hospital_wardrequest"]
+        col      = db["hospital_pharmacybilling"]
+        stock_c  = db["hospital_pharmacystock"]
 
-        # ── 1. Fetch the medicine chart record ─────────────────────────────
+        # ── 1. Fetch the medicine chart record (hospital_wardrequest first, fallback hospital_pharmacybilling) ──
         bill = None
-        mongo_id_str = str(data.get("_id") or "").strip()
-        if mongo_id_str and ObjectId.is_valid(mongo_id_str):
-            bill = col.find_one({"_id": ObjectId(mongo_id_str)})
+        target_col = col
+        status_field = "billing_status"
+        try:
+            b_int = int(Bill_id)
+        except (ValueError, TypeError):
+            b_int = None
+        id_clause = {"$in": [b_int, str(Bill_id)]} if b_int is not None else str(Bill_id)
 
+        bill = ward_col.find_one(
+            {
+                "ward_request_id":     id_clause,
+                "hospital_code":       hospital_code,
+                "branch_code":         branch_code,
+                "ward_request_status": {"$in": ["Pending", "Processing"]},
+            },
+            sort=[("ward_request_date", -1)],
+        )
         if not bill:
-            try:
-                b_int = int(Bill_id)
-            except (ValueError, TypeError):
-                b_int = None
-            id_clause = {"$in": [b_int, str(Bill_id)]} if b_int is not None else str(Bill_id)
-            bill = col.find_one(
-                {
-                    "Bill_id":       id_clause,
-                    "hospital_code": hospital_code,
-                    "branch_code":   branch_code,
-                    "billing_status": {"$in": ["Pending", "Processing"]},
-                },
-                sort=[("created_date", -1)],
+            bill = ward_col.find_one(
+                {"ward_request_id": id_clause, "hospital_code": hospital_code, "branch_code": branch_code},
+                sort=[("ward_request_date", -1)],
             )
+        if bill:
+            target_col = ward_col
+            status_field = "ward_request_status"
+        else:
+            mongo_id_str = str(data.get("_id") or "").strip()
+            if mongo_id_str and ObjectId.is_valid(mongo_id_str):
+                bill = col.find_one({"_id": ObjectId(mongo_id_str)})
             if not bill:
-                # Broaden search (any status)
                 bill = col.find_one(
-                    {"Bill_id": id_clause, "hospital_code": hospital_code, "branch_code": branch_code},
+                    {
+                        "Bill_id":       id_clause,
+                        "hospital_code": hospital_code,
+                        "branch_code":   branch_code,
+                        "billing_status": {"$in": ["Pending", "Processing"]},
+                    },
                     sort=[("created_date", -1)],
                 )
+                if not bill:
+                    bill = col.find_one(
+                        {"Bill_id": id_clause, "hospital_code": hospital_code, "branch_code": branch_code},
+                        sort=[("created_date", -1)],
+                    )
 
         if not bill:
             client.close()
@@ -10010,7 +9994,8 @@ def convert_ward_to_bill(request):
             client.close()
             return Response({"success": False, "error": "Cannot convert a cancelled / deleted record"}, status=400)
 
-        if str(bill.get("billing_status") or "").strip() in ("Billed", "Paid", "Completed"):
+        curr_status = str(bill.get(status_field) or "Pending").strip()
+        if curr_status in ("Billed", "Paid", "Completed"):
             client.close()
             return Response(
                 {"success": False, "error": "This medicine chart has already been billed"},
@@ -10018,15 +10003,15 @@ def convert_ward_to_bill(request):
             )
 
         # Atomically claim the record to prevent duplicate billing / concurrent stock deduction
-        orig_status = str(bill.get("billing_status") or "Pending").strip()
-        claimed = col.find_one_and_update(
+        orig_status = curr_status
+        claimed = target_col.find_one_and_update(
             {
                 "_id": bill["_id"],
-                "billing_status": {"$in": ["Pending", "Processing"]},
+                status_field: {"$in": ["Pending", "Processing"]},
                 "is_cancelled": {"$ne": True},
                 "is_deleted": {"$ne": True},
             },
-            {"$set": {"billing_status": "Processing", "lastmodified_date": datetime.utcnow()}},
+            {"$set": {status_field: "Processing", "lastmodified_date": datetime.utcnow()}},
         )
         if not claimed:
             client.close()
@@ -10197,9 +10182,9 @@ def convert_ward_to_bill(request):
         # ── 3. Guard: only block if NO items at all could be allocated ──
         issues = out_of_stock + partially_stocked
         if not allocated_meds:
-            col.update_one(
+            target_col.update_one(
                 {"_id": bill["_id"]},
-                {"$set": {"billing_status": orig_status, "lastmodified_date": datetime.utcnow()}},
+                {"$set": {status_field: orig_status, "lastmodified_date": datetime.utcnow()}},
             )
             if issues:
                 client.close()
@@ -10221,11 +10206,11 @@ def convert_ward_to_bill(request):
         # ── 4. Return FEFO-allocated items to Billing screen (no bill/deduct yet) ──
         # Stock deduction and bill_no generation happen only when user verifies & saves on Billing page.
         now_ts = datetime.utcnow()
-        col.update_one(
+        target_col.update_one(
             {"_id": bill["_id"]},
             {
                 "$set": {
-                    "billing_status":    "Processing",
+                    status_field:        "Processing",
                     "is_active":         True,
                     "lastmodified_date": now_ts,
                     "lastmodified_by":   employee_id,
@@ -10238,7 +10223,7 @@ def convert_ward_to_bill(request):
             {
                 "success":              True,
                 "message":              "FEFO batches allocated. Ready for billing verification.",
-                "Bill_id":              bill.get("Bill_id"),
+                "Bill_id":              bill.get("Bill_id") if bill.get("Bill_id") is not None else bill.get("ward_request_id"),
                 "medicine_particulars": allocated_meds,
                 "partial_stock":        bool(issues),
                 "issues":               issues,
