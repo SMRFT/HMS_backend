@@ -248,22 +248,22 @@ def build_specialized_insurance_report(request, report_key):
         # ---------------------------------------------------------
         def resolve_company(c_name, c_code=None, adm=None, pat=None, claim=None):
             if c_name and c_name not in ['N', 'Y', 'None', '', 'PRIVATE / CASH', 'CASH / PRIVATE', 'PRIVATE', 'CASH']:
-                return c_name
+                return company_map.get(str(c_name).strip(), c_name)
             if adm:
                 ac = adm.get('insurance_company')
                 if ac and ac not in ['N', 'Y', 'None', '']:
-                    return ac
+                    return company_map.get(str(ac).strip(), ac)
                 ac_code = adm.get('company_code')
                 if ac_code and str(ac_code) in company_map:
                     return company_map[str(ac_code)]
             if claim:
                 ic = claim.get('insurance_company')
                 if ic and ic not in ['N', 'Y', 'None', '']:
-                    return company_map.get(str(ic), ic)
+                    return company_map.get(str(ic).strip(), ic)
             if pat:
                 pc = pat.get('company_name')
                 if pc and pc not in ['N', 'Y', 'None', '']:
-                    return pc
+                    return company_map.get(str(pc).strip(), pc)
                 pc_code = pat.get('company_code')
                 if pc_code and str(pc_code) in company_map:
                     return company_map[str(pc_code)]
@@ -281,9 +281,17 @@ def build_specialized_insurance_report(request, report_key):
                     {"bill_date": {"$gte": dt_start, "$lte": dt_end}},
                     {"created_date": {"$gte": dt_start, "$lte": dt_end}}
                 ]
-            dbills = list(hms_db['hospital_dischargebilling'].find(q).sort("bill_date", -1).limit(limit_count))
+            proj_dbill = {
+                "uhid": 1, "ip_number": 1, "patient_name": 1, "company_name": 1, "company_code": 1,
+                "bill_date": 1, "created_date": 1, "total_amount": 1, "advance_amount": 1, "net_amount": 1,
+                "status": 1, "paid_amount": 1, "settled_amount": 1, "is_cancelled": 1, "disallowed_amount": 1,
+                "due_amount": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1, "place": 1,
+                "despatch_date": 1, "settlement_date": 1, "tds": 1, "tds_amount": 1, "bill_no": 1,
+                "insurance_bill_number": 1, "old_billno": 1, "category": 1, "_id": 0
+            }
+            dbills = list(hms_db['hospital_dischargebilling'].find(q, proj_dbill).sort("bill_date", -1).limit(limit_count))
             if not dbills:
-                dbills = list(hms_db['hospital_dischargebilling'].find({}).sort("bill_date", -1).limit(200))
+                dbills = list(hms_db['hospital_dischargebilling'].find({}, proj_dbill).sort("bill_date", -1).limit(200))
 
             # Also include credit & oncology daycare bills from hospital_investbilling
             q_inv = {
@@ -292,6 +300,11 @@ def build_specialized_insurance_report(request, report_key):
                     {"paymentMethod": {"$in": ["Credit", "CREDIT"]}},
                     {"customer_type": {"$in": ["INSURANCE", "Insurance", "insurance"]}}
                 ]
+            }
+            proj_inv = {
+                "uhid": 1, "ipNumber": 1, "firstName": 1, "lastName": 1, "outlet_code": 1,
+                "investBillDate": 1, "created_date": 1, "total": 1, "finalPrice": 1,
+                "paymentStatus": 1, "payment_status": 1, "investBillNo": 1, "_id": 0
             }
             if dt_start and dt_end:
                 q_inv_date = {
@@ -307,17 +320,17 @@ def build_specialized_insurance_report(request, report_key):
                         ]}
                     ]
                 }
-                inv_bills = list(hms_db['hospital_investbilling'].find(q_inv_date).sort("investBillDate", -1).limit(1000))
+                inv_bills = list(hms_db['hospital_investbilling'].find(q_inv_date, proj_inv).sort("investBillDate", -1).limit(1000))
             else:
-                inv_bills = list(hms_db['hospital_investbilling'].find(q_inv).sort("investBillDate", -1).limit(200))
+                inv_bills = list(hms_db['hospital_investbilling'].find(q_inv, proj_inv).sort("investBillDate", -1).limit(200))
 
             b_uhids = list(set([b.get('uhid') for b in dbills if b.get('uhid')] + [ib.get('uhid') for ib in inv_bills if ib.get('uhid')]))
             b_ips = list(set([b.get('ip_number') for b in dbills if b.get('ip_number')] + [ib.get('ipNumber') for ib in inv_bills if ib.get('ipNumber')]))
 
-            b_pats = {p['uhid']: p for p in hms_db['hospital_patient'].find({'uhid': {'$in': b_uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "company_code": 1, "company_name": 1, "permanent_address": 1, "mobilePhone": 1, "district": 1, "city": 1})}
-            b_adms = {a.get('ipNumber') or a.get('ip_number'): a for a in hms_db['hospital_admission'].find({'$or': [{'ipNumber': {'$in': b_ips}}, {'ip_number': {'$in': b_ips}}]}, {"ipNumber": 1, "ip_number": 1, "company_code": 1, "insurance_company": 1, "patientName": 1, "admissionDateTime": 1, "consultingDoctor": 1, "room_details": 1})}
-            b_claims = {c.get('ip_number'): c for c in hms_db['hospital_insuranceclaim'].find({'ip_number': {'$in': b_ips}})}
-            b_mems = {m.get('uhid'): m for m in hms_db['hospital_insurancemember'].find({'uhid': {'$in': b_uhids}})}
+            b_pats = {p['uhid']: p for p in hms_db['hospital_patient'].find({'uhid': {'$in': b_uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "company_code": 1, "company_name": 1, "permanent_address": 1, "mobilePhone": 1, "district": 1, "city": 1, "_id": 0})}
+            b_adms = {a.get('ipNumber') or a.get('ip_number'): a for a in hms_db['hospital_admission'].find({'$or': [{'ipNumber': {'$in': b_ips}}, {'ip_number': {'$in': b_ips}}]}, {"ipNumber": 1, "ip_number": 1, "company_code": 1, "insurance_company": 1, "patientName": 1, "admissionDateTime": 1, "consultingDoctor": 1, "room_details": 1, "_id": 0})}
+            b_claims = {c.get('ip_number'): c for c in hms_db['hospital_insuranceclaim'].find({'ip_number': {'$in': b_ips}}, {"ip_number": 1, "company_name": 1, "approved_amount": 1, "disallowed_amount": 1, "policy_no": 1, "claim_id": 1, "claim_date": 1, "approved_date": 1, "_id": 0})}
+            b_mems = {m.get('uhid'): m for m in hms_db['hospital_insurancemember'].find({'uhid': {'$in': b_uhids}}, {"uhid": 1, "card_no": 1, "service_number": 1, "referral_number": 1, "_id": 0})}
 
             pool = []
             for b in dbills:
@@ -371,7 +384,9 @@ def build_specialized_insurance_report(request, report_key):
                     "paid_by_patient": round(adv_amt, 2),
                     "settlement_duration": "",
                     "ip_number": ipn,
-                    "bill_id": str(b.get('bill_no', '')),
+                    "bill_id": str(b.get('insurance_bill_number') or b.get('bill_no') or ''),
+                    "raw_bill_no": str(b.get('bill_no') or ''),
+                    "insurance_bill_number": str(b.get('insurance_bill_number') or ''),
                     "sh_bill_no": str(b.get('insurance_bill_number') or b.get('bill_no') or ''),
                     "place": place,
                     "admitting_date": adm_date_str,
@@ -382,8 +397,7 @@ def build_specialized_insurance_report(request, report_key):
                     "company_name": cname,
                     "company_code": ccode,
                     "category": str(b.get('category') or 'PVT'),
-                    "raw_bill": b,
-                    "raw_adm": adm
+                    "raw_adm": {"room_details": adm.get("room_details", [])} if adm else {}
                 })
 
             for ib in inv_bills:
@@ -441,8 +455,7 @@ def build_specialized_insurance_report(request, report_key):
                     "company_name": cname,
                     "company_code": ccode,
                     "category": "DAYCARE/TKT OP",
-                    "raw_bill": ib,
-                    "raw_adm": adm
+                    "raw_adm": {"room_details": adm.get("room_details", [])} if adm else {}
                 })
 
             return pool
@@ -647,7 +660,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: (x.get('company_name', ''), x.get('bill_date', '')))
+            all_pool.sort(key=lambda x: (x.get('company_name', ''), str(x.get('bill_id') or '')))
 
             tot_bill = tot_due = tot_settled = tot_disallowed = 0.0
             sno = 1
@@ -708,7 +721,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: (x.get('company_name', ''), x.get('bill_date', '')))
+            all_pool.sort(key=lambda x: (x.get('company_name', ''), str(x.get('bill_id') or '')))
 
             tot_bill = tot_advance = tot_due = 0.0
             sno = 1
@@ -766,7 +779,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: (x.get('company_name', ''), x.get('bill_date', '')))
+            all_pool.sort(key=lambda x: (x.get('company_name', ''), str(x.get('bill_id') or '')))
 
             comp_counters = {}
             tot_bill = tot_advance = tot_due = 0.0
@@ -1210,6 +1223,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
+            all_pool.sort(key=lambda x: str(x.get('bill_id') or ''))
             tot_gross = tot_adv = tot_net = 0.0
             sno = 1
 
@@ -1459,6 +1473,11 @@ def build_specialized_insurance_report(request, report_key):
                     {"is_insurance": True}
                 ]
             }
+            proj_hb = {
+                "uhid": 1, "bill_no": 1, "bill_number": 1, "insurance_bill_number": 1, "billNo": 1, "billed_date": 1, "created_date": 1, "patient_name": 1,
+                "company_name": 1, "company_code": 1, "doctor_name": 1, "total_amount": 1, "total_fees": 1,
+                "consulting_fee": 1, "registration_fee": 1, "net_amount": 1, "paid_amount": 1, "payment_status": 1, "status": 1, "_id": 0
+            }
             if dt_start and dt_end:
                 q_hb_date = {
                     "$and": [
@@ -1469,11 +1488,11 @@ def build_specialized_insurance_report(request, report_key):
                         ]}
                     ]
                 }
-                op_bills = list(hms_db['hospital_billing'].find(q_hb_date).sort("created_date", -1).limit(500))
+                op_bills = list(hms_db['hospital_billing'].find(q_hb_date, proj_hb).sort("created_date", -1).limit(500))
             else:
-                op_bills = list(hms_db['hospital_billing'].find(q_hb).sort("created_date", -1).limit(250))
+                op_bills = list(hms_db['hospital_billing'].find(q_hb, proj_hb).sort("created_date", -1).limit(250))
             if not op_bills:
-                op_bills = list(hms_db['hospital_billing'].find(q_hb).sort("created_date", -1).limit(150))
+                op_bills = list(hms_db['hospital_billing'].find(q_hb, proj_hb).sort("created_date", -1).limit(150))
 
             # Also query Outpatient Daycare / Investigation credit bills from hospital_investbilling
             q_inv_op = {
@@ -1483,6 +1502,11 @@ def build_specialized_insurance_report(request, report_key):
                     {"customer_type": {"$in": ["INSURANCE", "Insurance", "insurance"]}}
                 ],
                 "ipNumber": {"$in": [None, "", "-"]}
+            }
+            proj_inv_op = {
+                "uhid": 1, "investBillNo": 1, "investBillDate": 1, "created_date": 1,
+                "firstName": 1, "lastName": 1, "outlet_code": 1, "doctorName": 1,
+                "total": 1, "finalPrice": 1, "paymentStatus": 1, "payment_status": 1, "_id": 0
             }
             if dt_start and dt_end:
                 q_inv_date = {
@@ -1494,9 +1518,9 @@ def build_specialized_insurance_report(request, report_key):
                         ]}
                     ]
                 }
-                inv_op_bills = list(hms_db['hospital_investbilling'].find(q_inv_date).sort("investBillDate", -1).limit(500))
+                inv_op_bills = list(hms_db['hospital_investbilling'].find(q_inv_date, proj_inv_op).sort("investBillDate", -1).limit(500))
             else:
-                inv_op_bills = list(hms_db['hospital_investbilling'].find(q_inv_op).sort("investBillDate", -1).limit(150))
+                inv_op_bills = list(hms_db['hospital_investbilling'].find(q_inv_op, proj_inv_op).sort("investBillDate", -1).limit(150))
 
             all_uhids = list(set([b.get('uhid') for b in op_bills if b.get('uhid')] + [ib.get('uhid') for ib in inv_op_bills if ib.get('uhid')]))
             pats_map = {p['uhid']: p for p in hms_db['hospital_patient'].find({'uhid': {'$in': all_uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "company_code": 1, "company_name": 1, "doctorName": 1})}
@@ -1520,10 +1544,14 @@ def build_specialized_insurance_report(request, report_key):
                 doc_name = resolve_doc(doc_raw)
                 pname = str(b.get('patient_name') or b.get('patientName') or f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip() or f"Patient {uh}")
 
+                raw_op_bno = str(b.get('bill_no') or b.get('bill_number') or f"OP{sno:04d}")
+                ins_op_bno = str(b.get('insurance_bill_number') or '').strip()
+                op_bill_disp = f"{ins_op_bno} / {raw_op_bno}" if (ins_op_bno and ins_op_bno != raw_op_bno) else raw_op_bno
+
                 row = {
                     "sno": sno,
                     "bill_date": b_date_str,
-                    "bill_no": str(b.get('bill_no') or b.get('bill_number') or f"OP{sno:04d}"),
+                    "bill_no": op_bill_disp,
                     "op_number": uh,
                     "patient_name": pname,
                     "company_name": cname,
@@ -1618,6 +1646,7 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
+            all_pool.sort(key=lambda x: str(x.get('bill_id') or ''))
             sno = 1
             tot_bill = tot_settled = tot_due = 0.0
 
@@ -1704,9 +1733,13 @@ def build_specialized_insurance_report(request, report_key):
                 if room_list and isinstance(room_list, list):
                     room_cat = room_list[0].get('roomNo', 'GENERAL WARD')
 
+                ins_b = str(b.get('insurance_bill_number') or '').strip()
+                raw_b = str(b.get('raw_bill_no') or b.get('bill_id') or '').strip()
+                disp_b = f"{ins_b} / {raw_b}" if (ins_b and raw_b and ins_b != raw_b) else (ins_b or raw_b)
+
                 row = {
                     "sno": sno,
-                    "bill_no": b.get('bill_id'),
+                    "bill_no": disp_b,
                     "bill_date": b.get('bill_date'),
                     "ip_number": b.get('ip_number'),
                     "uhid": b.get('uhid'),
@@ -1827,6 +1860,12 @@ def build_specialized_insurance_report(request, report_key):
             if c_n and c_n not in seen_codes and c_n not in ['PRIVATE / CASH', 'CASH / PRIVATE', 'N', 'Y']:
                 seen_codes.add(c_n)
                 unique_companies.append({"code": c_n, "name": c_n})
+
+        # Strip internal raw Mongo documents (which contain bson.ObjectId) before JSON serialization
+        for r in records:
+            if isinstance(r, dict):
+                r.pop('raw_bill', None)
+                r.pop('raw_adm', None)
 
         return Response({
             "success": True,

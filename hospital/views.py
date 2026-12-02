@@ -746,8 +746,8 @@ def patient_registration_stats(request):
         to_date_str = request.GET.get('toDate')
         doctor_id = request.GET.get('doctorId')
 
-        # Get current date for defaults
-        today = timezone.localdate()
+        ist_tz = pytz.timezone("Asia/Kolkata")
+        today = timezone.now().astimezone(ist_tz).date()
 
         if from_date_str:
             from_date = datetime.strptime(from_date_str, '%Y-%m-%d').date()
@@ -759,18 +759,8 @@ def patient_registration_stats(request):
         else:
             to_date = today
 
-        start_naive = datetime.combine(from_date, time.min)
-        end_naive = datetime.combine(to_date, time.max)
-
-        if timezone.is_naive(start_naive):
-            start_dt = timezone.make_aware(start_naive)
-        else:
-            start_dt = start_naive
-
-        if timezone.is_naive(end_naive):
-            end_dt = timezone.make_aware(end_naive)
-        else:
-            end_dt = end_naive
+        start_dt = ist_tz.localize(datetime.combine(from_date, time.min)).astimezone(pytz.UTC)
+        end_dt = ist_tz.localize(datetime.combine(to_date, time.max)).astimezone(pytz.UTC)
 
         mongo_host = os.getenv("GLOBAL_DB_HOST")
         if not mongo_host:
@@ -807,7 +797,7 @@ def patient_registration_stats(request):
         # Instead of querying all patient records (which triggers slow queries for large date ranges),
         # we only fetch newly registered patients (created_date >= start_dt).
         new_patients = list(patient_coll.find(
-            {'created_date': {'$gte': start_dt}},
+            {'created_date': {'$gte': start_dt, '$lte': end_dt}},
             {'id': 1, 'uhid': 1}
         ))
 

@@ -94,6 +94,86 @@ def serialize_doc(doc):
             else:
                 pages.append(drug_date_card)
 
+    elif str(group_name).strip().lower() in ['front office reports', 'front office'] or str(group_id).strip() == '4':
+        fo_extra_pages = [
+            {
+                'page_id': 411,
+                'name': 'Daily Investigation Count',
+                'route': '/DailyInvestigationCount',
+                'icon': 'Activity',
+                'description': 'Date-wise Lab, Radiology & Diagnostics test counts with Cash & Credit totals.',
+                'permissions': {'Daily Investigation Count': 'HMS-RPT-DAILY-INVESTIGATION'}
+            },
+            {
+                'page_id': 412,
+                'name': 'Cash & Credit Records',
+                'route': '/CashAndCreditRecords',
+                'icon': 'Wallet',
+                'description': 'Bill-wise Cash vs. Credit (Card, UPI, Insurance) records across OP, Investigations & Pharmacy.',
+                'permissions': {'Cash & Credit Records': 'HMS-RPT-CASH-CREDIT-RECORDS'}
+            },
+            {
+                'page_id': 413,
+                'name': 'OP Pharmacy Bills',
+                'route': '/OPPharmacyBills',
+                'icon': 'Pill',
+                'description': 'Complete OP Pharmacy billing register with payment mode, discount, GST & net sales.',
+                'permissions': {'OP Pharmacy Bills': 'HMS-RPT-OP-PHARMACY-BILLS'}
+            },
+        ]
+        existing_routes = {p.get('route') for p in pages}
+        for ep in fo_extra_pages:
+            if ep['route'] not in existing_routes:
+                pages.append(ep)
+
+    elif str(group_name).strip().lower() in ['master accounts', 'master accounts reports'] or str(group_id).strip() == '7':
+        if not any(p.get('route') == '/MasterDoctorRevenueReport' for p in pages):
+            doc_rev_card = {
+                'page_id': 736,
+                'name': 'Doctor Revenue Report',
+                'description': 'Date-wise detailed bills analysis grouped by Doctor and Bill Type with purchase value deduction and payment mode/company.',
+                'icon': 'Stethoscope',
+                'route': '/MasterDoctorRevenueReport',
+                'permissions': {'Doctor Revenue Report': 'HMS-MACC-DOC-REV-RPT'}
+            }
+            bt_idx = next((i for i, p in enumerate(pages) if p.get('route') == '/MasterBillTypeWiseReport'), -1)
+            if bt_idx != -1:
+                pages.insert(bt_idx + 1, doc_rev_card)
+            else:
+                pages.append(doc_rev_card)
+        if not any(p.get('route') == '/MasterDoctorWiseIPCollection' for p in pages):
+            pages.append({
+                'page_id': 738,
+                'name': 'Doctor Wise IP Collection',
+                'description': 'Doctor-wise IP discharge collection grouped by Particular Head with Bill Date, Bill/IP/OP Numbers, Amount, and Cash Bill flag.',
+                'icon': 'Stethoscope',
+                'route': '/MasterDoctorWiseIPCollection',
+                'permissions': {'Doctor Wise IP Collection': 'HMS-MACC-DOC-IP-COL'}
+            })
+        if not any(p.get('route') == '/MasterDoctorWiseOPCollection' for p in pages):
+            pages.append({
+                'page_id': 739,
+                'name': 'Doctor Wise OP Collection',
+                'description': 'Doctor-wise OP registration and consultation detailed report with patient demographics, Reg/Cons fees, and Company.',
+                'icon': 'Stethoscope',
+                'route': '/MasterDoctorWiseOPCollection',
+                'permissions': {'Doctor Wise OP Collection': 'HMS-MACC-DOC-OP-COL'}
+            })
+        if not any(p.get('route') == '/MasterAllConsolidatedBillReport' for p in pages):
+            cons_card = {
+                'page_id': 737,
+                'name': 'All Consolidated Bill Report',
+                'description': 'Unified register of all bills across Paid, Pending, Cancel, Return, and Refund statuses.',
+                'icon': 'FileSpreadsheet',
+                'route': '/MasterAllConsolidatedBillReport',
+                'permissions': {'All Consolidated Bill Report': 'HMS-MACC-ALL-BILLS-RPT'}
+            }
+            bw_idx = next((i for i, p in enumerate(pages) if p.get('route') == '/MasterBillWiseReport'), -1)
+            if bw_idx != -1:
+                pages.insert(bw_idx + 1, cons_card)
+            else:
+                pages.append(cons_card)
+
     d['pages'] = pages
 
     # Normalize dates
@@ -572,10 +652,31 @@ def my_report_permissions_view(request):
             "reports": {}
         }, status=status.HTTP_200_OK)
 
+    report_perms = dict(doc.get('report_permissions') or {})
+    reports_obj = dict(doc.get('reports') or {})
+
+    # Auto-grant newly added Doctor Revenue Report to users who already have Master Accounts access
+    has_master_access = any(
+        bool(v) and ('/Master' in str(k) or 'Master' in str(k))
+        for k, v in report_perms.items()
+    )
+    if has_master_access and '/MasterDoctorRevenueReport' not in report_perms:
+        report_perms['/MasterDoctorRevenueReport'] = True
+        report_perms['Doctor Revenue Report'] = True
+    if has_master_access and '/MasterAllConsolidatedBillReport' not in report_perms:
+        report_perms['/MasterAllConsolidatedBillReport'] = True
+        report_perms['All Consolidated Bill Report'] = True
+    if has_master_access and '/MasterDoctorWiseIPCollection' not in report_perms:
+        report_perms['/MasterDoctorWiseIPCollection'] = True
+        report_perms['Doctor Wise IP Collection'] = True
+    if has_master_access and '/MasterDoctorWiseOPCollection' not in report_perms:
+        report_perms['/MasterDoctorWiseOPCollection'] = True
+        report_perms['Doctor Wise OP Collection'] = True
+
     return Response({
         "success": True,
         "has_custom_config": True,
         "employeeid": emp_str,
-        "report_permissions": doc.get('report_permissions') or {},
-        "reports": doc.get('reports') or {}
+        "report_permissions": report_perms,
+        "reports": reports_obj
     }, status=status.HTTP_200_OK)

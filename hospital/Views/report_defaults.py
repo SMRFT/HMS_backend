@@ -574,7 +574,30 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                          'name': 'Insurance & Credit Billing Report',
                          'page_id': 410,
                          'permissions': {   'Insurance & Credit Billing Report': 'HMS-RPT-INSURANCE-CREDIT'},
-                         'route': '/InsuranceCreditReport'}]},
+                         'route': '/InsuranceCreditReport'},
+                     {   'description': 'Date-wise Lab, Radiology & Diagnostics '
+                                        'test counts with Cash & Credit totals.',
+                         'icon': 'Activity',
+                         'name': 'Daily Investigation Count',
+                         'page_id': 411,
+                         'permissions': {   'Daily Investigation Count': 'HMS-RPT-DAILY-INVESTIGATION'},
+                         'route': '/DailyInvestigationCount'},
+                     {   'description': 'Bill-wise Cash vs. Credit (Card, UPI, '
+                                        'Insurance) records across OP, '
+                                        'Investigations & Pharmacy.',
+                         'icon': 'Wallet',
+                         'name': 'Cash & Credit Records',
+                         'page_id': 412,
+                         'permissions': {   'Cash & Credit Records': 'HMS-RPT-CASH-CREDIT-RECORDS'},
+                         'route': '/CashAndCreditRecords'},
+                     {   'description': 'Complete OP Pharmacy billing register '
+                                        'with payment mode, discount, GST & net '
+                                        'sales.',
+                         'icon': 'Pill',
+                         'name': 'OP Pharmacy Bills',
+                         'page_id': 413,
+                         'permissions': {   'OP Pharmacy Bills': 'HMS-RPT-OP-PHARMACY-BILLS'},
+                         'route': '/OPPharmacyBills'}]},
     {   'created_by': 'system',
         'group': 'Insurance Reports',
         'group_id': 5,
@@ -829,6 +852,22 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                 'page_id': 531,
                 'permissions': {'Insurance Bills Status Report': 'HMS-RPT-INSURANCE'},
                 'route': '/InsuranceBillsStatusReport'
+            },
+            {
+                'description': 'Historical itemized IP pharmacy invoices per patient (Sep–Nov 2026) from old pharmacy billing.',
+                'icon': 'Package',
+                'name': 'Patient Wise Pharmacy IP Bill Detailed (Old)',
+                'page_id': 532,
+                'permissions': {'Patient Wise Pharmacy IP Bill Detailed (Old)': 'HMS-RPT-INSURANCE'},
+                'route': '/PatientWisePharmacyIpBillOldReport'
+            },
+            {
+                'description': 'Historical pharmaceutical dispensation abstract (Sep–Nov 2026) from old pharmacy billing.',
+                'icon': 'Package',
+                'name': 'Medicine Abstract Report (Old)',
+                'page_id': 533,
+                'permissions': {'Medicine Abstract Report (Old)': 'HMS-RPT-INSURANCE'},
+                'route': '/MedicineAbstractOldReport'
             }
         ]
     },
@@ -1049,6 +1088,30 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                 'permissions': {'Bill Type-Wise Collection Report': 'HMS-MACC-BILL-TYPE-RPT'}
             },
             {
+                'page_id': 736,
+                'name': 'Doctor Revenue Report',
+                'description': 'Date-wise detailed bills analysis grouped by Doctor and Bill Type with purchase value deduction and payment mode/company.',
+                'icon': 'Stethoscope',
+                'route': '/MasterDoctorRevenueReport',
+                'permissions': {'Doctor Revenue Report': 'HMS-MACC-DOC-REV-RPT'}
+            },
+            {
+                'page_id': 738,
+                'name': 'Doctor Wise IP Collection',
+                'description': 'Doctor-wise IP discharge collection grouped by Particular Head with Bill Date, Bill/IP/OP Numbers, Amount, and Cash Bill flag.',
+                'icon': 'Stethoscope',
+                'route': '/MasterDoctorWiseIPCollection',
+                'permissions': {'Doctor Wise IP Collection': 'HMS-MACC-DOC-IP-COL'}
+            },
+            {
+                'page_id': 739,
+                'name': 'Doctor Wise OP Collection',
+                'description': 'Doctor-wise OP registration and consultation detailed report with patient demographics, Reg/Cons fees, and Company.',
+                'icon': 'Stethoscope',
+                'route': '/MasterDoctorWiseOPCollection',
+                'permissions': {'Doctor Wise OP Collection': 'HMS-MACC-DOC-OP-COL'}
+            },
+            {
                 'page_id': 711,
                 'name': 'Advance Registration Report',
                 'description': 'Patient running advance deposits register with payment mode decomposition and IP tracking.',
@@ -1135,6 +1198,14 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                 'icon': 'FileText',
                 'route': '/MasterBillWiseReport',
                 'permissions': {'Bill Wise Detailed Report': 'HMS-MACC-BILL-WISE-RPT'}
+            },
+            {
+                'page_id': 737,
+                'name': 'All Consolidated Bill Report',
+                'description': 'Consolidated view of all bills across Paid, Pending, Cancel, Return, and Refund statuses.',
+                'icon': 'FileText',
+                'route': '/MasterAllConsolidatedBillReport',
+                'permissions': {'All Consolidated Bill Report': 'HMS-MACC-ALL-CONSOL-BILL-RPT'}
             },
             {
                 'page_id': 722,

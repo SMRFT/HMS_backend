@@ -410,7 +410,10 @@ def patient_wise_pharmacy_ip_bill_api(request):
 
         wr_docs = list(hms_db['hospital_pharmacybilling'].find({
             "$or": wr_query_or,
-            "is_ward_request": True
+            "is_ward_request": True,
+            "is_active": {"$ne": False},
+            "is_deleted": {"$ne": True},
+            "is_delete": {"$ne": True}
         }))
 
         wr_dispatch_map = {}
@@ -452,6 +455,9 @@ def patient_wise_pharmacy_ip_bill_api(request):
                 {"$or": bill_query_or},
                 {"bill_no": {"$nin": [None, ""]}},
                 {"billing_status": {"$nin": ["Cancelled", "deleted"]}},
+                {"is_active": {"$ne": False}},
+                {"is_deleted": {"$ne": True}},
+                {"is_delete": {"$ne": True}},
                 {"payment_mode": {"$nin": ["Cash", "cash", "CASH"]}},
                 {
                     "$or": [
@@ -612,16 +618,18 @@ def patient_wise_pharmacy_ip_bill_api(request):
 
                 # Apply date filters
                 if adm_day_start and b_dt and (b_ip != target_ip):
-                    b_check_date = b_dt.date() if hasattr(b_dt, 'date') else b_dt
-                    if b_check_date < adm_day_start.date():
+                    b_check_date = b_dt.date() if hasattr(b_dt, 'date') else (parse_date(str(b_dt)[:10]).date() if parse_date(str(b_dt)[:10]) else None)
+                    adm_check_date = adm_day_start.date() if hasattr(adm_day_start, 'date') else (parse_date(str(adm_day_start)[:10]).date() if parse_date(str(adm_day_start)[:10]) else None)
+                    if b_check_date and adm_check_date and b_check_date < adm_check_date:
                         continue
 
                 if apply_dates and dt_start and b_dt:
-                    b_date_only = b_dt.date() if hasattr(b_dt, 'date') else b_dt
-                    s_date_only = dt_start.date() if hasattr(dt_start, 'date') else dt_start
-                    e_date_only = dt_end.date() if hasattr(dt_end, 'date') else dt_end
-                    if not (s_date_only <= b_date_only <= e_date_only):
-                        continue
+                    b_date_only = b_dt.date() if hasattr(b_dt, 'date') else (parse_date(str(b_dt)[:10]).date() if parse_date(str(b_dt)[:10]) else None)
+                    s_date_only = dt_start.date() if hasattr(dt_start, 'date') else (parse_date(str(dt_start)[:10]).date() if parse_date(str(dt_start)[:10]) else None)
+                    e_date_only = dt_end.date() if hasattr(dt_end, 'date') else (parse_date(str(dt_end)[:10]).date() if parse_date(str(dt_end)[:10]) else None)
+                    if b_date_only and s_date_only and e_date_only:
+                        if not (s_date_only <= b_date_only <= e_date_only):
+                            continue
 
                 b_date_str = b_dt.strftime("%d/%m/%Y") if b_dt else ""
 
@@ -641,6 +649,19 @@ def patient_wise_pharmacy_ip_bill_api(request):
                     if allowed_ids and it_id not in allowed_ids:
                         continue
 
+                    # If dispatched_qty is explicitly specified and <= 0, item was NOT dispatched in this bill!
+                    if itm.get('dispatched_qty') is not None:
+                        qty = clean_num(itm.get('dispatched_qty'))
+                    else:
+                        qty = clean_num(itm.get('qty') or itm.get('quantity') or 0)
+
+                    if qty <= 0:
+                        continue
+
+                    # If an item was not billed (no batch and no total/price and not dispatched), skip it
+                    if not itm.get('batch_number') and not itm.get('batch') and itm.get('total') is None and itm.get('calculated_price') is None and itm.get('price') is None and itm.get('mrp') is None:
+                        continue
+
                     try:
                         it_id_int = int(it_id) if it_id is not None else None
                     except (ValueError, TypeError):
@@ -652,7 +673,6 @@ def patient_wise_pharmacy_ip_bill_api(request):
                     stk_fallback = stock_item_fallback.get(it_id_int, {})
 
                     part_name = itm.get('item_name') or itm.get('name') or im_doc.get('item_name') or "MEDICINE"
-                    qty = clean_num(itm.get('dispatched_qty') or itm.get('qty') or 1)
 
                     raw_price = itm.get('mrp') or itm.get('price')
                     if raw_price is not None and str(raw_price).strip() != "":
@@ -736,6 +756,8 @@ def patient_wise_pharmacy_ip_bill_api(request):
                         "particulars": part_name,
                         "batch": batch,
                         "expiry": exp_str,
+                        "rate": round(price, 2) if price > 0 else (round(item_amt , 2) if qty > 0 else 0.0),
+                        "price": round(price, 2) if price > 0 else (round(item_amt , 2) if qty > 0 else 0.0),
                         "amount": item_amt,
                         "hsn": hsn,
                         "cgst_pct": cgst_pct,
@@ -758,16 +780,30 @@ def patient_wise_pharmacy_ip_bill_api(request):
                 b_gst_tot = round(b_cgst_tot + b_sgst_tot, 2)
                 b_net_tot = round(b_net_tot, 2)
 
-                # Check for bill-level discount and stored net amount
-                b_disc = clean_num(b.get('overall_discount_amount') or b.get('discount_amount') or b.get('total_item_discount'))
+                # Calculate actual discount
+                items_disc = round(sum(clean_num(itm.get('discount_amount') or itm.get('discount') or 0) for itm in (b.get('medicine_particulars') or b.get('items') or [])), 2)
+                overall_disc = clean_num(b.get('overall_discount_amount') or (b.get('overall_discount_value') if str(b.get('overall_discount_type')).lower() == 'amount' else 0))
                 stored_net = clean_num(b.get('net_amount'))
 
-                # Net amount reflects any discount applied; only use stored_net if consistent with item totals within round-off
-                expected_net = round(b_net_tot - b_disc, 2)
-                if stored_net > 0 and abs(stored_net - expected_net) <= 2.0:
+                # If stored_net matches the gross item total within rounding (e.g. 306.0 vs 305.70),
+                # it proves NO discount was applied to this bill regardless of any stale/dirty discount fields
+                if stored_net > 0 and abs(stored_net - b_net_tot) <= 2.0:
+                    b_disc = 0.0
+                    bill_final_net = stored_net
+                elif items_disc > 0 or overall_disc > 0:
+                    b_disc = min(b_net_tot, round(items_disc + overall_disc, 2))
+                    expected_net = round(b_net_tot - b_disc, 2)
+                    bill_final_net = stored_net if (stored_net > 0 and abs(stored_net - expected_net) <= 2.0) else expected_net
+                elif clean_num(b.get('discount_amount')) > 0 and stored_net > 0 and stored_net < (b_net_tot - 0.5):
+                    b_disc = round(b_net_tot - stored_net, 2)
                     bill_final_net = stored_net
                 else:
-                    bill_final_net = expected_net
+                    b_disc = 0.0
+                    # If allowed_ids filtered a parent ward-request doc, stored_net may be the un-split request total
+                    if allowed_ids and stored_net > (b_net_tot + 5.0):
+                        bill_final_net = b_net_tot
+                    else:
+                        bill_final_net = stored_net if stored_net > 0 else b_net_tot
 
                 tax_grand += b_taxable_tot
                 cgst_grand += b_cgst_tot
@@ -802,8 +838,6 @@ def patient_wise_pharmacy_ip_bill_api(request):
             return b_out, f_items, round(tax_grand, 2), round(cgst_grand, 2), round(sgst_grand, 2), round(net_grand, 2)
 
         bills_output, all_flattened_items, tot_taxable_grand, tot_cgst_grand, tot_sgst_grand, tot_net_grand = build_bills(apply_dates=True)
-        if not bills_output and (dt_start or dt_end or search_ip):
-            bills_output, all_flattened_items, tot_taxable_grand, tot_cgst_grand, tot_sgst_grand, tot_net_grand = build_bills(apply_dates=False)
 
         return Response({
             "success": True,
@@ -1231,75 +1265,264 @@ def insurance_bills_status_api(request):
     """
     Returns Insurance Bills Status Report matching Insurance Bills Status.pdf.
     Filters: from_date, to_date, company_name.
-    NO fallback data: returns live data from MongoDB or empty structure with 'No record found'.
+    Joins hospital_patient, hospital_admission, hospital_insurancemembervisit,
+    hospital_insurancemember, and hospital_insuranceclaim for complete patient & company details.
     """
     client, hms_db, global_db = get_db()
     try:
         from_date_str = request.GET.get('from_date') or request.GET.get('start_date')
         to_date_str = request.GET.get('to_date') or request.GET.get('end_date')
-        company_filter = request.GET.get('company_name', 'ALL').strip()
+        company_filter = (request.GET.get('company_name') or 'ALL').strip()
 
         dt_start = parse_date(from_date_str)
         dt_end = parse_date(to_date_str, is_end=True)
 
-        query = {}
+        query = {
+            "is_cancelled": {"$ne": True},
+            "status": {"$nin": ["Estimate", "Cancelled"]},
+        }
         if dt_start and dt_end:
+            dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
+            dt_end_utc = dt_end - timedelta(hours=5, minutes=30)
             query["$or"] = [
-                {"bill_date": {"$gte": dt_start, "$lte": dt_end}},
-                {"created_date": {"$gte": dt_start, "$lte": dt_end}},
-                {"admissionDateTime": {"$gte": dt_start, "$lte": dt_end}}
+                {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
             ]
 
-        bills = list(hms_db['hospital_dischargebilling'].find(query))
+        proj_dbill = {
+            "uhid": 1, "ip_number": 1, "ipNumber": 1, "bill_no": 1, "bill_id": 1, "bill_date": 1, "created_date": 1,
+            "patient_name": 1, "company_name": 1, "insurance_company": 1, "total_amount": 1, "net_amount": 1,
+            "advance_amount": 1, "paid_amount": 1, "settled_amount": 1, "disallowed_amount": 1, "due_amount": 1,
+            "tds": 1, "tds_amount": 1, "paid_by_patient": 1, "despatch_date": 1, "settlement_date": 1,
+            "settlement_duration": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1,
+            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "admissionDateTime": 1, "admission_date": 1,
+            "dischargeDateTime": 1, "discharge_date": 1, "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
+        }
+        bills = list(hms_db['hospital_dischargebilling'].find(query, proj_dbill).sort([("bill_date", -1), ("_id", -1)]))
+
+        uhids = list({str(b.get('uhid') or '').strip() for b in bills if b.get('uhid')})
+        ip_nos = list({str(b.get('ip_number') or b.get('ipNumber') or '').strip() for b in bills if (b.get('ip_number') or b.get('ipNumber'))})
+        bill_nos = list({str(b.get('bill_no') or b.get('bill_id') or '').strip() for b in bills if (b.get('bill_no') or b.get('bill_id'))})
+
+        pat_map = {}
+        if uhids:
+            for p in hms_db['hospital_patient'].find({"uhid": {"$in": uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "salutation": 1, "company_name": 1, "company_code": 1, "city": 1, "district": 1, "permanent_address": 1, "_id": 0}):
+                u = str(p.get('uhid') or '').strip()
+                if u:
+                    pat_map[u] = p
+
+        adm_by_ip, adm_by_uhid = {}, {}
+        if ip_nos or uhids:
+            adm_q = {"$or": []}
+            if ip_nos:
+                adm_q["$or"].extend([{"ipNumber": {"$in": ip_nos}}, {"ip_number": {"$in": ip_nos}}])
+            if uhids:
+                adm_q["$or"].append({"uhid": {"$in": uhids}})
+            for a in hms_db['hospital_admission'].find(adm_q, {"ipNumber": 1, "ip_number": 1, "uhid": 1, "insurance_company": 1, "company_name": 1, "company_code": 1, "patientName": 1, "admissionDateTime": 1, "dischargeDateTime": 1, "_id": 0}):
+                ipk = str(a.get('ipNumber') or a.get('ip_number') or '').strip()
+                uk = str(a.get('uhid') or '').strip()
+                if ipk:
+                    adm_by_ip[ipk] = a
+                if uk and uk not in adm_by_uhid:
+                    adm_by_uhid[uk] = a
+
+        visit_by_bno, visit_by_uhid = {}, {}
+        if bill_nos or uhids:
+            vq = {"$or": []}
+            if bill_nos:
+                vq["$or"].append({"bill_number": {"$in": bill_nos}})
+            if uhids:
+                vq["$or"].append({"uhid": {"$in": uhids}})
+            for v in hms_db['hospital_insurancemembervisit'].find(vq, {"bill_number": 1, "uhid": 1, "sh_company_code": 1, "company_name": 1, "sh_bill_no": 1, "insurance_bill_no": 1, "claim_reference": 1, "card_no": 1, "service_no": 1, "place": 1, "_id": 0}).sort([("visit_date", -1), ("created_date", -1)]):
+                vb = str(v.get('bill_number') or '').strip()
+                vu = str(v.get('uhid') or '').strip()
+                if vb and vb not in visit_by_bno:
+                    visit_by_bno[vb] = v
+                if vu and vu not in visit_by_uhid:
+                    visit_by_uhid[vu] = v
+
+        mem_by_uhid = {}
+        if uhids:
+            for m in hms_db['hospital_insurancemember'].find({"uhid": {"$in": uhids}}, {"uhid": 1, "insurance_type": 1, "scheme_category": 1, "card_no": 1, "service_number": 1, "referral_number": 1, "_id": 0}):
+                mu = str(m.get('uhid') or '').strip()
+                if mu and mu not in mem_by_uhid:
+                    mem_by_uhid[mu] = m
+
+        claim_by_ip, claim_by_uhid = {}, {}
+        if ip_nos or uhids:
+            cq = {"is_active": {"$ne": False}, "$or": []}
+            if ip_nos:
+                cq["$or"].append({"ip_number": {"$in": ip_nos}})
+            if uhids:
+                cq["$or"].append({"uhid": {"$in": uhids}})
+            for c in hms_db['hospital_insuranceclaim'].find(cq, {"ip_number": 1, "uhid": 1, "insurance_company": 1, "approved_amount": 1, "disallowed_amount": 1, "policy_no": 1, "claim_id": 1, "claim_date": 1, "approved_date": 1, "despatch_date": 1, "settlement_date": 1, "_id": 0}).sort([("claim_date", -1)]):
+                cip = str(c.get('ip_number') or '').strip()
+                cu = str(c.get('uhid') or '').strip()
+                if cip and cip not in claim_by_ip:
+                    claim_by_ip[cip] = c
+                if cu and cu not in claim_by_uhid:
+                    claim_by_uhid[cu] = c
+
         grouped = {}
         tot_bill = tot_settled = tot_tds = tot_paid = tot_disallowed = tot_due = 0.0
 
+        def _valid_str(*vals):
+            for v in vals:
+                s = str(v or '').strip()
+                if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip'):
+                    return s
+            return ''
+
         for b in bills:
-            comp = (b.get('company_name') or b.get('insurance_company') or 'PRIVATE / CASH').strip()
+            uhid = str(b.get('uhid') or '').strip()
+            ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
+            raw_bill_no = str(b.get('bill_no') or b.get('bill_id') or '').strip()
+            bill_id = str(b.get('insurance_bill_number') or raw_bill_no).strip()
+
+            pat = pat_map.get(uhid, {})
+            adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
+            ins_mem = mem_by_uhid.get(uhid) or {}
+            ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
+
+            # Resolve Company Name cleanly
+            raw_comp = _valid_str(
+                ins_claim.get('insurance_company'),
+                b.get('company_name'),
+                b.get('insurance_company'),
+                adm.get('insurance_company'),
+                adm.get('company_name'),
+                adm.get('company_code'),
+                ins_visit.get('sh_company_code'),
+                ins_visit.get('company_name'),
+                ins_mem.get('insurance_type'),
+                ins_mem.get('scheme_category'),
+                pat.get('company_name'),
+                pat.get('company_code'),
+            )
+            comp = resolve_insurance_company_name(hms_db, raw_comp) if raw_comp else ''
+            if not comp or comp.lower() in ('none', 'null', 'n', 'y', '-'):
+                comp = raw_comp if (raw_comp and raw_comp.lower() not in ('y', 'n')) else ''
+
+            is_ins = bool(
+                b.get('is_insurance_bill')
+                or str(b.get('customer_type') or '').upper() == 'INSURANCE'
+                or str(b.get('payment_method') or '').strip().lower() == 'credit'
+                or ins_claim
+                or ins_visit
+                or comp
+            )
+            if not is_ins:
+                continue
+
+            comp = (comp or 'INSURANCE / CREDIT').strip().upper()
+
             if company_filter and company_filter.upper() != 'ALL':
-                if company_filter.upper() not in comp.upper():
+                if company_filter.upper() not in comp:
                     continue
 
             if comp not in grouped:
                 grouped[comp] = []
 
             b_date = b.get('bill_date') or b.get('created_date')
-            b_date_str = b_date.strftime("%d/%m/%Y") if isinstance(b_date, datetime) else str(b_date)[:10]
+            if isinstance(b_date, datetime):
+                b_date_ist = b_date + timedelta(hours=5, minutes=30)
+                b_date_str = b_date_ist.strftime("%d/%m/%Y")
+            else:
+                b_date_str = str(b_date or '')[:10]
+
+            pname = (
+                f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip()
+                or str(b.get('patient_name') or '').strip()
+                or str(adm.get('patientName') or '').strip()
+                or str(ins_visit.get('patient_name') or '').strip()
+                or 'GENERAL PATIENT'
+            ).upper()
+
+            place_val = _valid_str(
+                b.get('place'),
+                pat.get('city'),
+                pat.get('area'),
+                pat.get('district'),
+                ins_mem.get('member_address_3'),
+            ) or 'SALEM'
+
+            card_no = _valid_str(
+                b.get('card_number'),
+                b.get('id_card_number'),
+                ins_mem.get('member_number'),
+                ins_visit.get('member_number'),
+            ) or '-'
+
+            service_no = _valid_str(
+                b.get('service_no'),
+                ins_visit.get('service_number'),
+            ) or '-'
+
+            claim_ref = _valid_str(
+                b.get('claim_reference'),
+                b.get('claim_number'),
+                ins_claim.get('claim_id'),
+                ins_visit.get('referral_number'),
+            ) or '-'
 
             b_amt = clean_num(b.get('total_amount') or b.get('bill_amount') or b.get('net_amount'))
-            s_amt = clean_num(b.get('settled_amount') or 0.0)
+            s_amt = clean_num(b.get('settled_amount') or ins_claim.get('approved_amount') or 0.0)
+            tds_amt = clean_num(b.get('tds') or 0.0)
+            paid_pat = clean_num(b.get('advance_amount') or b.get('paid_by_patient') or 0.0)
             d_amt = clean_num(b.get('disallowed_amount') or 0.0)
-            due_amt = clean_num(b.get('due_amount') or (b_amt - s_amt - d_amt))
+            due_amt = clean_num(b.get('due_amount') if b.get('due_amount') is not None else max(0.0, b_amt - s_amt - d_amt - paid_pat))
+
+            desp_dt = b.get('despatch_date')
+            desp_str = desp_dt.strftime("%d/%m/%Y") if isinstance(desp_dt, datetime) else (_valid_str(desp_dt) or '-')
+
+            settle_dt = b.get('settlement_date') or ins_claim.get('approved_date')
+            settle_str = settle_dt.strftime("%d/%m/%Y") if isinstance(settle_dt, datetime) else (_valid_str(settle_dt) or '-')
+
+            adm_dt = b.get('admissionDateTime') or b.get('admission_date') or adm.get('admissionDateTime') or adm.get('admission_date')
+            adm_date_str = (adm_dt + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y") if isinstance(adm_dt, datetime) else (_valid_str(adm_dt)[:10] if _valid_str(adm_dt) else '-')
+            dis_dt = b.get('dischargeDateTime') or b.get('discharge_date') or adm.get('dischargeDateTime') or adm.get('discharge_date')
+            dis_date_str = (dis_dt + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y") if isinstance(dis_dt, datetime) else (_valid_str(dis_dt)[:10] if _valid_str(dis_dt) else b_date_str)
 
             tot_bill += b_amt
             tot_settled += s_amt
+            tot_tds += tds_amt
+            tot_paid += paid_pat
             tot_disallowed += d_amt
             tot_due += due_amt
 
             grouped[comp].append({
+                "sl_no": len(grouped[comp]) + 1,
                 "company_name": comp,
                 "bill_date": b_date_str,
-                "op_number": b.get('uhid', ''),
-                "ip_number": b.get('ip_number') or b.get('ipNumber', ''),
-                "bill_id": b.get('bill_no') or b.get('bill_id', ''),
-                "patient_name": b.get('patient_name', ''),
-                "card_number": b.get('card_number', '-'),
-                "service_no": b.get('service_no', '-'),
-                "claim_reference": b.get('claim_reference', '-'),
-                "place": b.get('place', 'SALEM'),
-                "bill_amount": b_amt,
-                "despatch_date": str(b.get('despatch_date', '-')),
-                "settlement_date": str(b.get('settlement_date', '-')),
-                "settled_amount": s_amt,
-                "tds": clean_num(b.get('tds') or 0.0),
-                "paid_by_patient": clean_num(b.get('advance_amount') or b.get('paid_by_patient') or 0.0),
-                "disallowed_amount": d_amt,
-                "due_amount": due_amt,
-                "settlement_duration": b.get('settlement_duration', '-')
+                "admission_date": adm_date_str,
+                "discharge_date": dis_date_str,
+                "op_number": uhid,
+                "ip_number": ip_no,
+                "bill_id": bill_id,
+                "patient_name": pname,
+                "card_number": card_no,
+                "service_no": service_no,
+                "claim_reference": claim_ref,
+                "place": place_val.upper(),
+                "bill_amount": round(b_amt, 2),
+                "despatch_date": desp_str,
+                "settlement_date": settle_str,
+                "settled_amount": round(s_amt, 2),
+                "tds": round(tds_amt, 2),
+                "paid_by_patient": round(paid_pat, 2),
+                "disallowed_amount": round(d_amt, 2),
+                "due_amount": round(due_amt, 2),
+                "settlement_duration": _valid_str(b.get('settlement_duration')) or '-'
             })
 
+        for comp_items in grouped.values():
+            comp_items.sort(key=lambda r: str(r.get('bill_id') or ''))
+            for idx, item in enumerate(comp_items, start=1):
+                item['sl_no'] = idx
+
         companies = list(hms_db['hospital_insuranceprovider'].find({}, {"company_name": 1, "_id": 0}))
-        company_names = sorted(list(set([c.get('company_name') for c in companies if c.get('company_name')] + list(grouped.keys()))))
+        company_names = sorted(list(set([c.get('company_name').strip().upper() for c in companies if c.get('company_name')] + list(grouped.keys()))))
 
         return Response({
             "success": True,
@@ -1309,7 +1532,7 @@ def insurance_bills_status_api(request):
                 "hospital_name": "SHANMUGA HOSPITAL LIMITED",
                 "hospital_address": "51/24, Saradha College Road, Salem - 636007"
             },
-            "columns": ["Bill date", "OP Number", "IP Number", "Bill ID", "Patient Name", "Card Number", "Service No", "Claim Reference", "Place", "Bill Amount", "Despatch Date", "Settlement Date", "Settled Amount", "TDS", "Paid By Patient", "Disallowed Amount", "DUE", "Settlement Duration"],
+            "columns": ["Sl No", "Bill date", "OP Number", "IP Number", "Bill ID", "Patient Name", "Admission Date", "Discharge Date", "Company Name", "Card Number", "Service No", "Claim Reference", "Place", "Bill Amount", "Despatch Date", "Settlement Date", "Settled Amount", "TDS", "Paid By Patient", "Disallowed Amount", "DUE", "Settlement Duration"],
             "grouped_data": grouped,
             "companies": company_names,
             "grand_total": {
@@ -1339,34 +1562,168 @@ def insurance_branch_dues_api(request):
     """
     Returns Insurance Bills Status Report (Branch Wise Dues) matching Insurance Bills Status(Report Branch Wise) Dues.pdf.
     Filters: from_date, to_date, company_name.
-    NO fallback data.
+    Joins hospital_patient, hospital_admission, hospital_insurancemembervisit,
+    hospital_insurancemember, and hospital_insuranceclaim for complete details.
     """
     client, hms_db, global_db = get_db()
     try:
         from_date_str = request.GET.get('from_date') or request.GET.get('start_date')
         to_date_str = request.GET.get('to_date') or request.GET.get('end_date')
-        company_filter = request.GET.get('company_name', 'ALL').strip()
+        company_filter = (request.GET.get('company_name') or 'ALL').strip()
 
         dt_start = parse_date(from_date_str)
         dt_end = parse_date(to_date_str, is_end=True)
 
-        query = {}
+        query = {
+            "is_cancelled": {"$ne": True},
+            "status": {"$nin": ["Estimate", "Cancelled"]},
+        }
         if dt_start and dt_end:
+            dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
+            dt_end_utc = dt_end - timedelta(hours=5, minutes=30)
             query["$or"] = [
-                {"bill_date": {"$gte": dt_start, "$lte": dt_end}},
-                {"created_date": {"$gte": dt_start, "$lte": dt_end}}
+                {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}}
             ]
 
-        bills = list(hms_db['hospital_dischargebilling'].find(query))
+        proj_dbill = {
+            "uhid": 1, "ip_number": 1, "ipNumber": 1, "bill_no": 1, "bill_id": 1, "bill_date": 1, "created_date": 1,
+            "patient_name": 1, "company_name": 1, "insurance_company": 1, "total_amount": 1, "net_amount": 1,
+            "advance_amount": 1, "paid_amount": 1, "settled_amount": 1, "disallowed_amount": 1, "due_amount": 1,
+            "tds": 1, "tds_amount": 1, "paid_by_patient": 1, "despatch_date": 1, "settlement_date": 1,
+            "settlement_duration": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1,
+            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "admissionDateTime": 1, "admission_date": 1,
+            "dischargeDateTime": 1, "discharge_date": 1, "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
+        }
+        bills = list(hms_db['hospital_dischargebilling'].find(query, proj_dbill).sort([("bill_date", -1), ("_id", -1)]))
+
+        uhids = list({str(b.get('uhid') or '').strip() for b in bills if b.get('uhid')})
+        ip_nos = list({str(b.get('ip_number') or b.get('ipNumber') or '').strip() for b in bills if (b.get('ip_number') or b.get('ipNumber'))})
+        bill_nos = list({str(b.get('bill_no') or b.get('bill_id') or '').strip() for b in bills if (b.get('bill_no') or b.get('bill_id'))})
+
+        pat_map = {}
+        if uhids:
+            for p in hms_db['hospital_patient'].find({"uhid": {"$in": uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "salutation": 1, "company_name": 1, "company_code": 1, "city": 1, "district": 1, "permanent_address": 1, "_id": 0}):
+                u = str(p.get('uhid') or '').strip()
+                if u:
+                    pat_map[u] = p
+
+        adm_by_ip, adm_by_uhid = {}, {}
+        if ip_nos or uhids:
+            adm_q = {"$or": []}
+            if ip_nos:
+                adm_q["$or"].extend([{"ipNumber": {"$in": ip_nos}}, {"ip_number": {"$in": ip_nos}}])
+            if uhids:
+                adm_q["$or"].append({"uhid": {"$in": uhids}})
+            for a in hms_db['hospital_admission'].find(adm_q, {"ipNumber": 1, "ip_number": 1, "uhid": 1, "insurance_company": 1, "company_name": 1, "company_code": 1, "patientName": 1, "admissionDateTime": 1, "dischargeDateTime": 1, "_id": 0}):
+                ipk = str(a.get('ipNumber') or a.get('ip_number') or '').strip()
+                uk = str(a.get('uhid') or '').strip()
+                if ipk:
+                    adm_by_ip[ipk] = a
+                if uk and uk not in adm_by_uhid:
+                    adm_by_uhid[uk] = a
+
+        visit_by_bno, visit_by_uhid = {}, {}
+        if bill_nos or uhids:
+            vq = {"$or": []}
+            if bill_nos:
+                vq["$or"].append({"bill_number": {"$in": bill_nos}})
+            if uhids:
+                vq["$or"].append({"uhid": {"$in": uhids}})
+            for v in hms_db['hospital_insurancemembervisit'].find(vq, {"bill_number": 1, "uhid": 1, "sh_company_code": 1, "company_name": 1, "sh_bill_no": 1, "insurance_bill_no": 1, "claim_reference": 1, "card_no": 1, "service_no": 1, "place": 1, "_id": 0}).sort([("visit_date", -1), ("created_date", -1)]):
+                vb = str(v.get('bill_number') or '').strip()
+                vu = str(v.get('uhid') or '').strip()
+                if vb and vb not in visit_by_bno:
+                    visit_by_bno[vb] = v
+                if vu and vu not in visit_by_uhid:
+                    visit_by_uhid[vu] = v
+
+        mem_by_uhid = {}
+        if uhids:
+            for m in hms_db['hospital_insurancemember'].find({"uhid": {"$in": uhids}}, {"uhid": 1, "insurance_type": 1, "scheme_category": 1, "card_no": 1, "service_number": 1, "referral_number": 1, "_id": 0}):
+                mu = str(m.get('uhid') or '').strip()
+                if mu and mu not in mem_by_uhid:
+                    mem_by_uhid[mu] = m
+
+        claim_by_ip, claim_by_uhid = {}, {}
+        if ip_nos or uhids:
+            cq = {"is_active": {"$ne": False}, "$or": []}
+            if ip_nos:
+                cq["$or"].append({"ip_number": {"$in": ip_nos}})
+            if uhids:
+                cq["$or"].append({"uhid": {"$in": uhids}})
+            for c in hms_db['hospital_insuranceclaim'].find(cq, {"ip_number": 1, "uhid": 1, "insurance_company": 1, "approved_amount": 1, "disallowed_amount": 1, "policy_no": 1, "claim_id": 1, "claim_date": 1, "approved_date": 1, "despatch_date": 1, "settlement_date": 1, "_id": 0}).sort([("claim_date", -1)]):
+                cip = str(c.get('ip_number') or '').strip()
+                cu = str(c.get('uhid') or '').strip()
+                if cip and cip not in claim_by_ip:
+                    claim_by_ip[cip] = c
+                if cu and cu not in claim_by_uhid:
+                    claim_by_uhid[cu] = c
+
+        def _valid_str(*vals):
+            for v in vals:
+                s = str(v or '').strip()
+                if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip'):
+                    return s
+            return ''
+
+        def _fmt_dt(val, fallback=''):
+            if isinstance(val, datetime):
+                return (val + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y")
+            s = _valid_str(val)
+            if not s:
+                return fallback
+            return s[:10] if len(s) >= 10 and s[4] == '-' else s
+
         grouped = {}
         tot_bill = tot_advance = tot_settled = tot_tds = tot_paid = tot_disallowed = tot_due = 0.0
 
         for b in bills:
-            comp = (b.get('company_name') or b.get('insurance_company') or 'OTHER').strip()
-            branch = (b.get('branch_code') or b.get('branch') or 'PVT').strip()
+            uhid = str(b.get('uhid') or '').strip()
+            ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
+            raw_bill_no = str(b.get('bill_no') or b.get('bill_id') or '').strip()
+            bill_id = str(b.get('insurance_bill_number') or raw_bill_no).strip()
+
+            pat = pat_map.get(uhid, {})
+            adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
+            ins_mem = mem_by_uhid.get(uhid) or {}
+            ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
+
+            raw_comp = _valid_str(
+                ins_claim.get('insurance_company'),
+                b.get('company_name'),
+                b.get('insurance_company'),
+                adm.get('insurance_company'),
+                adm.get('company_name'),
+                adm.get('company_code'),
+                ins_visit.get('sh_company_code'),
+                ins_visit.get('company_name'),
+                ins_mem.get('insurance_type'),
+                ins_mem.get('scheme_category'),
+                pat.get('company_name'),
+                pat.get('company_code'),
+            )
+            comp = resolve_insurance_company_name(hms_db, raw_comp) if raw_comp else ''
+            if not comp or comp.lower() in ('none', 'null', 'n', 'y', '-'):
+                comp = raw_comp if (raw_comp and raw_comp.lower() not in ('y', 'n')) else ''
+
+            is_ins = bool(
+                b.get('is_insurance_bill')
+                or str(b.get('customer_type') or '').upper() == 'INSURANCE'
+                or str(b.get('payment_method') or '').strip().lower() == 'credit'
+                or ins_claim
+                or ins_visit
+                or comp
+            )
+            if not is_ins:
+                continue
+
+            comp = (comp or 'INSURANCE / CREDIT').strip().upper()
+            branch = _valid_str(b.get('branch_code'), b.get('branch'), adm.get('branch_code')) or 'SHB001'
 
             if company_filter and company_filter.upper() != 'ALL':
-                if company_filter.upper() not in comp.upper():
+                if company_filter.upper() not in comp:
                     continue
 
             if comp not in grouped:
@@ -1376,46 +1733,114 @@ def insurance_branch_dues_api(request):
 
             b_amt = clean_num(b.get('total_amount') or b.get('bill_amount') or b.get('net_amount'))
             adv = clean_num(b.get('advance_amount') or 0.0)
-            s_amt = clean_num(b.get('settled_amount') or 0.0)
+            s_amt = clean_num(b.get('settled_amount') or ins_claim.get('approved_amount') or 0.0)
+            tds_amt = clean_num(b.get('tds') or 0.0)
+            paid_pat = clean_num(b.get('paid_by_patient') or adv or 0.0)
             d_amt = clean_num(b.get('disallowed_amount') or 0.0)
-            due_amt = clean_num(b.get('due_amount') or (b_amt - s_amt - d_amt))
+            due_amt = clean_num(b.get('due_amount') if b.get('due_amount') is not None else max(0.0, b_amt - s_amt - d_amt - adv))
 
             tot_bill += b_amt
             tot_advance += adv
             tot_settled += s_amt
+            tot_tds += tds_amt
+            tot_paid += paid_pat
             tot_disallowed += d_amt
             tot_due += due_amt
 
-            b_date = b.get('bill_date') or b.get('created_date')
-            b_date_str = b_date.strftime("%d/%m/%Y") if isinstance(b_date, datetime) else str(b_date)[:10]
+            b_date_str = _fmt_dt(b.get('bill_date') or b.get('created_date'))
+            adm_date_str = _fmt_dt(b.get('admissionDateTime') or b.get('admission_date') or adm.get('admissionDateTime') or adm.get('admission_date'))
+            dis_date_str = _fmt_dt(b.get('dischargeDateTime') or b.get('discharge_date') or adm.get('dischargeDateTime') or adm.get('discharge_date'), b_date_str)
+            desp_str = _fmt_dt(b.get('despatch_date'), '-')
+            settle_str = _fmt_dt(b.get('settlement_date') or ins_claim.get('approved_date'), '-')
+
+            pname = (
+                f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip()
+                or str(b.get('patient_name') or '').strip()
+                or str(adm.get('patientName') or '').strip()
+                or str(ins_visit.get('patient_name') or '').strip()
+                or 'GENERAL PATIENT'
+            ).upper()
+
+            place_val = _valid_str(
+                b.get('place'),
+                pat.get('city'),
+                pat.get('area'),
+                pat.get('district'),
+                ins_mem.get('member_address_3'),
+            ) or 'SALEM'
+
+            card_no = _valid_str(
+                b.get('card_number'),
+                b.get('id_card_number'),
+                ins_mem.get('member_number'),
+                ins_visit.get('member_number'),
+            ) or '-'
+
+            service_no = _valid_str(
+                b.get('service_no'),
+                ins_visit.get('service_number'),
+            ) or '-'
+
+            claim_ref = _valid_str(
+                b.get('claim_reference'),
+                b.get('claim_number'),
+                ins_claim.get('claim_id'),
+                ins_visit.get('referral_number'),
+            ) or '-'
+
+            sh_bill_no = _valid_str(
+                b.get('sh_bill_number'),
+                b.get('sh_bill_no'),
+                b.get('insurance_bill_number'),
+            ) or '-'
+
+            status_val = _valid_str(
+                ins_claim.get('claim_status'),
+                b.get('status'),
+            ) or 'BILLED'
+
+            old_bno = _valid_str(
+                b.get('old_billno'),
+                b.get('old_bill_no'),
+                b.get('legacy_bill_no'),
+                b.get('estimate_number'),
+            ) or '-'
 
             grouped[comp][branch].append({
                 "slno": len(grouped[comp][branch]) + 1,
                 "bill_date": b_date_str,
-                "ip_number": b.get('ip_number') or b.get('ipNumber', ''),
-                "bill_id": b.get('bill_no') or b.get('bill_id', ''),
-                "sh_bill_number": b.get('sh_bill_number', ''),
-                "patient_name": b.get('patient_name', ''),
-                "admitting_date": str(b.get('admission_date', '')),
-                "discharge_date": str(b.get('discharge_date', '')),
-                "card_number": b.get('card_number', '-'),
-                "service_no": b.get('service_no', '-'),
-                "claim_reference": b.get('claim_reference', '-'),
-                "place": b.get('place', 'SALEM'),
-                "bill_amount": b_amt,
-                "advance": adv,
-                "despatch_date": str(b.get('despatch_date', '-')),
-                "settlement_date": str(b.get('settlement_date', '-')),
-                "settled_amount": s_amt,
-                "tds": clean_num(b.get('tds') or 0.0),
-                "paid_by_patient": clean_num(b.get('paid_by_patient') or 0.0),
-                "disallowed_amount": d_amt,
-                "due_amount": due_amt,
-                "settlement_duration": b.get('settlement_duration', '-')
+                "ip_number": ip_no,
+                "bill_id": bill_id,
+                "sh_bill_number": sh_bill_no,
+                "patient_name": pname,
+                "admitting_date": adm_date_str,
+                "discharge_date": dis_date_str,
+                "card_number": card_no,
+                "service_no": service_no,
+                "claim_reference": claim_ref,
+                "place": place_val.upper(),
+                "bill_amount": round(b_amt, 2),
+                "advance": round(adv, 2),
+                "despatch_date": desp_str,
+                "settlement_date": settle_str,
+                "settled_amount": round(s_amt, 2),
+                "tds": round(tds_amt, 2),
+                "paid_by_patient": round(paid_pat, 2),
+                "disallowed_amount": round(d_amt, 2),
+                "due_amount": round(due_amt, 2),
+                "settlement_duration": _valid_str(b.get('settlement_duration')) or '-',
+                "status": status_val.upper(),
+                "old_billno": old_bno,
             })
 
+        for comp_branches in grouped.values():
+            for branch_items in comp_branches.values():
+                branch_items.sort(key=lambda r: str(r.get('bill_id') or ''))
+                for idx, item in enumerate(branch_items, start=1):
+                    item['slno'] = idx
+
         companies = list(hms_db['hospital_insuranceprovider'].find({}, {"company_name": 1, "_id": 0}))
-        company_names = sorted(list(set([c.get('company_name') for c in companies if c.get('company_name')] + list(grouped.keys()))))
+        company_names = sorted(list(set([c.get('company_name').strip().upper() for c in companies if c.get('company_name')] + list(grouped.keys()))))
         total_bills_count = sum(sum(len(items) for items in branches.values()) for branches in grouped.values())
 
         return Response({
@@ -1426,7 +1851,7 @@ def insurance_branch_dues_api(request):
                 "hospital_name": "SHANMUGA HOSPITAL LIMITED",
                 "hospital_address": "51/24, Saradha College Road, Salem - 636007"
             },
-            "columns": ["Sl No", "Bill date", "IP Number", "Bill ID", "Sh Bill Number", "Patient Name", "Admitting Date", "Discharge Date", "Card Number", "Service No", "Claim Reference", "Place", "Bill Amount", "Advance", "Despatch Date", "Settlement Date", "Settled Amount", "TDS", "Paid By Patient", "Disallowed Amount", "DUE", "Settlement Duration"],
+            "columns": ["Sl No", "Bill date", "IP Number", "Bill ID", "Sh Bill Number", "Patient Name", "Admitting Date", "Discharge Date", "Card Number", "Service No", "Claim Reference", "Place", "Bill Amount", "Advance", "Despatch Date", "Settlement Date", "Settled Amount", "TDS", "Paid By Patient", "Disallowed Amount", "DUE", "Settlement Duration", "Status", "Old Billno"],
             "grouped_data": grouped,
             "companies": company_names,
             "grand_total": {
@@ -1890,15 +2315,31 @@ def resolve_insurance_package(hms_db, code_or_name, nabh_code=None):
 
     return None
 
+_PROVIDER_NAME_CACHE = {}
+_PROVIDER_NAME_CACHE_EXPIRY = None
+
 def resolve_insurance_company_name(hms_db, code_or_name):
-    """Resolves provider / company code to human-readable company name from hospital_insuranceprovider."""
+    """Resolves provider / company code to human-readable company name from hospital_insuranceprovider (cached 5m)."""
+    global _PROVIDER_NAME_CACHE, _PROVIDER_NAME_CACHE_EXPIRY
     if not code_or_name or str(code_or_name).strip() in ['None', 'null', 'undefined', '-', '']:
         return None
     val = str(code_or_name).strip()
-    prov = hms_db['hospital_insuranceprovider'].find_one({"$or": [{"company_code": val}, {"company_name": val}]})
-    if prov and prov.get('company_name'):
-        return prov.get('company_name')
-    return val
+    now = datetime.now()
+    if _PROVIDER_NAME_CACHE_EXPIRY is None or now > _PROVIDER_NAME_CACHE_EXPIRY:
+        cache = {}
+        try:
+            for prov in hms_db['hospital_insuranceprovider'].find({}, {"company_code": 1, "company_name": 1, "_id": 0}):
+                pname = prov.get('company_name')
+                pcode = prov.get('company_code')
+                if pname:
+                    if pcode:
+                        cache[str(pcode).strip()] = pname
+                    cache[str(pname).strip()] = pname
+        except Exception:
+            pass
+        _PROVIDER_NAME_CACHE = cache
+        _PROVIDER_NAME_CACHE_EXPIRY = now + timedelta(minutes=5)
+    return _PROVIDER_NAME_CACHE.get(val, val)
 
 
 @api_view(['GET'])
@@ -2094,9 +2535,22 @@ def insurance_discharge_bill_all_api(request):
             # hospital_insurance_packages_general_gipsa, hospital_insurance_packages_implants_and_specified,
             # hospital_insurance_packages_nhis, hospital_insurance_packages_cghs,
             # hospital_insurance_packages_railway_cghs_esi_esic
+            # Priority 0: Package selected on Insurance Member Visit
+            visit_pkg = ""
+            if ins_visit:
+                v_det = str(ins_visit.get('package_details') or '').strip()
+                v_code = str(ins_visit.get('package_code') or '').strip()
+                v_name = str(ins_visit.get('package_name') or '').strip()
+                if v_det and v_det != '-':
+                    visit_pkg = v_det
+                elif v_code and v_name:
+                    visit_pkg = f"{v_code} : {v_name}"
+                elif v_name:
+                    visit_pkg = v_name
+
             pkg_str = ""
-            matched_pkg = None
-            if items_raw and isinstance(items_raw, list):
+            matched_pkg = visit_pkg or None
+            if not matched_pkg and items_raw and isinstance(items_raw, list):
                 for it in items_raw:
                     it_nabh = it.get('nabh_code') or ''
                     it_name = it.get('itemName') or ''
@@ -2312,9 +2766,15 @@ def insurance_discharge_bill_all_api(request):
 
         # Query hospital_insurancemembervisit, hospital_insurancemember, hospital_insuranceclaim for Case B
         ins_visit = None
-        if target_uhid:
+        bno_cand = search_bill or (str(dbill.get('bill_no') or '').strip() if dbill else '')
+        if bno_cand:
             ins_visit = hms_db['hospital_insurancemembervisit'].find_one(
-                {"uhid": target_uhid},
+                {"bill_number": bno_cand, "is_active": {"$ne": False}},
+                sort=[("visit_date", -1), ("created_date", -1)]
+            )
+        if not ins_visit and target_uhid:
+            ins_visit = hms_db['hospital_insurancemembervisit'].find_one(
+                {"uhid": target_uhid, "is_active": {"$ne": False}},
                 sort=[("visit_date", -1), ("created_date", -1)]
             )
         ins_member = None
@@ -2441,6 +2901,7 @@ def insurance_discharge_bill_all_api(request):
             '-'
         )
         b_no = str(dbill.get('bill_no', '')) if dbill else '-'
+        ins_bno = str(dbill.get('insurance_bill_number') or '').strip() if dbill else ''
 
         bill_particulars = []
         if dbill:
@@ -2478,12 +2939,23 @@ def insurance_discharge_bill_all_api(request):
         gross_tot = round(sum(p['amount'] for p in bill_particulars), 2) if bill_particulars else clean_num(dbill.get('total_amount') if dbill else 0.0)
         adv_paid = clean_num(dbill.get('advance_amount') if dbill else 0.0)
 
-        # ── Package details resolution (from package master collections) ──
+        # ── Package details resolution (from Insurance Member Visit first, then package master collections) ──
         pkg_str = "-"
-        cand_pkg = (adm.get('packageName') if adm else '') or (adm.get('package_id') if adm else '') or ''
-        if cand_pkg:
-            matched = resolve_insurance_package(hms_db, cand_pkg)
-            pkg_str = matched if matched else cand_pkg
+        if ins_visit:
+            v_det = str(ins_visit.get('package_details') or '').strip()
+            v_code = str(ins_visit.get('package_code') or '').strip()
+            v_name = str(ins_visit.get('package_name') or '').strip()
+            if v_det and v_det != '-':
+                pkg_str = v_det
+            elif v_code and v_name:
+                pkg_str = f"{v_code} : {v_name}"
+            elif v_name:
+                pkg_str = v_name
+        if pkg_str == "-":
+            cand_pkg = (adm.get('packageName') if adm else '') or (adm.get('package_id') if adm else '') or ''
+            if cand_pkg:
+                matched = resolve_insurance_package(hms_db, cand_pkg)
+                pkg_str = matched if matched else cand_pkg
 
         # ── Diagnosis resolution (strictly from real sources) ──
         diag_str = (
@@ -2517,6 +2989,7 @@ def insurance_discharge_bill_all_api(request):
             "claim_intimation": claim_no,
             "bill_no": b_no,
             "bill_number": b_no,
+            "insurance_bill_number": ins_bno,
             "bill_date": b_date_str,
             "doa": adm_dt_str,
             "dod": dis_dt_str,
@@ -2541,6 +3014,7 @@ def insurance_discharge_bill_all_api(request):
         bill_meta = {
             "bill_number": b_no,
             "bill_no": b_no,
+            "insurance_bill_number": ins_bno,
             "bill_date": b_date_str,
             "doa": adm_dt_str,
             "dod": dis_dt_str,
@@ -2854,7 +3328,10 @@ def medicine_abstract_api(request):
 
         wr_docs = list(hms_db['hospital_pharmacybilling'].find({
             "$or": wr_or,
-            "is_ward_request": True
+            "is_ward_request": True,
+            "is_active": {"$ne": False},
+            "is_deleted": {"$ne": True},
+            "is_delete": {"$ne": True}
         }))
 
         wr_dispatch_map = {}
@@ -2899,6 +3376,9 @@ def medicine_abstract_api(request):
                 {"$or": bill_query_or},
                 {"bill_no": {"$nin": [None, ""]}},
                 {"billing_status": {"$nin": ["Cancelled", "deleted"]}},
+                {"is_active": {"$ne": False}},
+                {"is_deleted": {"$ne": True}},
+                {"is_delete": {"$ne": True}},
                 {"payment_mode": {"$nin": ["Cash", "cash", "CASH"]}},
                 {
                     "$or": [
@@ -2909,6 +3389,25 @@ def medicine_abstract_api(request):
                 }
             ]
         }).sort("created_date", 1))
+
+        # Prefer standalone / child bill docs (no dispatch_history) over parent ward-request docs when bill_no is shared
+        def abs_doc_priority(doc):
+            u = str(doc.get('uhid') or '').strip()
+            ip = str(doc.get('inpatient_number') or '').strip()
+            p = str(doc.get('patient_name') or doc.get('patientname') or '').strip()
+            dh = doc.get('dispatch_history') or []
+            score = 0
+            if len(dh) == 0:
+                score += 100
+            if u in all_uhids or u in all_ips:
+                score += 10
+            if ip in all_ips or ip in all_uhids:
+                score += 10
+            if p and patient_name and patient_name.lower() in p.lower():
+                score += 5
+            return score
+
+        raw_bills.sort(key=abs_doc_priority, reverse=True)
 
         # Pre-cache stock details for items that might be missing explicit prices
         abs_item_ids = set()
@@ -2984,16 +3483,18 @@ def medicine_abstract_api(request):
                             b_dt = parse_date(raw_date[:10])
 
                 if adm_day_start and b_dt and (b_ip != target_ip):
-                    b_check_date = b_dt.date() if hasattr(b_dt, 'date') else b_dt
-                    if b_check_date < adm_day_start.date():
+                    b_check_date = b_dt.date() if hasattr(b_dt, 'date') else (parse_date(str(b_dt)[:10]).date() if parse_date(str(b_dt)[:10]) else None)
+                    adm_check_date = adm_day_start.date() if hasattr(adm_day_start, 'date') else (parse_date(str(adm_day_start)[:10]).date() if parse_date(str(adm_day_start)[:10]) else None)
+                    if b_check_date and adm_check_date and b_check_date < adm_check_date:
                         continue
 
                 if apply_dates and dt_start and b_dt:
-                    b_date_only = b_dt.date() if hasattr(b_dt, 'date') else b_dt
-                    s_date_only = dt_start.date() if hasattr(dt_start, 'date') else dt_start
-                    e_date_only = dt_end.date() if hasattr(dt_end, 'date') else dt_end
-                    if not (s_date_only <= b_date_only <= e_date_only):
-                        continue
+                    b_date_only = b_dt.date() if hasattr(b_dt, 'date') else (parse_date(str(b_dt)[:10]).date() if parse_date(str(b_dt)[:10]) else None)
+                    s_date_only = dt_start.date() if hasattr(dt_start, 'date') else (parse_date(str(dt_start)[:10]).date() if parse_date(str(dt_start)[:10]) else None)
+                    e_date_only = dt_end.date() if hasattr(dt_end, 'date') else (parse_date(str(dt_end)[:10]).date() if parse_date(str(dt_end)[:10]) else None)
+                    if b_date_only and s_date_only and e_date_only:
+                        if not (s_date_only <= b_date_only <= e_date_only):
+                            continue
 
                 b_date_str = b_dt.strftime("%d/%m/%Y") if b_dt else ""
 
@@ -3010,6 +3511,19 @@ def medicine_abstract_api(request):
                     if allowed_ids and it_id not in allowed_ids:
                         continue
 
+                    # If dispatched_qty is explicitly specified and <= 0, item was NOT dispatched in this bill!
+                    if itm.get('dispatched_qty') is not None:
+                        qty = clean_num(itm.get('dispatched_qty'))
+                    else:
+                        qty = clean_num(itm.get('qty') or itm.get('quantity') or 0)
+
+                    if qty <= 0:
+                        continue
+
+                    # If an item was not billed (no batch and no total/price and not dispatched), skip it
+                    if not itm.get('batch_number') and not itm.get('batch') and itm.get('total') is None and itm.get('calculated_price') is None and itm.get('price') is None and itm.get('mrp') is None:
+                        continue
+
                     try:
                         it_id_int = int(it_id) if it_id is not None else None
                     except (ValueError, TypeError):
@@ -3019,7 +3533,6 @@ def medicine_abstract_api(request):
                     stk_fallback = abs_stock_fallback.get(it_id_int, {})
 
                     raw_price = itm.get('mrp') or itm.get('price')
-                    qty = clean_num(itm.get('qty') or itm.get('quantity') or 1)
                     if raw_price is not None and str(raw_price).strip() != "":
                         price = clean_num(raw_price)
                     elif stk_doc and stk_doc.get('mrp') is not None:
@@ -3082,16 +3595,30 @@ def medicine_abstract_api(request):
                 b_gst_tot = round(b_cgst_tot + b_sgst_tot, 2)
                 b_net_tot = round(b_net_tot, 2)
 
-                # Check for bill-level discount and stored net amount
-                b_disc = clean_num(b.get('overall_discount_amount') or b.get('discount_amount') or b.get('total_item_discount'))
+                # Calculate actual discount
+                items_disc = round(sum(clean_num(itm.get('discount_amount') or itm.get('discount') or 0) for itm in (b.get('medicine_particulars') or b.get('items') or [])), 2)
+                overall_disc = clean_num(b.get('overall_discount_amount') or (b.get('overall_discount_value') if str(b.get('overall_discount_type')).lower() == 'amount' else 0))
                 stored_net = clean_num(b.get('net_amount'))
 
-                # Use net_amount for Bill Amount; only take stored_net if consistent with item totals within round-off
-                expected_net = round(b_net_tot - b_disc, 2)
-                if stored_net > 0 and abs(stored_net - expected_net) <= 2.0:
+                # If stored_net matches the gross item total within rounding (e.g. 306.0 vs 305.70),
+                # it proves NO discount was applied to this bill regardless of any stale/dirty discount fields
+                if stored_net > 0 and abs(stored_net - b_net_tot) <= 2.0:
+                    b_disc = 0.0
+                    bill_final_net = stored_net
+                elif items_disc > 0 or overall_disc > 0:
+                    b_disc = min(b_net_tot, round(items_disc + overall_disc, 2))
+                    expected_net = round(b_net_tot - b_disc, 2)
+                    bill_final_net = stored_net if (stored_net > 0 and abs(stored_net - expected_net) <= 2.0) else expected_net
+                elif clean_num(b.get('discount_amount')) > 0 and stored_net > 0 and stored_net < (b_net_tot - 0.5):
+                    b_disc = round(b_net_tot - stored_net, 2)
                     bill_final_net = stored_net
                 else:
-                    bill_final_net = expected_net
+                    b_disc = 0.0
+                    # If allowed_ids filtered a parent ward-request doc, stored_net may be the un-split request total
+                    if allowed_ids and stored_net > (b_net_tot + 5.0):
+                        bill_final_net = b_net_tot
+                    else:
+                        bill_final_net = stored_net if stored_net > 0 else b_net_tot
 
                 naive_dt = b_dt.replace(tzinfo=None) if (b_dt and hasattr(b_dt, 'tzinfo') and b_dt.tzinfo is not None) else (b_dt or datetime.min)
                 out_bills.append({
@@ -3117,8 +3644,6 @@ def medicine_abstract_api(request):
             return out_bills
 
         bills = collect_bills(apply_dates=True)
-        if not bills and (dt_start or dt_end or search_ip):
-            bills = collect_bills(apply_dates=False)
 
         total_taxable = round(sum(b['taxable_amt'] for b in bills), 2)
         total_cgst = round(sum(b['cgst'] for b in bills), 2)
@@ -3146,6 +3671,24 @@ def medicine_abstract_api(request):
                 doc_name = str(fallback_doc).strip()
         comp_name = (adm_doc.get('insurance_company') if adm_doc else '') or (patient_doc.get('company_name') if patient_doc else '') or ''
 
+        age_val = (patient_doc.get('age') if patient_doc else None) or (adm_doc.get('age') if adm_doc else '') or ''
+        gender_val = (patient_doc.get('gender') if patient_doc else None) or (adm_doc.get('gender') if adm_doc else '') or ''
+        age_gender_str = "/".join([p for p in [str(age_val).strip(), str(gender_val).strip().upper()] if p])
+
+        admitted_date_str = ''
+        adm_dt = adm_doc.get('admissionDateTime') if adm_doc else None
+        if isinstance(adm_dt, datetime):
+            admitted_date_str = adm_dt.strftime("%d/%m/%Y")
+        elif adm_dt:
+            admitted_date_str = str(adm_dt)[:10]
+
+        discharge_date_str = ''
+        dis_dt = adm_doc.get('dischargeDateTime') if adm_doc else None
+        if isinstance(dis_dt, datetime):
+            discharge_date_str = dis_dt.strftime("%d/%m/%Y")
+        elif dis_dt:
+            discharge_date_str = str(dis_dt)[:10]
+
         return Response({
             "success": True,
             "message": "Success" if bills else "No record found",
@@ -3158,6 +3701,9 @@ def medicine_abstract_api(request):
                 "ip_number": target_ip,
                 "uhid": target_uhid,
                 "op_number": target_uhid,
+                "age_gender": age_gender_str,
+                "admitted_date": admitted_date_str,
+                "discharge_date": discharge_date_str,
                 "doctor_name": doc_name,
                 "doctor": doc_name,
                 "company": comp_name,
@@ -3259,6 +3805,601 @@ def get_ip_numbers_by_uhid_api(request):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "message": str(e), "admissions": []}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. OLD PHARMACY IP REPORTS (hospital_oldpharmacybillingip: Sep–Nov 2026)
+# ─────────────────────────────────────────────────────────────────────────────
+def _parse_old_bill_dt_ist(raw_date):
+    """Parse UTC ISO string or datetime from hospital_oldpharmacybillingip into naive IST datetime."""
+    if not raw_date:
+        return None
+    if isinstance(raw_date, datetime):
+        dt = raw_date
+    else:
+        s = str(raw_date).strip()
+        try:
+            dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
+        except Exception:
+            dt = parse_date(s[:10])
+            if not dt:
+                return None
+    if dt.tzinfo is not None:
+        dt = (dt + timedelta(hours=5, minutes=30)).replace(tzinfo=None)
+    elif isinstance(raw_date, str) and raw_date.strip().endswith('Z'):
+        dt = dt + timedelta(hours=5, minutes=30)
+    return dt
+
+
+def _resolve_old_patient_context(hms_db, global_db, search_ip='', search_uhid='', search_bill=''):
+    """Resolve admission, patient_info, all_ips, all_uhids, and patient_name for old pharmacy IP reports."""
+    search_term = search_ip or search_uhid
+    if not search_term and search_bill:
+        b_sample = hms_db['hospital_oldpharmacybillingip'].find_one({
+            "$or": [
+                {"bill_no": search_bill},
+                {"bill_no": re.compile(f"^{re.escape(search_bill)}$", re.IGNORECASE)}
+            ]
+        })
+        if b_sample:
+            search_uhid = b_sample.get('uhid') or ''
+            search_ip = b_sample.get('inpatient_number') or ''
+            search_term = search_ip or search_uhid
+
+    if not search_term:
+        return None
+
+    adm_doc = None
+    if search_ip:
+        adm_doc = hms_db['hospital_admission'].find_one({
+            "$or": [
+                {"ipNumber": search_ip},
+                {"ipNumber": re.compile(f"^{re.escape(search_ip)}$", re.IGNORECASE)}
+            ]
+        })
+        if not adm_doc:
+            uhid_cand = hms_db['hospital_admission'].find_one(
+                {"$or": [
+                    {"uhid": search_ip},
+                    {"uhid": re.compile(f"^{re.escape(search_ip)}$", re.IGNORECASE)}
+                ]},
+                sort=[("admissionDateTime", -1)]
+            )
+            if uhid_cand:
+                adm_doc = uhid_cand
+                if not search_uhid:
+                    search_uhid = search_ip
+                search_ip = adm_doc.get('ipNumber') or ''
+
+    if not search_ip and search_uhid:
+        adm_doc = hms_db['hospital_admission'].find_one(
+            {"$or": [
+                {"uhid": search_uhid},
+                {"uhid": re.compile(f"^{re.escape(search_uhid)}$", re.IGNORECASE)}
+            ]},
+            sort=[("admissionDateTime", -1)]
+        )
+        if adm_doc and adm_doc.get('ipNumber'):
+            search_ip = adm_doc.get('ipNumber')
+
+    if search_ip:
+        target_ip = search_ip
+        target_uhid = (adm_doc.get('uhid') if adm_doc else search_uhid) or search_uhid
+        all_ips = {search_ip}
+        if adm_doc and adm_doc.get('ipNumber'):
+            all_ips.add(adm_doc['ipNumber'])
+        all_uhids = {target_uhid} if target_uhid else set()
+    else:
+        adm_doc = hms_db['hospital_admission'].find_one(
+            {"$or": [
+                {"ipNumber": search_term},
+                {"ipNumber": re.compile(f"^{re.escape(search_term)}$", re.IGNORECASE)},
+                {"uhid": search_term},
+                {"uhid": re.compile(f"^{re.escape(search_term)}$", re.IGNORECASE)}
+            ]},
+            sort=[("admissionDateTime", -1)]
+        )
+        target_ip = (adm_doc.get('ipNumber') if adm_doc else search_ip) or search_term
+        target_uhid = (adm_doc.get('uhid') if adm_doc else search_uhid) or search_term
+        all_adms = list(hms_db['hospital_admission'].find({"$or": [
+            {"uhid": target_uhid}, {"uhid": target_ip},
+            {"ipNumber": target_ip}, {"ipNumber": target_uhid}
+        ]}))
+        all_ips = {a.get('ipNumber') for a in all_adms if a.get('ipNumber')}
+        all_ips.add(target_ip)
+        all_ips.discard('')
+        all_ips.discard(None)
+        all_uhids = {a.get('uhid') for a in all_adms if a.get('uhid')}
+        all_uhids.add(target_uhid)
+        all_uhids.discard('')
+        all_uhids.discard(None)
+
+        for pb_cand in hms_db['hospital_oldpharmacybillingip'].find({"$or": [
+            {"uhid": {"$in": list(all_uhids)}},
+            {"inpatient_number": {"$in": list(all_ips)}}
+        ]}, {"inpatient_number": 1, "uhid": 1}).limit(50):
+            if pb_cand.get('inpatient_number'):
+                all_ips.add(pb_cand.get('inpatient_number'))
+            if pb_cand.get('uhid'):
+                all_uhids.add(pb_cand.get('uhid'))
+
+    patient_doc = hms_db['hospital_patient'].find_one({
+        "$or": [
+            {"uhid": target_uhid},
+            {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
+            {"uhid": target_ip},
+            {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+        ]
+    }) if (target_uhid or target_ip) else None
+
+    patient_name = f"{patient_doc.get('firstName', '')} {patient_doc.get('lastName', '')}".strip() if patient_doc else (adm_doc.get('patientName', '') if adm_doc else '')
+    age_val = (patient_doc.get('age') if patient_doc else None) or (adm_doc.get('age') if adm_doc else '')
+    gender_val = (patient_doc.get('gender') if patient_doc else 'FEMALE') or 'FEMALE'
+
+    fallback_doc = (
+        (patient_doc.get('doctorName') if patient_doc else '') or
+        (patient_doc.get('doctor') if patient_doc else '') or
+        (patient_doc.get('consultingDoctor') if patient_doc else '') or ''
+    )
+    doc_raw = (
+        (adm_doc.get('doctorName') if adm_doc else '') or
+        (adm_doc.get('admittingDoctor') if adm_doc else '') or
+        (adm_doc.get('consultingDoctor') if adm_doc else '') or
+        (adm_doc.get('doctor') if adm_doc else '') or
+        fallback_doc
+    )
+    doc_name = resolve_doctor_display_name(doc_raw, global_db, fallback_name=fallback_doc)
+    if doc_name and doc_name.isdigit() and fallback_doc and not str(fallback_doc).strip().isdigit():
+        doc_name = str(fallback_doc).strip()
+    comp_name = (adm_doc.get('insurance_company') if adm_doc else '') or (patient_doc.get('company_name') if patient_doc else '') or ''
+
+    room_no = ''
+    if adm_doc:
+        room_details = adm_doc.get('room_details') or []
+        active_r = next((r.get('roomNo') for r in reversed(room_details) if r.get('is_roomActive')), None)
+        if not active_r and room_details:
+            active_r = room_details[-1].get('roomNo')
+        room_no = active_r or adm_doc.get('roomNumber', '') or ''
+
+    adm_dt = adm_doc.get('admissionDateTime') if adm_doc else None
+    admitted_date_str = adm_dt.strftime("%d/%m/%Y") if isinstance(adm_dt, datetime) else (str(adm_dt)[:10] if adm_dt else '')
+    dis_dt = adm_doc.get('dischargeDateTime') if adm_doc else None
+    discharge_date_str = dis_dt.strftime("%d/%m/%Y") if isinstance(dis_dt, datetime) else (str(dis_dt)[:10] if dis_dt else '')
+
+    adm_day_start = None
+    if isinstance(adm_dt, datetime):
+        adm_day_start = datetime.combine(adm_dt.date(), time.min)
+    elif adm_dt:
+        parsed_d = parse_date(str(adm_dt)[:10])
+        if parsed_d:
+            adm_day_start = datetime.combine(parsed_d.date(), time.min)
+
+    return {
+        "target_ip": target_ip,
+        "target_uhid": target_uhid,
+        "all_ips": all_ips,
+        "all_uhids": all_uhids,
+        "search_ip": search_ip,
+        "adm_day_start": adm_day_start,
+        "patient_name": patient_name,
+        "patient_info": {
+            "uhid": target_uhid,
+            "op_number": target_uhid,
+            "ip_number": target_ip,
+            "patient_name": patient_name,
+            "age_gender": f"{age_val}/{str(gender_val).upper()}",
+            "admitted_date": admitted_date_str,
+            "discharge_date": discharge_date_str,
+            "room_no": room_no,
+            "doctor_name": doc_name,
+            "doctor": doc_name,
+            "company": comp_name,
+            "company_name": comp_name,
+            "insurance_company": comp_name,
+        }
+    }
+
+
+def _fetch_old_bills_and_lookups(hms_db, ctx):
+    """Fetch matching bills from hospital_oldpharmacybillingip and pre-cache item master & stock metadata."""
+    bill_query_or = []
+    if ctx["search_ip"]:
+        bill_query_or.append({"inpatient_number": {"$in": list(ctx["all_ips"])}})
+    else:
+        for ip in ctx["all_ips"]:
+            bill_query_or.append({"inpatient_number": ip})
+            bill_query_or.append({"uhid": ip})
+        for u in ctx["all_uhids"]:
+            bill_query_or.append({"uhid": u})
+            bill_query_or.append({"inpatient_number": u})
+
+    raw_bills = list(hms_db['hospital_oldpharmacybillingip'].find({
+        "$and": [
+            {"$or": bill_query_or},
+            {"bill_no": {"$nin": [None, ""]}},
+            {"billing_status": {"$nin": ["Cancelled", "deleted"]}},
+            {"payment_mode": {"$nin": ["Cash", "cash", "CASH"]}},
+            {"is_active": {"$ne": False}},
+            {"is_deleted": {"$ne": True}},
+            {"is_delete": {"$ne": True}},
+        ]
+    }))
+
+    all_item_ids = set()
+    for b in raw_bills:
+        for itm in (b.get('medicine_particulars') or b.get('items') or []):
+            iid = itm.get('item_id')
+            if iid is not None:
+                try:
+                    all_item_ids.add(int(iid))
+                except (ValueError, TypeError):
+                    pass
+
+    item_master_map = {}
+    stock_map = {}
+    stock_item_fallback = {}
+    if all_item_ids:
+        id_variants = list(all_item_ids) + [str(x) for x in all_item_ids]
+        for doc in hms_db['hospital_pharmacyitem'].find(
+            {'item_id': {'$in': id_variants}},
+            {'item_id': 1, 'item_name': 1, 'hsn': 1, 'brand_name': 1}
+        ):
+            try:
+                item_master_map[int(doc['item_id'])] = doc
+            except Exception:
+                pass
+            item_master_map[str(doc.get('item_id'))] = doc
+
+        for s in hms_db['hospital_pharmacystock'].find(
+            {'item_id': {'$in': id_variants}},
+            {'item_id': 1, 'batch_number': 1, 'expiry_date': 1, 'CGST_Percentage': 1, 'SGST_Percentage': 1, 'mrp': 1, 'Selling_Price': 1}
+        ):
+            try:
+                iid_key = int(s.get('item_id'))
+            except (ValueError, TypeError):
+                iid_key = s.get('item_id')
+            b_key = str(s.get('batch_number') or '').strip()
+            k = (iid_key, b_key)
+            if k not in stock_map or s.get('expiry_date'):
+                stock_map[k] = s
+            if iid_key not in stock_item_fallback or s.get('expiry_date'):
+                stock_item_fallback[iid_key] = s
+
+    return raw_bills, item_master_map, stock_map, stock_item_fallback
+
+
+def _compute_old_bill_items_and_taxes(b, b_no, b_date_str, item_master_map, stock_map, stock_item_fallback, target_uhid, target_ip):
+    """
+    In hospital_oldpharmacybillingip, item price & calculated_price are PRE-TAX (taxable base),
+    while net_amount / total_amount on the bill header are GST-inclusive (except 0% GST bills).
+    """
+    raw_items = b.get('medicine_particulars') or b.get('items') or []
+    stored_net = clean_num(b.get('net_amount'))
+
+    pre_sum_taxable = sum(
+        clean_num(itm.get('calculated_price') or (clean_num(itm.get('price')) * clean_num(itm.get('qty') or itm.get('quantity') or 0)))
+        for itm in raw_items
+        if clean_num(itm.get('qty') or itm.get('quantity') or 0) > 0
+    )
+    is_zero_gst_bill = stored_net > 0 and abs(pre_sum_taxable - stored_net) <= 0.50
+
+    items_list = []
+    tax_slab_map = {}
+    b_taxable_tot = 0.0
+    b_cgst_tot = 0.0
+    b_sgst_tot = 0.0
+    b_net_tot = 0.0
+
+    for itm in raw_items:
+        qty = clean_num(itm.get('qty') or itm.get('quantity') or 0)
+        if qty <= 0:
+            continue
+
+        it_id = itm.get('item_id')
+        try:
+            it_id_int = int(it_id) if it_id is not None else None
+        except (ValueError, TypeError):
+            it_id_int = None
+
+        im_doc = item_master_map.get(it_id_int) or item_master_map.get(str(it_id), {})
+        batch = str(itm.get('batch_number') or itm.get('batch') or '').strip()
+        stk_doc = stock_map.get((it_id_int, batch))
+        stk_fallback = stock_item_fallback.get(it_id_int, {})
+
+        part_name = itm.get('item_name') or itm.get('name') or im_doc.get('item_name') or "MEDICINE"
+        base_unit_price = clean_num(itm.get('price'))
+        taxable = round(clean_num(itm.get('calculated_price') if itm.get('calculated_price') is not None else (base_unit_price * qty)), 2)
+
+        exp_raw = (stk_doc.get('expiry_date') if stk_doc else None) or stk_fallback.get('expiry_date')
+        exp_str = "-"
+        if isinstance(exp_raw, datetime):
+            exp_str = exp_raw.strftime("%m/%Y")
+        elif exp_raw:
+            exp_str = str(exp_raw)[:10]
+
+        hsn = str(itm.get('hsn_code') or itm.get('hsn') or im_doc.get('hsn') or "300490").strip() or "300490"
+
+        if is_zero_gst_bill:
+            cgst_pct = 0.0
+            sgst_pct = 0.0
+        else:
+            cgst_pct = clean_num((stk_doc.get('CGST_Percentage') if stk_doc else None) if (stk_doc and stk_doc.get('CGST_Percentage') is not None) else (stk_fallback.get('CGST_Percentage') if stk_fallback.get('CGST_Percentage') is not None else 2.5))
+            sgst_pct = clean_num((stk_doc.get('SGST_Percentage') if stk_doc else None) if (stk_doc and stk_doc.get('SGST_Percentage') is not None) else (stk_fallback.get('SGST_Percentage') if stk_fallback.get('SGST_Percentage') is not None else 2.5))
+
+        cgst = round(taxable * (cgst_pct / 100.0), 2)
+        sgst = round(taxable * (sgst_pct / 100.0), 2)
+        item_amt = round(taxable + cgst + sgst, 2)
+        unit_mrp = round(item_amt / qty, 2) if qty > 0 else 0.0
+
+        b_taxable_tot += taxable
+        b_cgst_tot += cgst
+        b_sgst_tot += sgst
+        b_net_tot += item_amt
+
+        slab_key = f"{int(cgst_pct + sgst_pct)}%"
+        if slab_key not in tax_slab_map:
+            tax_slab_map[slab_key] = {"tax_slab": slab_key, "taxable_value": 0.0, "cgst": 0.0, "sgst": 0.0, "total_tax": 0.0}
+        tax_slab_map[slab_key]["taxable_value"] += taxable
+        tax_slab_map[slab_key]["cgst"] += cgst
+        tax_slab_map[slab_key]["sgst"] += sgst
+        tax_slab_map[slab_key]["total_tax"] += (cgst + sgst)
+
+        items_list.append({
+            "sl_no": len(items_list) + 1,
+            "bill_date": b_date_str,
+            "bill_no": b_no,
+            "uhid": target_uhid,
+            "ip_number": target_ip,
+            "qty": int(qty) if float(qty).is_integer() else qty,
+            "particulars": part_name,
+            "batch": batch,
+            "expiry": exp_str,
+            "rate": unit_mrp,
+            "price": unit_mrp,
+            "amount": item_amt,
+            "hsn": hsn,
+            "cgst_pct": cgst_pct,
+            "cgst": cgst,
+            "cgst_amt": cgst,
+            "sgst_pct": sgst_pct,
+            "sgst": sgst,
+            "sgst_amt": sgst,
+            "taxable_amt": taxable
+        })
+
+    b_taxable_tot = round(b_taxable_tot, 2)
+    b_cgst_tot = round(b_cgst_tot, 2)
+    b_sgst_tot = round(b_sgst_tot, 2)
+    b_gst_tot = round(b_cgst_tot + b_sgst_tot, 2)
+    b_net_tot = round(b_net_tot, 2)
+
+    overall_disc = clean_num(b.get('overall_discount_amount') or 0)
+    bill_final_net = stored_net if stored_net > 0 else b_net_tot
+    return items_list, tax_slab_map, b_taxable_tot, b_cgst_tot, b_sgst_tot, b_gst_tot, overall_disc, bill_final_net, b_net_tot
+
+
+@api_view(['GET'])
+# @permission_classes([HasRoleAndDataPermission])
+def patient_wise_pharmacy_ip_bill_old_api(request):
+    """
+    Cloned PATIENT WISE PHARMACY IP BILL DETAILED API backed by hospital_oldpharmacybillingip
+    (historical bills from 2026-09-13 to 2026-11-14).
+    """
+    client, hms_db, global_db = get_db()
+    try:
+        search_uhid = (request.GET.get('uhid') or '').strip()
+        search_ip = (request.GET.get('ip_number') or request.GET.get('ip_no') or '').strip()
+        search_bill = (request.GET.get('bill_number') or request.GET.get('bill_no') or '').strip()
+        dt_start = parse_date(request.GET.get('from_date') or request.GET.get('start_date'))
+        dt_end = parse_date(request.GET.get('to_date') or request.GET.get('end_date'), is_end=True)
+
+        ctx = _resolve_old_patient_context(hms_db, global_db, search_ip, search_uhid, search_bill)
+        if not ctx:
+            return Response({
+                "success": True,
+                "message": "No record found",
+                "report_title": "PATIENT WISE PHARMACY IP BILL DETAILED",
+                "patient_info": None,
+                "bills": [],
+                "data": [],
+                "items": [],
+                "summary": {}
+            }, status=status.HTTP_200_OK)
+
+        raw_bills, item_master_map, stock_map, stock_item_fallback = _fetch_old_bills_and_lookups(hms_db, ctx)
+        if not raw_bills:
+            return Response({
+                "success": True,
+                "message": "No record found",
+                "report_title": "PATIENT WISE PHARMACY IP BILL DETAILED",
+                "patient_info": ctx["patient_info"],
+                "bills": [],
+                "data": [],
+                "items": [],
+                "summary": {}
+            }, status=status.HTTP_200_OK)
+
+        b_out = []
+        f_items = []
+        seen_bill_nos = set()
+        tax_grand = cgst_grand = sgst_grand = net_grand = 0.0
+
+        for b in raw_bills:
+            b_no = b.get('bill_no') or f"PH_{b.get('Bill_id')}"
+            if b_no in seen_bill_nos:
+                continue
+            if search_bill and search_bill.lower() not in b_no.lower():
+                continue
+
+            b_dt = _parse_old_bill_dt_ist(b.get('bill_date') or b.get('created_date'))
+            b_ip = str(b.get('inpatient_number') or '').strip()
+            if ctx["adm_day_start"] and b_dt and b_ip != ctx["target_ip"]:
+                if b_dt.date() < ctx["adm_day_start"].date():
+                    continue
+            if dt_start and dt_end and b_dt:
+                if not (dt_start.date() <= b_dt.date() <= dt_end.date()):
+                    continue
+
+            b_date_str = b_dt.strftime("%d/%m/%Y") if b_dt else ""
+            items_list, tax_slab_map, b_tax, b_cgst, b_sgst, b_gst, b_disc, bill_final_net, b_net_tot = _compute_old_bill_items_and_taxes(
+                b, b_no, b_date_str, item_master_map, stock_map, stock_item_fallback, ctx["target_uhid"], ctx["target_ip"]
+            )
+            if not items_list:
+                continue
+
+            seen_bill_nos.add(b_no)
+            tax_grand += b_tax
+            cgst_grand += b_cgst
+            sgst_grand += b_sgst
+            net_grand += bill_final_net
+            f_items.extend(items_list)
+
+            b_out.append({
+                "bill_no": b_no,
+                "bill_date": b_date_str,
+                "uhid": ctx["target_uhid"] or b.get('uhid', ''),
+                "ip_number": ctx["target_ip"] or b_ip,
+                "payment_mode": b.get('payment_mode') or "Credit",
+                "billing_mode": b.get('billing_mode') or "IP CREDIT",
+                "items": items_list,
+                "tax_summary": list(tax_slab_map.values()),
+                "taxable_amt": b_tax,
+                "cgst_amt": b_cgst,
+                "sgst_amt": b_sgst,
+                "total_gst": b_gst,
+                "discount_amount": b_disc,
+                "net_amount": bill_final_net,
+                "bill_total": b_net_tot,
+                "bill_net": bill_final_net,
+                "sort_key": b_dt or datetime.min,
+            })
+
+        b_out.sort(key=lambda x: (x["sort_key"], x["bill_no"]))
+        for bo in b_out:
+            bo.pop("sort_key", None)
+
+        return Response({
+            "success": True,
+            "message": "Success" if b_out else "No record found",
+            "report_title": "PATIENT WISE PHARMACY IP BILL DETAILED",
+            "patient_info": ctx["patient_info"],
+            "bills": b_out,
+            "data": f_items,
+            "items": f_items,
+            "grand_total": round(net_grand, 2),
+            "summary": {
+                "taxable_amount": round(tax_grand, 2),
+                "cgst_amount": round(cgst_grand, 2),
+                "sgst_amount": round(sgst_grand, 2),
+                "total_gst": round(cgst_grand + sgst_grand, 2),
+                "gross_amount": round(net_grand, 2),
+                "net_amount": round(net_grand, 2),
+            }
+        }, status=status.HTTP_200_OK)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['GET'])
+# @permission_classes([HasRoleAndDataPermission])
+def medicine_abstract_old_api(request):
+    """
+    Cloned Medicine Abstract Report API backed by hospital_oldpharmacybillingip
+    (historical bills from 2026-09-13 to 2026-11-14).
+    """
+    client, hms_db, global_db = get_db()
+    try:
+        search_ip = (request.GET.get('ip_number') or request.GET.get('ip_no') or '').strip()
+        search_uhid = (request.GET.get('uhid') or '').strip()
+        dt_start = parse_date(request.GET.get('from_date') or request.GET.get('start_date'))
+        dt_end = parse_date(request.GET.get('to_date') or request.GET.get('end_date'), is_end=True)
+
+        ctx = _resolve_old_patient_context(hms_db, global_db, search_ip, search_uhid)
+        if not ctx:
+            return Response({
+                "success": True,
+                "message": "No record found",
+                "hospital_name": "SHANMUGA HOSPITAL LIMITED",
+                "hospital_address": "51/24, Saradha College Road, Salem - 636007",
+                "hospital_phone": "04272706666",
+                "report_title": "Medicine Abstract Report",
+                "patient_info": None,
+                "bills": [],
+                "summary": {}
+            }, status=status.HTTP_200_OK)
+
+        raw_bills, item_master_map, stock_map, stock_item_fallback = _fetch_old_bills_and_lookups(hms_db, ctx)
+
+        out_bills = []
+        seen_bids = set()
+        for b in raw_bills:
+            b_no = b.get('bill_no')
+            if not b_no or b_no in seen_bids:
+                continue
+
+            b_dt = _parse_old_bill_dt_ist(b.get('bill_date') or b.get('created_date'))
+            b_ip = str(b.get('inpatient_number') or '').strip()
+            if ctx["adm_day_start"] and b_dt and b_ip != ctx["target_ip"]:
+                if b_dt.date() < ctx["adm_day_start"].date():
+                    continue
+            if dt_start and dt_end and b_dt:
+                if not (dt_start.date() <= b_dt.date() <= dt_end.date()):
+                    continue
+
+            b_date_str = b_dt.strftime("%d/%m/%Y") if b_dt else ""
+            items_list, _, b_tax, b_cgst, b_sgst, b_gst, b_disc, bill_final_net, _ = _compute_old_bill_items_and_taxes(
+                b, b_no, b_date_str, item_master_map, stock_map, stock_item_fallback, ctx["target_uhid"], ctx["target_ip"]
+            )
+            if not items_list and bill_final_net <= 0:
+                continue
+
+            seen_bids.add(b_no)
+            out_bills.append({
+                "bill_date": b_date_str,
+                "bill_number": b_no,
+                "uhid": ctx["target_uhid"] or b.get('uhid', ''),
+                "ip_number": ctx["target_ip"] or b_ip,
+                "credit_status": "IP CREDITS",
+                "taxable_amt": b_tax,
+                "cgst": b_cgst,
+                "sgst": b_sgst,
+                "gst": b_gst,
+                "discount_amount": b_disc,
+                "bill_amount": bill_final_net,
+                "net_amount": bill_final_net,
+                "sort_key": b_dt or datetime.min,
+            })
+
+        out_bills.sort(key=lambda x: (x["sort_key"], x["bill_number"]))
+        for idx, ob in enumerate(out_bills, 1):
+            ob["sl_no"] = idx
+            ob.pop("sort_key", None)
+
+        return Response({
+            "success": True,
+            "message": "Success" if out_bills else "No record found",
+            "hospital_name": "SHANMUGA HOSPITAL LIMITED",
+            "hospital_address": "51/24, Saradha College Road, Salem - 636007",
+            "hospital_phone": "04272706666",
+            "report_title": "Medicine Abstract Report",
+            "patient_info": ctx["patient_info"],
+            "bills": out_bills,
+            "summary": {
+                "total_taxable": round(sum(b['taxable_amt'] for b in out_bills), 2),
+                "total_cgst": round(sum(b['cgst'] for b in out_bills), 2),
+                "total_sgst": round(sum(b['sgst'] for b in out_bills), 2),
+                "total_gst": round(sum(b['gst'] for b in out_bills), 2),
+                "total_discount": round(sum(b.get('discount_amount', 0) for b in out_bills), 2),
+                "total_bill_amount": round(sum(b['bill_amount'] for b in out_bills), 2),
+            }
+        }, status=status.HTTP_200_OK)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 
 
 

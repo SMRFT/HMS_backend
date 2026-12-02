@@ -192,11 +192,13 @@ class storesIntent(AuditModel):
 class cathlabIntent(AuditModel):
     intent_id = models.CharField(max_length=50, primary_key=True)
     ipnumber = models.CharField(max_length=50, null=True, blank=True, default='')
+    patient_name = models.CharField(max_length=255, null=True, blank=True, default='')
+    uhid = models.CharField(max_length=50, null=True, blank=True, default='')
     is_active = models.BooleanField(default=True)
     date = models.DateField()
     items = djongo_models.JSONField(default=list, blank=True)
     department = models.CharField(max_length=50, default='DEPT027', null=True, blank=True)
-    is_approved = models.BooleanField(default=False)
+    is_approved = models.BooleanField(default=True)
     is_billed = models.BooleanField(default=False)
     is_hod_approved = models.BooleanField(default=True)
     hod_status = models.CharField(max_length=50, default='Approved', null=True, blank=True)
@@ -334,7 +336,10 @@ class StoresPurchaseReturn(AuditModel):
     debit_note_no = models.CharField(max_length=50, blank=True, null=True)
     items = djongo_models.JSONField(default=list, blank=True)
     total_return_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
-    status = models.CharField(max_length=50, default='COMPLETED') # PENDING, APPROVED, COMPLETED
+    status = models.CharField(max_length=50, default='PENDING') # PENDING, APPROVED, COMPLETED
+    is_approved = models.BooleanField(default=False)
+    approved_by = models.CharField(max_length=255, blank=True, null=True)
+    approved_date = models.DateTimeField(blank=True, null=True)
     remarks = models.TextField(blank=True, null=True)
     is_active = models.BooleanField(default=True)
 

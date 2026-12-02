@@ -65,6 +65,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/get-reference-doctors/?(\?.*)?$': 'HMS-P-AIN',
     r'^/_b_a_c_k_e_n_d/HMS/patient-registration-stats/?(\?.*)?$': 'HMS-P-AIN',
     r'^/_b_a_c_k_e_n_d/HMS/patient-visit-list/?(\?.*)?$': 'HMS-P-AIN',
+    r'^/_b_a_c_k_e_n_d/HMS/cancel-registration-visit/?(\?.*)?$': 'HMS-P-AIN',
     r'^(/_b_a_c_k_e_n_d/HMS)?/patient-master-list/?(\?.*)?$': 'HMS-P-AIN',
     r'^(/_b_a_c_k_e_n_d/HMS)?/patient-master-update(?:/[^/]+)+/?(\?.*)?$': 'HMS-P-AIN',
     r'^(/_b_a_c_k_e_n_d/HMS)?/patient-op-visits(?:/[^/]+)+/?(\?.*)?$': 'HMS-P-AIN',
@@ -83,9 +84,12 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/InsuranceReportsDashboard/?(\?.*)?$': ['HMS-P-FOR', 'HMS-P-IB', 'HMS-P-ICD', 'HMS-P-WR', 'HMS-P-PB', 'HMS-P-SB', 'HMS-P-ROR'],
     r'^(/_b_a_c_k_e_n_d/HMS)?/insurance-reports-dashboard/?(\?.*)?$': ['HMS-P-FOR', 'HMS-P-IB', 'HMS-P-ICD', 'HMS-P-WR', 'HMS-P-PB', 'HMS-P-SB', 'HMS-P-ROR'],
     r'^(/_b_a_c_k_e_n_d/HMS)?/insurance-reports/?(\?.*)?$': ['HMS-P-FOR', 'HMS-P-IB', 'HMS-P-ICD', 'HMS-P-WR', 'HMS-P-PB', 'HMS-P-SB', 'HMS-P-ROR'],
-    r'^(/_b_a_c_k_e_n_d/HMS)?/report-(patient-wise-pharmacy-ip-bill|lab-abstract|medicine-abstract|occupancy-company-wise|insurance-bills-status|insurance-branch-dues|companywise-registration|insurance-discharge-bill-all|prescription-details)/?(\?.*)?$': ['HMS-P-FOR', 'HMS-P-IB', 'HMS-P-ICD', 'HMS-P-WR', 'HMS-P-PB', 'HMS-P-SB', 'HMS-P-ROR'],
+    r'^(/_b_a_c_k_e_n_d/HMS)?/report-(patient-wise-pharmacy-ip-bill|lab-abstract|report-patient-wise-pharmacy-ip-bill-old|medicine-abstract|occupancy-company-wise|insurance-bills-status|insurance-branch-dues|companywise-registration|insurance-discharge-bill-all|prescription-details)/?(\?.*)?$': ['HMS-P-FOR', 'HMS-P-IB', 'HMS-P-ICD', 'HMS-P-WR', 'HMS-P-PB', 'HMS-P-SB', 'HMS-P-ROR'],
     r'^(/_b_a_c_k_e_n_d/HMS)?/get-ip-numbers-by-uhid/?(\?.*)?$': 'HMS-API-DLD',
     r'^/_b_a_c_k_e_n_d/HMS/get-sidebar-mapping/?(\?.*)?$': 'HMS-P-SB',
+    r'^/_b_a_c_k_e_n_d/HMS/report-patient-wise-pharmacy-ip-bill-old/?(\?.*)?$': 'HMS-P-FOR',
+
+    
 
     # ==================== INSURANCE CLAIMS & MEMBERS ====================
     r'^(/_b_a_c_k_e_n_d/HMS)?/insurance-claims?/?(\?.*)?$': 'HMS-P-ICD',
@@ -158,7 +162,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/block/?(\?.*)?$': 'HMS-P-BLK',
     r'^/_b_a_c_k_e_n_d/HMS/block/[0-9]+/?(\?.*)?$': 'HMS-P-BLKD',
 
-    r'^/_b_a_c_k_e_n_d/HMS/room-category/?(\?.*)?$': 'HMS-P-RCAT',
+    r'^/_b_a_c_k_e_n_d/HMS/room-category/?(\?.*)?$': ['HMS-P-RCAT', 'HMS-P-AIN'],
     r'^/_b_a_c_k_e_n_d/HMS/room-category/[^/]+/?(\?.*)?$': 'HMS-P-RCATD',
 
     r'^/_b_a_c_k_e_n_d/HMS/room/?(\?.*)?$': 'HMS-P-RM',
@@ -457,6 +461,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/preliminary-approve-summary(?:/[^/]+)+/$': 'HMS-P-SUMPA',                  
     r'^/_b_a_c_k_e_n_d/HMS/approve-summary(?:/[^/]+)+/$': 'HMS-P-SUMA',                  
     r'^/_b_a_c_k_e_n_d/HMS/delete-summary(?:/[^/]+)+/$': 'HMS-P-SUMD',                  
+    r'^/_b_a_c_k_e_n_d/HMS/revert-summary(?:/[^/]+)+/$': 'HMS-P-SUMD',                  
     r'^/_b_a_c_k_e_n_d/HMS/get-editsummary(?:/[^/]+)+/$': 'HMS-P-SUM',                  
     r'^/_b_a_c_k_e_n_d/HMS/update-summary(?:/[^/]+)+/$': 'HMS-P-SUME',                  
     r'^/_b_a_c_k_e_n_d/HMS/patient-investigations(?:/[^/]+)+/$': 'HMS-P-SUM', 

@@ -64,8 +64,31 @@ diagnostics_db = client["Diagnostics"]
 
 room_collection = mongo_db["hospital_room"]
 
-from .dbcollection import get_patient_name_by_uhid, get_patient_details_by_uhid, get_employee_name_by_id, get_doctor_name_by_id, _safe_float
-from bson.decimal128 import Decimal128
+from .dbcollection import get_patient_name_by_uhid, get_patient_details_by_uhid, get_employee_name_by_id, get_doctor_name_by_id
+from ..counter_service import get_next_est_bill_no, get_next_medicine_ward_request_no
+from ..ward_request_guard import (
+    acquire_ward_request_guard,
+    canonical_item_signature,
+    complete_ward_request_guard,
+    fail_ward_request_guard,
+)
+
+
+def _resolve_doctor_employee_id(raw_doctor):
+    """Resolves a doctor name or employeeId using the module-level profile_collection."""
+    doctor_id = str(raw_doctor or "").strip()
+    if not doctor_id or doctor_id.isdigit():
+        return doctor_id
+    try:
+        doc_profile = profile_collection.find_one(
+            {"$or": [{"employeeName": doctor_id}, {"employeeId": doctor_id}]},
+            {"employeeId": 1},
+        )
+        if doc_profile and doc_profile.get("employeeId"):
+            return str(doc_profile.get("employeeId")).strip()
+    except Exception as e:
+        print("Doctor lookup error:", e)
+    return doctor_id
 
 # --- Helper: Timezone conversion to IST (Asia/Kolkata) ---
 def format_dt_to_ist(dt_raw):
@@ -1279,9 +1302,9 @@ def get_lab_ward_requests(request):
 @permission_classes([HasRoleAndDataPermission])
 
 def save_lab_ward_request(request):
+    lock_key = None
     try:
         import json
-        from pymongo import ReturnDocument
         data = request.data
 
         current_user = data.get("auth-user-id", "system")
@@ -1294,6 +1317,8 @@ def save_lab_ward_request(request):
 
         uhid = str(data.get("uhid") or "").strip()
         ip_number = str(data.get("ipNumber") or data.get("ip_number") or "").strip()
+        client_request_id = data.get("client_request_id") or ""
+        force_duplicate = bool(data.get("force_duplicate", False))
 
         # Lookup Admission & Patient
         adm_doc = None
@@ -1310,21 +1335,8 @@ def save_lab_ward_request(request):
         if uhid:
             pt_doc = mongo_db["hospital_patient"].find_one({"uhid": uhid})
 
-        # Resolve Doctor ID (employeeId)
-        raw_doctor = data.get("doctor") or ""
-        doctor_id = str(raw_doctor).strip()
-        if doctor_id:
-            try:
-                from pymongo import MongoClient
-                import os
-                g_client = MongoClient(os.getenv("GLOBAL_DB_HOST", "mongodb://localhost:27017"))
-                doc_profile = g_client["Global"]["backend_diagnostics_profile"].find_one({
-                    "$or": [{"employeeName": doctor_id}, {"employeeId": doctor_id}]
-                })
-                if doc_profile and doc_profile.get("employeeId"):
-                    doctor_id = str(doc_profile.get("employeeId")).strip()
-            except Exception as e:
-                print("Doctor lookup error in save_lab_ward_request:", e)
+        # Resolve Doctor ID (employeeId) using shared connection
+        doctor_id = _resolve_doctor_employee_id(data.get("doctor") or "")
 
         # Resolve Room No
         raw_r = str(data.get("roomNo") or data.get("room_no") or "").strip()
@@ -1380,16 +1392,61 @@ def save_lab_ward_request(request):
         if not isinstance(raw_tests, list):
             raw_tests = []
 
-        # Auto-enrich NABH code
-        nabh_records = list(mongo_db["hospital_lab_nabh_rate"].find({}, {"_id": 0, "test_id": 1, "nabh_code": 1}))
+        # Idempotency & Duplicate Prevention Guard (before allocating EstBillNo)
+        item_signature = canonical_item_signature(raw_tests)
+        proceed, early_resp, lock_key = acquire_ward_request_guard(
+            mongo_db,
+            req_type="LAB",
+            client_request_id=client_request_id,
+            uhid=uhid,
+            ip_number=ip_number,
+            bill_type_no=bill_type_no,
+            signature=item_signature,
+            force_duplicate=force_duplicate,
+            auto_suppress_seconds=60,
+            check_same_day_warning=True,
+            collection_specs=[{
+                "collection": "hospital_estimatebilling",
+                "items_field": "item",
+                "date_field": "created_date",
+                "bill_fields": ("EstBillNo",),
+                "extra_query": {"is_ward_request": True, "ward_request_type": "LAB"},
+                "build_suppressed_payload": lambda cand, bill_val, bill_id: {
+                    "success": True,
+                    "message": f"Lab Ward Request already recorded (Est #{bill_val})",
+                    "data": {
+                        "id": bill_id,
+                        "EstBillNo": bill_val,
+                        "investBillNo": bill_val,
+                    },
+                },
+            }],
+        )
+        if not proceed:
+            return early_resp
+
+        # Auto-enrich NABH code (filtered only to requested test_ids instead of full scan)
         nabh_map = {}
-        for r in nabh_records:
-            t_fld = r.get("test_id")
-            if t_fld is not None:
-                t_list = t_fld if isinstance(t_fld, list) else [t_fld]
-                for tid in t_list:
-                    if tid is not None and str(tid).strip():
-                        nabh_map[str(tid).strip()] = str(r.get("nabh_code", "")).strip()
+        req_test_ids = []
+        for t in raw_tests:
+            if isinstance(t, dict) and t.get("test_id") not in (None, ""):
+                s_id = str(t.get("test_id")).strip()
+                if s_id:
+                    req_test_ids.append(s_id)
+                    if s_id.isdigit():
+                        req_test_ids.append(int(s_id))
+        if req_test_ids:
+            nabh_records = mongo_db["hospital_lab_nabh_rate"].find(
+                {"test_id": {"$in": req_test_ids}},
+                {"_id": 0, "test_id": 1, "nabh_code": 1},
+            )
+            for r in nabh_records:
+                t_fld = r.get("test_id")
+                if t_fld is not None:
+                    t_list = t_fld if isinstance(t_fld, list) else [t_fld]
+                    for tid in t_list:
+                        if tid is not None and str(tid).strip():
+                            nabh_map[str(tid).strip()] = str(r.get("nabh_code", "")).strip()
 
         enriched_tests = []
         total_price = 0
@@ -1435,35 +1492,8 @@ def save_lab_ward_request(request):
             last_name = adm_doc.get("lastName") or ""
             gender = adm_doc.get("gender") or ""
 
-        # Sequential EstBillNo Generation (aligned with EstimateBilling)
-        from hospital.models import EstimateBilling
-        from django.db import transaction
-
-        with transaction.atomic():
-            last_bill = EstimateBilling.objects.select_for_update().order_by('-id').first()
-            if last_bill and last_bill.EstBillNo:
-                try:
-                    last_number = int(last_bill.EstBillNo)
-                except (ValueError, TypeError):
-                    last_number = 0
-                next_number = last_number + 1
-            else:
-                highest_mongo = mongo_db["hospital_estimatebilling"].find_one(
-                    {"EstBillNo": {"$regex": "^[0-9]+$"}},
-                    sort=[("EstBillNo", -1)]
-                )
-                if highest_mongo and highest_mongo.get("EstBillNo"):
-                    try:
-                        next_number = int(highest_mongo["EstBillNo"]) + 1
-                    except (ValueError, TypeError):
-                        next_number = 1
-                else:
-                    next_number = 1
-
-            est_bill_no = f"{next_number:06d}"
-            while EstimateBilling.objects.filter(EstBillNo=est_bill_no).exists() or mongo_db["hospital_estimatebilling"].find_one({"EstBillNo": est_bill_no}):
-                next_number += 1
-                est_bill_no = f"{next_number:06d}"
+        # Atomic sequential EstBillNo via MongoDB counters (race-condition free)
+        est_bill_no = get_next_est_bill_no(db_instance=mongo_db)
 
         ist = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist)
@@ -1504,13 +1534,12 @@ def save_lab_ward_request(request):
             "created_date": now_ist,
             "lastmodified_by": None,
             "lastmodified_date": now_ist,
-            "is_active": True
         }
 
         collection = mongo_db["hospital_estimatebilling"]
         result = collection.insert_one(request_doc)
 
-        return Response({
+        response_payload = {
             "success": True,
             "message": "Lab Ward Request saved successfully to Estimate Billing",
             "data": {
@@ -1518,8 +1547,11 @@ def save_lab_ward_request(request):
                 "EstBillNo": est_bill_no,
                 "investBillNo": est_bill_no
             }
-        })
+        }
+        complete_ward_request_guard(mongo_db, lock_key, response_payload)
+        return Response(response_payload)
     except Exception as e:
+        fail_ward_request_guard(mongo_db, lock_key)
         print("Error saving lab ward request:", e)
         print(traceback.format_exc())
         return Response({"success": False, "error": str(e)}, status=500)
@@ -2324,7 +2356,7 @@ def update_medicine_ward_request(request):
 
             return Response({"success": False, "error": "Ward request not found"}, status=404)
 
-        if bill.billing_status in ["Billed", "Cancelled"]:
+        if bill.billing_status in ["Processing", "Billed", "Cancelled"]:
 
             return Response(
 
@@ -2483,7 +2515,7 @@ def update_medicine_ward_request(request):
 @permission_classes([HasRoleAndDataPermission])
 
 def save_medicine_ward_request(request):
-
+    lock_key = None
     try:
 
         data = request.data
@@ -2504,21 +2536,13 @@ def save_medicine_ward_request(request):
 
         total_amount = round(float(data.get("total_amount") or 0), 2)
 
-        
+        client_request_id = data.get("client_request_id") or ""
+        force_duplicate = bool(data.get("force_duplicate", False))
 
         # --- Doctor & Patient Settings ---
-
-        doctor_id = str(data.get("doctor_id") or data.get("doctorId") or data.get("doctor") or "").strip()
-        if doctor_id and not doctor_id.isdigit():
-            try:
-                g_client = MongoClient(os.getenv("GLOBAL_DB_HOST", "mongodb://localhost:27017"))
-                doc_profile = g_client["Global"]["backend_diagnostics_profile"].find_one({
-                    "$or": [{"employeeName": doctor_id}, {"employeeId": doctor_id}]
-                })
-                if doc_profile and doc_profile.get("employeeId"):
-                    doctor_id = str(doc_profile.get("employeeId")).strip()
-            except Exception as e:
-                print("Doctor lookup error in save_medicine_ward_request:", e)
+        doctor_id = _resolve_doctor_employee_id(
+            data.get("doctor_id") or data.get("doctorId") or data.get("doctor") or ""
+        )
 
         # Resolve Room No
         raw_r = str(data.get("roomNo") or data.get("room_no") or "").strip()
@@ -2593,34 +2617,42 @@ def save_medicine_ward_request(request):
         elif bt_val == 42 or "OP" in bt_name:
             is_ip = False
 
-        # --- Idempotency & Duplicate Prevention Guard ---
-        # If an identical pending ward request was created for this patient within the last 10 seconds,
-        # return the existing record to prevent accidental multi-click duplicates.
-        recent_cutoff = timezone.now() - timedelta(seconds=10)
-        recent_existing = mongo_db["hospital_pharmacybilling"].find_one({
-            "uhid": data.get("uhid"),
-            "is_ward_request": True,
-            "billing_status": "Pending",
-            "is_deleted": {"$ne": True},
-            "ward_request_date": {"$gte": recent_cutoff}
-        }, sort=[("ward_request_date", -1)])
-
-        if recent_existing:
-            existing_meds = recent_existing.get("medicine_particulars") or []
-            existing_ids = sorted([str(m.get("item_id")) for m in existing_meds if isinstance(m, dict) and m.get("item_id")])
-            new_ids = sorted([str(m.get("item_id")) for m in cleaned_particulars if m.get("item_id")])
-            if existing_ids == new_ids and len(existing_ids) > 0:
-                print(f"Duplicate ward request detected within 10s for UHID {data.get('uhid')}. Returning existing: {recent_existing.get('request_no') or recent_existing.get('bill_no')}")
-                return Response({
+        # --- Idempotency & Duplicate Prevention Guard (atomic client_request_id + 15s window) ---
+        med_signature = canonical_item_signature(
+            cleaned_particulars, id_keys=("item_id",), name_key="", qty_keys=("qty", "quantity")
+        )
+        proceed, early_resp, lock_key = acquire_ward_request_guard(
+            mongo_db,
+            req_type="MEDICINE",
+            client_request_id=client_request_id,
+            uhid=str(data.get("uhid") or "").strip(),
+            ip_number=raw_ip,
+            signature=med_signature,
+            force_duplicate=force_duplicate,
+            auto_suppress_seconds=15,
+            check_same_day_warning=False,
+            collection_specs=[{
+                "collection": "hospital_pharmacybilling",
+                "items_field": "medicine_particulars",
+                "date_field": "ward_request_date",
+                "ip_field": "inpatient_number",
+                "pk_field": "Bill_id",
+                "bill_fields": ("request_no", "bill_no"),
+                "id_keys": ("item_id",),
+                "qty_keys": ("qty", "quantity"),
+                "extra_query": {"is_ward_request": True, "billing_status": "Pending"},
+                "build_suppressed_payload": lambda cand, bill_val, bill_id: {
                     "success": True,
                     "message": "Medicine ward request already received",
-                    "id": recent_existing.get("Bill_id"),
-                    "request_no": recent_existing.get("request_no") or recent_existing.get("bill_no"),
-                    "bill_no": recent_existing.get("bill_no") if not str(recent_existing.get("bill_no", "")).startswith("MR") else None,
-                    "duplicate_suppressed": True
-                })
+                    "id": cand.get("Bill_id"),
+                    "request_no": cand.get("request_no") or cand.get("bill_no"),
+                    "bill_no": cand.get("bill_no") if not str(cand.get("bill_no", "")).startswith("MR") else None,
+                },
+            }],
+        )
+        if not proceed:
+            return early_resp
 
-        from ..counter_service import get_next_medicine_ward_request_no
         req_no = get_next_medicine_ward_request_no(is_ip=is_ip)
 
         # Create Bill via Django Model (Handles auto-increment and defaults)
@@ -2662,18 +2694,20 @@ def save_medicine_ward_request(request):
             }}
         )
 
-        return Response({
+        response_payload = {
             "success": True,
             "message": "Medicine ward request saved successfully",
             "id": bill.Bill_id,
             "request_no": req_no,
             "bill_no": None,
-        })
+        }
+        complete_ward_request_guard(mongo_db, lock_key, response_payload)
+        return Response(response_payload)
 
         
 
     except Exception as e:
-
+        fail_ward_request_guard(mongo_db, lock_key)
         import traceback
 
         print(traceback.format_exc())
@@ -3163,6 +3197,7 @@ def get_radiology_ward_requests(request):
 @api_view(["POST"])
 @permission_classes([HasRoleAndDataPermission])
 def save_radiology_ward_request(request):
+    lock_key = None
     try:
         import json
         from pymongo import ReturnDocument
@@ -3178,6 +3213,8 @@ def save_radiology_ward_request(request):
 
         uhid = str(data.get("uhid") or "").strip()
         ip_number = str(data.get("ipNumber") or data.get("ip_number") or "").strip()
+        client_request_id = data.get("client_request_id") or ""
+        force_duplicate = bool(data.get("force_duplicate", False))
 
         # Lookup Admission & Patient
         adm_doc = None
@@ -3194,21 +3231,8 @@ def save_radiology_ward_request(request):
         if uhid:
             pt_doc = mongo_db["hospital_patient"].find_one({"uhid": uhid})
 
-        # Resolve Doctor ID (employeeId)
-        raw_doctor = data.get("doctor") or ""
-        doctor_id = str(raw_doctor).strip()
-        if doctor_id:
-            try:
-                from pymongo import MongoClient
-                import os
-                g_client = MongoClient(os.getenv("GLOBAL_DB_HOST", "mongodb://localhost:27017"))
-                doc_profile = g_client["Global"]["backend_diagnostics_profile"].find_one({
-                    "$or": [{"employeeName": doctor_id}, {"employeeId": doctor_id}]
-                })
-                if doc_profile and doc_profile.get("employeeId"):
-                    doctor_id = str(doc_profile.get("employeeId")).strip()
-            except Exception as e:
-                print("Doctor lookup error in save_radiology_ward_request:", e)
+        # Resolve Doctor ID (employeeId) using shared connection
+        doctor_id = _resolve_doctor_employee_id(data.get("doctor") or "")
 
         # Resolve Room No
         raw_r = str(data.get("roomNo") or data.get("room_no") or "").strip()
@@ -3264,6 +3288,58 @@ def save_radiology_ward_request(request):
         if not isinstance(raw_tests, list):
             raw_tests = []
 
+        # Idempotency & Duplicate Prevention Guard (before allocating bill numbers)
+        item_signature = canonical_item_signature(raw_tests)
+        proceed, early_resp, lock_key = acquire_ward_request_guard(
+            mongo_db,
+            req_type="RADIOLOGY",
+            client_request_id=client_request_id,
+            uhid=uhid,
+            ip_number=ip_number,
+            bill_type_no=bill_type_no,
+            signature=item_signature,
+            force_duplicate=force_duplicate,
+            auto_suppress_seconds=60,
+            check_same_day_warning=True,
+            collection_specs=[
+                {
+                    "collection": "hospital_estimatebilling",
+                    "items_field": "item",
+                    "date_field": "created_date",
+                    "bill_fields": ("EstBillNo",),
+                    "extra_query": {"is_ward_request": True, "ward_request_type": "RADIOLOGY"},
+                    "build_suppressed_payload": lambda cand, bill_val, bill_id: {
+                        "success": True,
+                        "message": f"Radiology Ward Request already recorded (Est #{bill_val})",
+                        "data": {
+                            "id": bill_id,
+                            "EstBillNo": bill_val,
+                            "investBillNo": bill_val,
+                            "billSource": "Estimate",
+                        },
+                    },
+                },
+                {
+                    "collection": "hospital_investbilling",
+                    "items_field": "item",
+                    "date_field": "created_date",
+                    "bill_fields": ("investBillNo",),
+                    "extra_query": {"is_ward_request": True, "ward_request_type": "RADIOLOGY"},
+                    "build_suppressed_payload": lambda cand, bill_val, bill_id: {
+                        "success": True,
+                        "message": f"Radiology Ward Request already recorded (Bill #{bill_val})",
+                        "data": {
+                            "id": bill_id,
+                            "investBillNo": bill_val,
+                            "billSource": "Invest Billing",
+                        },
+                    },
+                },
+            ],
+        )
+        if not proceed:
+            return early_resp
+
         enriched_tests = []
         total_price = 0
         for t in raw_tests:
@@ -3303,35 +3379,8 @@ def save_radiology_ward_request(request):
         now_ist = datetime.now(ist)
 
         if not is_insurance:
-            # PAY PATIENT -> Save to hospital_estimatebilling with sequential EstBillNo
-            from hospital.models import EstimateBilling
-            from django.db import transaction
-
-            with transaction.atomic():
-                last_bill = EstimateBilling.objects.select_for_update().order_by('-id').first()
-                if last_bill and last_bill.EstBillNo:
-                    try:
-                        last_number = int(last_bill.EstBillNo)
-                    except (ValueError, TypeError):
-                        last_number = 0
-                    next_number = last_number + 1
-                else:
-                    highest_mongo = mongo_db["hospital_estimatebilling"].find_one(
-                        {"EstBillNo": {"$regex": "^[0-9]+$"}},
-                        sort=[("EstBillNo", -1)]
-                    )
-                    if highest_mongo and highest_mongo.get("EstBillNo"):
-                        try:
-                            next_number = int(highest_mongo["EstBillNo"]) + 1
-                        except (ValueError, TypeError):
-                            next_number = 1
-                    else:
-                        next_number = 1
-
-                est_bill_no = f"{next_number:06d}"
-                while EstimateBilling.objects.filter(EstBillNo=est_bill_no).exists() or mongo_db["hospital_estimatebilling"].find_one({"EstBillNo": est_bill_no}):
-                    next_number += 1
-                    est_bill_no = f"{next_number:06d}"
+            # PAY PATIENT -> Save to hospital_estimatebilling with atomic sequential EstBillNo
+            est_bill_no = get_next_est_bill_no(db_instance=mongo_db)
 
             salutation = ""
             first_name = ""
@@ -3390,7 +3439,7 @@ def save_radiology_ward_request(request):
             collection = mongo_db["hospital_estimatebilling"]
             result = collection.insert_one(request_doc)
 
-            return Response({
+            response_payload = {
                 "success": True,
                 "message": "Radiology Ward Request saved successfully to Estimate Billing",
                 "data": {
@@ -3399,7 +3448,9 @@ def save_radiology_ward_request(request):
                     "investBillNo": est_bill_no,
                     "billSource": "Estimate"
                 }
-            })
+            }
+            complete_ward_request_guard(mongo_db, lock_key, response_payload)
+            return Response(response_payload)
         else:
             # INSURANCE PATIENT -> Save to hospital_investbilling
             today = datetime.now()
@@ -3457,7 +3508,7 @@ def save_radiology_ward_request(request):
             collection = mongo_db["hospital_investbilling"]
             result = collection.insert_one(request_doc)
 
-            return Response({
+            response_payload = {
                 "success": True,
                 "message": "Radiology Ward Request saved successfully",
                 "data": {
@@ -3465,9 +3516,12 @@ def save_radiology_ward_request(request):
                     "investBillNo": invest_bill_no,
                     "billSource": "Invest Billing"
                 }
-            })
+            }
+            complete_ward_request_guard(mongo_db, lock_key, response_payload)
+            return Response(response_payload)
 
     except Exception as e:
+        fail_ward_request_guard(mongo_db, lock_key)
         print("Error saving radiology ward request:", e)
         print(traceback.format_exc())
         return Response({"success": False, "error": str(e)}, status=500)
@@ -3609,6 +3663,20 @@ def remove_individual_test_from_radiology_ward_request(request):
         return Response({"success": False, "error": str(e)}, status=500)
 
 
+def _format_rs_amount(val):
+    """Safely converts BSON Decimal128 / numeric / string totals to formatted 'Rs. X,XXX.XX'."""
+    if val is None or val == "":
+        return ""
+    try:
+        if hasattr(val, "to_decimal"):
+            num = float(val.to_decimal())
+        else:
+            num = float(str(val).strip())
+        return f"Rs. {num:,.2f}"
+    except (ValueError, TypeError):
+        return str(val)
+
+
 def get_patient_billing_clearance_data(ip_number, uhid=None):
     """
     Evaluates inpatient clearance across 6 streams:
@@ -3666,7 +3734,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         dt_raw = d.get("investBillDate") or d.get("created_date")
         dt_str = format_dt_to_ist(dt_raw)
         tot = d.get("finalPrice") if d.get("finalPrice") is not None else d.get("total")
-        tot_str = f"Rs. {float(tot):,.2f}" if tot is not None else ""
+        tot_str = _format_rs_amount(tot)
         status_str = d.get("status") or "Result Pending"
 
         raw_items = d.get("item", [])
@@ -3723,7 +3791,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         dt_raw = d.get("investBillDate") or d.get("created_date")
         dt_str = format_dt_to_ist(dt_raw)
         tot = d.get("finalPrice") if d.get("finalPrice") is not None else d.get("total")
-        tot_str = f"Rs. {float(tot):,.2f}" if tot is not None else ""
+        tot_str = _format_rs_amount(tot)
         status_str = d.get("status") or "Result Pending"
 
         raw_items = d.get("item", [])
@@ -3820,7 +3888,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         dt_raw = d.get("bill_date") or d.get("created_date") or d.get("ward_request_date")
         dt_str = format_dt_to_ist(dt_raw)
         tot = d.get("net_amount") if d.get("net_amount") is not None else d.get("total_amount")
-        tot_str = f"Rs. {float(tot):,.2f}" if tot is not None else ""
+        tot_str = _format_rs_amount(tot)
         st_str = d.get("billing_status") or "Pending"
 
         item_details = []
@@ -4087,18 +4155,16 @@ def check_patient_billing_clearance(request):
 
 
 @api_view(["POST"])
-
 def update_admission_status(request):
-
     try:
-
         ip_number = request.data.get("ip_number") or request.data.get("ipNumber")
-
         ward_status = request.data.get("status")
 
         if not ip_number or not ward_status:
-
             return Response({"error": "ip_number and status are required"}, status=400)
+
+        ip_number = str(ip_number).strip()
+        ward_status = str(ward_status).strip()
 
         # Server-side guard: verify clearance if attempting to mark "Sent for billing"
         if ward_status == "Sent for billing":
@@ -4115,48 +4181,73 @@ def update_admission_status(request):
                     "clearance": clearance
                 }, status=400)
 
-        # Update in Relational Model
-
-        try:
-
-            Admission.objects.filter(ipNumber=ip_number).update(ward_status=ward_status)
-
-        except Exception as e:
-
-            print(f"Error updating Admission model: {e}")
-
-        # Map to specific logical statuses if needed, e.g., Sent for billing -> is_billed = True?
-
-        update_fields = {"ward_status": ward_status}
-
-        
-
-        if ward_status == "Sent for billing":
-
-            update_fields["billing_status"] = "Pending"
-
-            update_fields["is_billed"] = False # Optional, based on existing logic
-
-            
-
-        result = mongo_db["hospital_admission"].update_one(
-
+        existing_doc = mongo_db["hospital_admission"].find_one(
             {"ipNumber": ip_number},
-
-            {"$set": update_fields}
-
+            {"ward_status": 1, "ward_status_history": 1}
         )
-
-        if result.matched_count == 0:
-
+        if not existing_doc:
             return Response({"error": "Admission record not found"}, status=404)
 
-        return Response({"success": True, "message": "Status updated successfully"})
+        ist = pytz.timezone("Asia/Kolkata")
+        now_ist = datetime.now(ist)
+        now_ist_iso = now_ist.isoformat()
+        updated_by = (
+            request.data.get("auth-user-id")
+            or request.headers.get("auth-user-id")
+            or getattr(request.user, "username", None)
+            or getattr(request.user, "user_id", None)
+            or "system"
+        )
+
+        prev_status = existing_doc.get("ward_status") or "Admitted"
+        existing_history = existing_doc.get("ward_status_history")
+        if not isinstance(existing_history, list):
+            existing_history = []
+
+        should_log = (str(prev_status).strip() != ward_status) or (len(existing_history) == 0)
+        history_entry = {
+            "previous_status": prev_status,
+            "status": ward_status,
+            "updated_by": str(updated_by),
+            "updated_at": now_ist_iso,
+            "source": "ward_status_update",
+        }
+        updated_history = existing_history + ([history_entry] if should_log else [])
+
+        # Update in Relational Model
+        try:
+            Admission.objects.filter(ipNumber=ip_number).update(
+                ward_status=ward_status,
+                lastmodified_by=str(updated_by),
+                lastmodified_date=now_ist,
+            )
+        except Exception as e:
+            print(f"Error updating Admission model: {e}")
+
+        update_fields = {
+            "ward_status": ward_status,
+            "lastmodified_by": str(updated_by),
+            "lastmodified_date": now_ist,
+        }
+        if ward_status == "Sent for billing":
+            update_fields["billing_status"] = "Pending"
+            update_fields["is_billed"] = False
+
+        update_op = {"$set": update_fields}
+        if should_log:
+            update_op["$push"] = {"ward_status_history": history_entry}
+
+        mongo_db["hospital_admission"].update_one({"ipNumber": ip_number}, update_op)
+
+        return Response({
+            "success": True,
+            "message": "Status updated successfully",
+            "ward_status": ward_status,
+            "ward_status_history": updated_history,
+        })
 
     except Exception as e:
-
         print(f"Error updating admission status: {e}")
-
         return Response({"error": str(e)}, status=500)
 
 @api_view(["POST"])
@@ -4415,13 +4506,13 @@ def get_pending_ward_returns(request):
 
                 matched_med = existing_meds_map.get((i_id, b_no)) or {}
 
-                mrp = _safe_float(matched_med.get("mrp") or itm.get("mrp") or matched_med.get("price") or itm.get("price"))
+                price = float(matched_med.get("price") or itm.get("price") or 0.0)
 
-                price = _safe_float(matched_med.get("price") or itm.get("price")) or mrp
+                mrp = float(matched_med.get("mrp") or itm.get("mrp") or price)
 
-                qty = _safe_float(itm.get("return_qty") or itm.get("qty") or 0.0)
+                qty = float(itm.get("return_qty") or itm.get("qty") or 0.0)
 
-                tax = _safe_float(matched_med.get("tax") or (_safe_float(matched_med.get("CGST_Percentage", 0)) + _safe_float(matched_med.get("SGST_Percentage", 0))))
+                tax = float(matched_med.get("tax") or (float(matched_med.get("CGST_Percentage", 0)) + float(matched_med.get("SGST_Percentage", 0))))
 
                 item_name = itm.get("item_name") or matched_med.get("item_name") or f"Item #{i_id}"
 
@@ -4495,7 +4586,7 @@ def get_pending_ward_returns(request):
 
                 "return_amount": round(total_return_amount, 2),
 
-                "original_bill_amount": _safe_float(doc.get("net_amount") or doc.get("total_amount") or 0.0)
+                "original_bill_amount": float(doc.get("net_amount") or doc.get("total_amount") or 0.0)
 
             })
 
@@ -4520,6 +4611,20 @@ def get_pending_ward_returns(request):
 def approve_ward_return(request):
 
     import traceback
+    from bson import Decimal128
+    from decimal import Decimal
+
+    def _to_float(val, default=0.0):
+        if val is None or val == "":
+            return default
+        if isinstance(val, Decimal128):
+            return float(val.to_decimal())
+        if isinstance(val, Decimal):
+            return float(val)
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return default
 
     try:
 
@@ -4678,7 +4783,7 @@ def approve_ward_return(request):
 
         branch_code = (bill_doc.get("branch_code") if bill_doc else None) or getattr(bill, "branch_code", None)
 
-        original_bill_total = _safe_float((bill_doc.get("net_amount") if bill_doc else None) or (bill_doc.get("total_amount") if bill_doc else None) or getattr(bill, "net_amount", 0.0) or getattr(bill, "total_amount", 0.0) or 0.0)
+        original_bill_total = _to_float((bill_doc.get("net_amount") if bill_doc else None) or (bill_doc.get("total_amount") if bill_doc else None) or getattr(bill, "net_amount", 0.0) or getattr(bill, "total_amount", 0.0) or 0.0)
 
         ward_return_particulars = []
 
@@ -4690,7 +4795,7 @@ def approve_ward_return(request):
 
             batch_val = str(incoming.get("batch_number", "")).strip()
 
-            return_qty = _safe_float(incoming.get("return_qty", 0))
+            return_qty = _to_float(incoming.get("return_qty", 0))
 
             if return_qty <= 0:
 
@@ -4722,21 +4827,21 @@ def approve_ward_return(request):
 
                     item_name = current.get("item_name") or ""
 
-                item_mrp = _safe_float(current.get("mrp") or current.get("price") or 0.0)
+                item_price = _to_float(current.get("price") or current.get("mrp") or 0.0)
 
-                item_price = _safe_float(current.get("price")) or item_mrp
+                item_mrp = _to_float(current.get("mrp") or item_price)
 
                 expiry_date = current.get("expiry_date") or expiry_date
 
-                cgst_pct = _safe_float(current.get("CGST_Percentage") or 2.5)
+                cgst_pct = _to_float(current.get("CGST_Percentage"), 2.5)
 
-                sgst_pct = _safe_float(current.get("SGST_Percentage") or 2.5)
+                sgst_pct = _to_float(current.get("SGST_Percentage"), 2.5)
 
-                old_qty = _safe_float(current.get("quantity", current.get("qty", 0)))
+                old_qty = _to_float(current.get("quantity", current.get("qty", 0)))
 
                 history_returns = [
 
-                    _safe_float(h.get("return_qty", 0))
+                    _to_float(h.get("return_qty", 0))
 
                     for h in current.get("edit_history", [])
 
@@ -4872,19 +4977,19 @@ def approve_ward_return(request):
 
             if stock_doc:
 
-                if not item_mrp:
-
-                    item_mrp = _safe_float(stock_doc.get("mrp") or stock_doc.get("Selling_Price") or 0.0)
-
                 if not item_price:
 
-                    item_price = _safe_float(stock_doc.get("Selling_Price") or stock_doc.get("mrp") or item_mrp)
+                    item_price = _to_float(stock_doc.get("Selling_Price") or stock_doc.get("mrp") or 0.0)
+
+                if not item_mrp:
+
+                    item_mrp = _to_float(stock_doc.get("mrp") or item_price)
 
                 if not item_name:
 
                     item_name = stock_doc.get("item_name") or ""
 
-                return_qty_val = int(return_qty) if float(return_qty).is_integer() else round(float(return_qty), 2)
+                current_blocked = _to_float(stock_doc.get("blocked_quantity", 0) or 0)
 
                 # Ensure sales_return_quantity is not null/None in Mongo document before $inc
                 if stock_doc.get("sales_return_quantity") is None:
@@ -4982,25 +5087,25 @@ def approve_ward_return(request):
 
                 "expiry_date": expiry_date,
 
-                "billed_qty": _safe_float(billed_qty),
+                "billed_qty": float(billed_qty),
 
-                "return_qty": _safe_float(return_qty),
+                "return_qty": float(return_qty),
 
-                "price": _safe_float(item_price),
+                "price": float(item_price),
 
-                "mrp": _safe_float(item_mrp),
+                "mrp": float(item_mrp),
 
-                "CGST_Percentage": _safe_float(cgst_pct),
+                "CGST_Percentage": float(cgst_pct),
 
-                "SGST_Percentage": _safe_float(sgst_pct),
+                "SGST_Percentage": float(sgst_pct),
 
-                "CGST_Amt": _safe_float(cgst_amt),
+                "CGST_Amt": float(cgst_amt),
 
-                "SGST_Amt": _safe_float(sgst_amt),
+                "SGST_Amt": float(sgst_amt),
 
-                "return_amount": _safe_float(item_return_amount),
+                "return_amount": float(item_return_amount),
 
-                "amount": _safe_float(item_return_amount),
+                "amount": float(item_return_amount),
 
                 "reason": incoming.get("reason", "Ward Return"),
 
@@ -5264,9 +5369,9 @@ def get_ward_return_details(request):
 
                     meds = []
 
-            calc_return_amt = sum(_safe_float(m.get("return_amount") or (_safe_float(m.get("return_qty", 0)) * _safe_float(m.get("price", 0)))) for m in meds if isinstance(m, dict))
+            calc_return_amt = sum(float(m.get("return_amount") or (float(m.get("return_qty", 0)) * float(m.get("price", 0)))) for m in meds if isinstance(m, dict))
 
-            saved_return_amt = _safe_float(r.get("return_amount") or 0.0)
+            saved_return_amt = float(r.get("return_amount") or 0.0)
 
             return_amt = saved_return_amt if saved_return_amt > 0 else round(calc_return_amt, 2)
 
@@ -5278,11 +5383,11 @@ def get_ward_return_details(request):
 
                 orig_bill = PharmacyBilling.objects.filter(bill_no=orig_bill_no).first()
 
-            orig_amt = _safe_float(r.get("original_bill_amount") or (orig_bill.total_amount if orig_bill else 0.0) or (orig_bill.net_amount if orig_bill else 0.0) or 0.0)
+            orig_amt = float(r.get("original_bill_amount") or (orig_bill.total_amount if orig_bill else 0.0) or (orig_bill.net_amount if orig_bill else 0.0) or 0.0)
 
-            if orig_bill and orig_amt <= return_amt and _safe_float(orig_bill.net_amount or 0) > 0:
+            if orig_bill and orig_amt <= return_amt and float(orig_bill.net_amount or 0) > 0:
 
-                orig_amt = _safe_float(orig_bill.net_amount or 0) + return_amt
+                orig_amt = float(orig_bill.net_amount or 0) + return_amt
 
             bal_amt = max(0.0, orig_amt - return_amt)
 
@@ -6099,5 +6204,4 @@ def get_nursing_station_pharmacy_stock(request):
     finally:
         if client:
             client.close()
-
 

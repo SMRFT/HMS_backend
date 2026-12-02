@@ -23,6 +23,12 @@ from bson.json_util import dumps
 import json
 from pymongo import MongoClient, ReturnDocument
 import re
+from ..counter_service import get_next_est_bill_no
+import threading
+
+_REPORT_MONGO_CLIENT = None
+_REPORT_MONGO_LOCK = threading.Lock()
+_REPORT_INDEXES_STARTED = False
 
 IST = py_timezone(py_timedelta(hours=5, minutes=30))
 
@@ -508,6 +514,45 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )       
  
+def resolve_doctor_id_backend(doc_val, global_db):
+    if not doc_val or str(doc_val).strip().upper() in ["", "SELF", "NONE", "NULL"]:
+        return str(doc_val or "").strip()
+    doc_str = str(doc_val).strip()
+    profile_col = global_db['backend_diagnostics_profile']
+
+    # 1. Direct match by employeeId
+    if profile_col.find_one({"employeeId": doc_str}):
+        return doc_str
+
+    # 2. Strip parentheses e.g. "DR.KATHIRVEL KUMARAN (SURGICAL ONCOLOGIST)"
+    cleaned = re.sub(r'\s*\([^)]*\)', '', doc_str).strip()
+
+    # 3. Exact match by employeeName (case-insensitive)
+    doc = profile_col.find_one({"employeeName": {"$regex": f"^{re.escape(cleaned)}$", "$options": "i"}})
+    if doc and doc.get("employeeId"):
+        return str(doc["employeeId"])
+
+    # 4. Strip "Dr." prefix
+    norm = re.sub(r'^(dr\.?|dr\b)\s*', '', cleaned, flags=re.I).strip()
+    if norm:
+        doc = profile_col.find_one({"employeeName": {"$regex": f"^{re.escape(norm)}$", "$options": "i"}})
+        if doc and doc.get("employeeId"):
+            return str(doc["employeeId"])
+        doc = profile_col.find_one({"employeeName": {"$regex": re.escape(norm), "$options": "i"}})
+        if doc and doc.get("employeeId"):
+            return str(doc["employeeId"])
+
+        # 5. Token match
+        words = [w for w in re.split(r'[\s,.-]+', norm) if len(w) > 2]
+        if words:
+            for p in profile_col.find({}, {"employeeId": 1, "employeeName": 1}):
+                p_name = (p.get("employeeName") or "").lower()
+                if all(w.lower() in p_name for w in words):
+                    return str(p["employeeId"])
+
+    return doc_str
+
+
 @csrf_exempt
 @api_view(['POST'])
 @permission_classes([HasRoleAndDataPermission])
@@ -518,37 +563,92 @@ def estimate_billing_create(request):
         outlet_code = request.data.get('auth-outlet-code', 'system')
         hospital_code = request.data.get('auth-hospital-code', 'system')
 
-        with transaction.atomic():
-            last_bill = EstimateBilling.objects.select_for_update().order_by('-id').first()
+        formatted_bill_no = get_next_est_bill_no()
 
-            if last_bill and last_bill.EstBillNo:
-                last_number = int(last_bill.EstBillNo)
-                next_number = last_number + 1
+        request_data = {k: v for k, v in request.data.items()
+                        if not k.startswith('auth-') and k not in ['wardName', 'fromEstBillNo', 'status']}
+
+        request_data['EstBillNo'] = formatted_bill_no
+        request_data['EstBillDate'] = timezone.now()
+        request_data['created_by'] = current_user
+        request_data['branch_code'] = branch_code
+        request_data['hospital_code'] = hospital_code
+        request_data['outlet_code'] = outlet_code
+
+        # Normalize and clean items list
+        raw_items = request_data.get('item', [])
+        if isinstance(raw_items, str):
+            try:
+                raw_items = json.loads(raw_items)
+                if isinstance(raw_items, str):
+                    raw_items = json.loads(raw_items)
+            except (json.JSONDecodeError, TypeError):
+                raw_items = []
+        if not isinstance(raw_items, list):
+            raw_items = []
+
+        cleaned_items = []
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            for r_key in ["rate", "nabh_rate", "non_nabh_rate", "no_nabh_rate"]:
+                it.pop(r_key, None)
+
+            it_name = str(it.get("itemName") or "").strip().upper()
+            it_btn = str(it.get("billTypeNo") or "").strip().upper()
+            is_syg = (it_btn == "SYG01" or it_name == "SYRINGE")
+
+            if is_syg:
+                it["billTypeNo"] = "SYG01"
+                it["status"] = "Printed"
+                it.pop("test_id", None)
+                if not it.get("item_id"):
+                    it["item_id"] = 1
             else:
-                next_number = 1
+                if it.get("status") == "Printed" or not it.get("status"):
+                    it["status"] = "Result Pending"
+            cleaned_items.append(it)
 
-            formatted_bill_no = f"{next_number:06d}"
+        request_data['item'] = cleaned_items
 
-            while EstimateBilling.objects.filter(EstBillNo=formatted_bill_no).exists():
-                next_number += 1
-                formatted_bill_no = f"{next_number:06d}"
+        # Resolve doctor ID
+        doc_input = request_data.get('doctor', '')
+        resolved_doc_id = doc_input
+        m_client = None
+        try:
+            m_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+            global_db = m_client['Global']
+            resolved_doc_id = resolve_doctor_id_backend(doc_input, global_db)
+        except Exception as err:
+            print("Error resolving doctor in backend:", err)
+        finally:
+            if m_client:
+                m_client.close()
+        request_data['doctor'] = resolved_doc_id
 
-            request_data = {k: v for k, v in request.data.items()
-                            if not k.startswith('auth-')}
+        serializer = EstimateBillingSerializer(data=request_data)
+        if serializer.is_valid():
+            serializer.save()
 
-            request_data['EstBillNo'] = formatted_bill_no
-            request_data['EstBillDate'] = timezone.now()   # ← server time
-            request_data['created_by'] = current_user      # ← from auth header
-            request_data['branch_code'] = branch_code      # ← from auth header
-            request_data['hospital_code'] = hospital_code      # ← from auth header
-            request_data['outlet_code'] = outlet_code      # ← from auth header
+            # Ensure item is stored as a native BSON array and doctor as doctor ID in MongoDB
+            try:
+                mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+                mongo_db = mongo_client['HMS']
+                mongo_db['hospital_estimatebilling'].update_one(
+                    {"EstBillNo": formatted_bill_no},
+                    {"$set": {
+                        "item": cleaned_items,
+                        "doctor": resolved_doc_id
+                    }}
+                )
+                mongo_client.close()
+            except Exception as e:
+                print("Error updating estimate billing in Mongo:", e)
 
-            serializer = EstimateBillingSerializer(data=request_data)
-            if serializer.is_valid():
-                serializer.save()
-                return Response({'message': 'Form data saved successfully!', 'EstBillNo': formatted_bill_no}, status=201)
+            return Response({'message': 'Form data saved successfully!', 'EstBillNo': formatted_bill_no}, status=201)
 
-            return Response(serializer.errors, status=400)
+        print("EstimateBillingSerializer validation errors:", serializer.errors)
+        return Response(serializer.errors, status=400)
 
 def serialize_val(val):
     """Make a single value JSON-safe."""
@@ -1079,89 +1179,109 @@ def get_investigation_items(request):
                 }
             ))
 
+            btn_upper = str(bill_type_no).upper().strip()
+
             # 2. Fetch NABH codes & rates from HMS database -> hospital_lab_nabh_rate
-            hms_db = client['HMS']
-            nabh_collection = hms_db['hospital_lab_nabh_rate']
-            nabh_records = list(nabh_collection.find({}, {"_id": 0, "test_id": 1, "nabh_code": 1, "nabh_rate": 1, "non_nabh_rate": 1, "test_name": 1}))
+            # ONLY for LAB02 and LAB03. For LAB01 and others, do NOT check with NABH collection.
+            nabh_map = {}
+            if btn_upper in ["LAB02", "LAB03"]:
+                hms_db = client['HMS']
+                nabh_collection = hms_db['hospital_lab_nabh_rate']
+                nabh_records = list(nabh_collection.find({}, {"_id": 0, "test_id": 1, "nabh_code": 1, "nabh_rate": 1, "non_nabh_rate": 1, "test_name": 1}))
+
+                # Build lookup dictionary: each individual test_id -> nabh_record
+                # test_id in hospital_lab_nabh_rate can be a single int OR a list of ints
+                # (multiple tests sharing the same nabh_code/rate).
+                for n_rec in nabh_records:
+                    tid_field = n_rec.get('test_id')
+                    if tid_field is None:
+                        continue
+                    # Normalise to list so single-int and array are handled the same way
+                    tid_list = tid_field if isinstance(tid_field, list) else [tid_field]
+                    for tid in tid_list:
+                        if tid is not None:
+                            t_str = str(tid).strip()
+                            nabh_map[t_str] = n_rec
+                            try:
+                                nabh_map[str(int(t_str))] = n_rec
+                            except Exception:
+                                pass
 
             client.close()
 
-            # Build lookup dictionary: each individual test_id -> nabh_record
-            # test_id in hospital_lab_nabh_rate can be a single int OR a list of ints
-            # (multiple tests sharing the same nabh_code/rate).
-            nabh_map = {}
-            for n_rec in nabh_records:
-                tid_field = n_rec.get('test_id')
-                if tid_field is None:
-                    continue
-                # Normalise to list so single-int and array are handled the same way
-                tid_list = tid_field if isinstance(tid_field, list) else [tid_field]
-                for tid in tid_list:
-                    if tid is not None:
-                        t_str = str(tid).strip()
-                        nabh_map[t_str] = n_rec
-                        try:
-                            nabh_map[str(int(t_str))] = n_rec
-                        except Exception:
-                            pass
+            def is_valid_rate(val):
+                if val is None:
+                    return False
+                val_str = str(val).strip()
+                if not val_str or val_str.lower() in ['none', 'null', 'nan']:
+                    return False
+                try:
+                    return float(val_str) > 0
+                except (ValueError, TypeError):
+                    return False
 
-            btn_upper = str(bill_type_no).upper().strip()
             formatted_items = []
             for test in tests:
                 t_id = test.get('test_id', '')
                 t_id_str = str(t_id).strip() if t_id is not None else ''
 
-                # Lookup NABH record (supporting both string and integer keys)
-                nabh_info = nabh_map.get(t_id_str)
-                if not nabh_info and t_id_str:
-                    try:
-                        nabh_info = nabh_map.get(str(int(t_id_str)))
-                    except Exception:
-                        nabh_info = None
-
-                nabh_code = str(nabh_info.get('nabh_code', '')).strip() if nabh_info else ""
-                nabh_rate = nabh_info.get('nabh_rate') if nabh_info else None
-                non_nabh_rate = nabh_info.get('non_nabh_rate') if nabh_info else None
-
                 if btn_upper == "LAB01":
-                    # LAB01: No nabh_code, price from SH_Rate
+                    # LAB01: No NABH collection check, no nabh_code, price from SH_Rate.
+                    # Exclude tests where SH_Rate is null or 0.
+                    sh_rate = test.get('SH_Rate')
+                    if not is_valid_rate(sh_rate):
+                        continue
                     nabh_code = ""
-                    price = test.get('SH_Rate', '0')
+                    price = str(sh_rate).strip()
 
                 elif btn_upper == "LAB02":
                     # LAB02: NABH rate & NABH code
+                    nabh_info = nabh_map.get(t_id_str)
+                    if not nabh_info and t_id_str:
+                        try:
+                            nabh_info = nabh_map.get(str(int(t_id_str)))
+                        except Exception:
+                            nabh_info = None
                     if not nabh_info:
                         continue
-                    if nabh_rate is not None and str(nabh_rate).strip() != "" and str(nabh_rate).strip().lower() != "none":
-                        price = str(nabh_rate).strip()
-                    else:
-                        price = "0"
+                    nabh_rate = nabh_info.get('nabh_rate')
+                    if not is_valid_rate(nabh_rate):
+                        continue
+                    nabh_code = str(nabh_info.get('nabh_code', '')).strip()
+                    price = str(nabh_rate).strip()
 
                 elif btn_upper == "LAB03":
                     # LAB03: Non-NABH rate & NABH code
+                    nabh_info = nabh_map.get(t_id_str)
+                    if not nabh_info and t_id_str:
+                        try:
+                            nabh_info = nabh_map.get(str(int(t_id_str)))
+                        except Exception:
+                            nabh_info = None
                     if not nabh_info:
                         continue
-                    if non_nabh_rate is not None and str(non_nabh_rate).strip() != "" and str(non_nabh_rate).strip().lower() != "none":
-                        price = str(non_nabh_rate).strip()
-                    else:
-                        price = "0"
+                    non_nabh_rate = nabh_info.get('non_nabh_rate')
+                    if not is_valid_rate(non_nabh_rate):
+                        continue
+                    nabh_code = str(nabh_info.get('nabh_code', '')).strip()
+                    price = str(non_nabh_rate).strip()
 
                 else:
-                    # Fallback for any other LAB category
-                    price = test.get('SH_Rate', '0')
+                    # Fallback for any other LAB category using SH_Rate
+                    sh_rate = test.get('SH_Rate')
+                    if not is_valid_rate(sh_rate):
+                        continue
+                    nabh_code = ""
+                    price = str(sh_rate).strip()
 
-                if price is None or str(price).strip().lower() == 'none' or str(price).strip() == '':
-                    price = "0"
+                if not is_valid_rate(price):
+                    continue
 
                 formatted_items.append({
                     "itemName": test.get('test_name', ''),
                     "price": str(price),
-                    "rate": str(price),
                     "test_id": t_id,
                     "nabh_code": nabh_code,
-                    "nabh_rate": nabh_rate,
-                    "non_nabh_rate": non_nabh_rate,
-                    "no_nabh_rate": non_nabh_rate,
                     "shortcut": (test.get('shortcut') or "").strip(),
                 })
 
@@ -1291,6 +1411,18 @@ def invest_billing_create(request):
         data = {k: v for k, v in request.data.items()
                 if not k.startswith('auth-')}
 
+        # ── Resolve doctor ID if name passed ───────────────────
+        if data.get("doctor"):
+            g_client = None
+            try:
+                g_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+                data["doctor"] = resolve_doctor_id_backend(data["doctor"], g_client['Global'])
+            except Exception as err:
+                print("Error resolving doctor in invest_billing_create:", err)
+            finally:
+                if g_client:
+                    g_client.close()
+
         # ── Normalize item field ───────────────────────────────
         def normalize_item(item):
             if isinstance(item, list):
@@ -1312,7 +1444,30 @@ def invest_billing_create(request):
             return []
 
         if "item" in data:
-            data["item"] = normalize_item(data["item"])
+            raw_items = normalize_item(data["item"])
+            cleaned_items = []
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                # Remove rate, nabh_rate, non_nabh_rate, no_nabh_rate
+                for r_key in ["rate", "nabh_rate", "non_nabh_rate", "no_nabh_rate"]:
+                    it.pop(r_key, None)
+                
+                it_name = str(it.get("itemName") or "").strip().upper()
+                it_btn = str(it.get("billTypeNo") or "").strip().upper()
+                is_syg = (it_btn == "SYG01" or it_name == "SYRINGE")
+                
+                if is_syg:
+                    it["billTypeNo"] = "SYG01"
+                    it["status"] = "Printed"
+                    it.pop("test_id", None)
+                    if not it.get("item_id"):
+                        it["item_id"] = 1
+                else:
+                    if it.get("status") == "Printed" or not it.get("status"):
+                        it["status"] = "Result Pending"
+                cleaned_items.append(it)
+            data["item"] = cleaned_items
 
         # ── Server-side validation for Age and Age Type ──
         age_val = str(data.get("age", "")).strip()
@@ -1334,7 +1489,7 @@ def invest_billing_create(request):
         est_doc = None
         if est_bill_no:
             est_doc = mongo_db['hospital_estimatebilling'].find_one({"EstBillNo": est_bill_no})
-            mongo_db['hospital_estimatebilling'].update_one(
+            mongo_db['hospital_estimatebilling'].update_many(
                 {"EstBillNo": est_bill_no, "is_active": True},
                 {"$set": {
                     "is_active": False,
@@ -1345,10 +1500,13 @@ def invest_billing_create(request):
 
         data.pop("EstBillDate", None)
 
-        # Retain reference to original EstBillNo
+        # Retain reference to original EstBillNo (EstBillNo is enough, do not store fromEstBillNo)
         if est_bill_no:
-            data["fromEstBillNo"] = est_bill_no
             data["EstBillNo"] = est_bill_no
+
+        data.pop("fromEstBillNo", None)
+        data.pop("status", None)
+        data.pop("wardName", None)
 
         if est_doc:
             if est_doc.get("is_ward_request") or data.get("is_ward_request"):
@@ -1356,12 +1514,8 @@ def invest_billing_create(request):
                 data["ward_request_type"] = est_doc.get("ward_request_type") or data.get("ward_request_type") or "LAB"
             if not data.get("roomNo") and est_doc.get("roomNo"):
                 data["roomNo"] = est_doc.get("roomNo")
-            if not data.get("wardName") and est_doc.get("wardName"):
-                data["wardName"] = est_doc.get("wardName")
             if not data.get("ipNumber") and est_doc.get("ipNumber"):
                 data["ipNumber"] = est_doc.get("ipNumber")
-            if not data.get("status") and est_doc.get("status"):
-                data["status"] = est_doc.get("status")
 
         bill_type = data.get("bill_type")
         if not bill_type:
@@ -1398,9 +1552,10 @@ def invest_billing_create(request):
                     {"error": "editRemarks is required when editing a bill."},
                     status=drf_status.HTTP_400_BAD_REQUEST
                 )
-            # ── Check payment method: Cash requires approval, Credit does not ──
+            # ── Check payment method: Credit auto-approves, Cash requires approval ──
             pm = str(data.get("paymentMethod") or existing_record.get("paymentMethod") or "").strip().lower()
-            is_cash = (pm == "cash")
+            is_credit = (pm == "credit")
+            now = timezone.now()
 
             # ── Build history snapshot with old & new values of changed fields ─────
             fields_to_ignore = {"_id", "history", "investBillNo", "lastmodified_by",
@@ -1420,26 +1575,29 @@ def invest_billing_create(request):
 
             history_edit = {
                 "action": "edit",
-                "modified_date": timezone.now(),
+                "modified_date": now,
                 "modified_by": current_user,
                 "editRemarks": edit_remarks,
                 "changes": changed_fields,
-                "is_approved": not is_cash,
+                "is_approved": is_credit,
                 "paymentMethod": data.get("paymentMethod") or existing_record.get("paymentMethod") or "",
+                **({"approved_by": current_user, "approved_date": now} if is_credit else {}),
             }
 
             data["lastmodified_by"] = current_user
-            data["lastmodified_date"] = timezone.now()
-            data["editRemarks"] = edit_remarks
-            if is_cash:
+            data["lastmodified_date"] = now
+            data.pop("editRemarks", None)
+            data.pop("deleteRemarks", None)
+            if is_credit:
+                data["is_approved"] = True
+                data["approved_by"] = current_user
+                data["approved_date"] = now
+            else:
                 data["is_approved"] = False
                 data["approved_by"] = None
                 data["approved_date"] = None
-            else:
-                data["is_approved"] = True
-                data["approved_by"] = current_user
-                data["approved_date"] = timezone.now()
             data.pop("investBillNo", None)
+            data.pop("investBillDate", None)
 
             invest_collection.update_one(
                 {"_id": existing_record["_id"]},
@@ -1478,6 +1636,8 @@ def invest_billing_create(request):
         invest_bill_no = f"{prefix}{next_number:06d}"
 
         # Stamp fields
+        data.pop("editRemarks", None)
+        data.pop("deleteRemarks", None)
         data["investBillNo"] = invest_bill_no
         data["created_by"] = current_user
         data["branch_code"] = branch_code
@@ -1519,6 +1679,53 @@ def invest_billing_create(request):
 
 
 
+def _get_report_mongo_client():
+    """Return a process-wide pooled MongoClient (created lazily after fork)."""
+    global _REPORT_MONGO_CLIENT
+    if _REPORT_MONGO_CLIENT is None:
+        with _REPORT_MONGO_LOCK:
+            if _REPORT_MONGO_CLIENT is None:
+                _REPORT_MONGO_CLIENT = MongoClient(
+                    os.getenv('GLOBAL_DB_HOST'),
+                    maxPoolSize=50,
+                    connect=False,
+                )
+    return _REPORT_MONGO_CLIENT
+
+
+def _ensure_report_indexes(client):
+    """Create the indexes the report needs, once per process, off the request path."""
+    global _REPORT_INDEXES_STARTED
+    if _REPORT_INDEXES_STARTED:
+        return
+    with _REPORT_MONGO_LOCK:
+        if _REPORT_INDEXES_STARTED:
+            return
+        _REPORT_INDEXES_STARTED = True
+
+    specs = [
+        ('HMS', 'hospital_investbilling',
+         [("hospital_code", 1), ("branch_code", 1), ("outlet_code", 1), ("investBillDate", -1)],
+         'rpt_scope_billdate'),
+        ('HMS', 'hospital_investbilling', [("investBillDate", -1)], 'rpt_billdate'),
+        ('HMS', 'hospital_investbilling', [("investBillNo", 1)], 'rpt_investbillno'),
+        ('HMS', 'hospital_investrefund', [("investBillNo", 1), ("is_active", 1)], 'rpt_refund_billno_active'),
+        ('HMS', 'hospital_patient', [("uhid", 1)], 'rpt_patient_uhid'),
+        ('HMS', 'hospital_billtype', [("bill_type", 1)], 'rpt_billtype'),
+        ('Global', 'backend_diagnostics_profile', [("employeeId", 1)], 'rpt_profile_empid'),
+    ]
+
+    def _build():
+        for db_name, coll_name, keys, name in specs:
+            try:
+                client[db_name][coll_name].create_index(keys, name=name, background=True)
+            except Exception as ix_err:
+                # An equivalent index under another name already exists, etc. — safe to ignore.
+                print(f"Report index skipped for {db_name}.{coll_name}: {ix_err}")
+
+    threading.Thread(target=_build, daemon=True).start()
+
+
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
 def billing_report_view(request):
@@ -1541,7 +1748,9 @@ def billing_report_view(request):
         outlet_code   = request.data.get('auth-outlet-code',   'system')
         hospital_code = request.data.get('auth-hospital-code', 'system')
 
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+        client = _get_report_mongo_client()
+        _ensure_report_indexes(client)
+
         db = client['HMS']
         global_db = client['Global']
 
@@ -1549,7 +1758,7 @@ def billing_report_view(request):
         bill_type_collection     = db['hospital_billtype']
         patient_collection       = db['hospital_patient']
         refund_collection        = db['hospital_investrefund']
-        diagnostics_profile_coll = global_db['backend_diagnostics_profile']  # ← new
+        diagnostics_profile_coll = global_db['backend_diagnostics_profile']
 
         # ── Base Query ─────────────────────────────────────────
         query = {}
@@ -1566,8 +1775,6 @@ def billing_report_view(request):
             query["branch_code"] = branch_code
         if outlet_code:
             query["outlet_code"] = outlet_code
-
-        print("BILLING QUERY:", query)
 
         # ── Date filter (IST-aware) ────────────────────────────
         start_date = (request.GET.get('start_date') or request.GET.get('fromDate') or '').strip()
@@ -1590,10 +1797,22 @@ def billing_report_view(request):
         # ── Bill type filter ───────────────────────────────────
         bill_type_param = request.GET.get('billType')
         if bill_type_param:
-            try:
-                query["bill_type"] = int(bill_type_param)
-            except:
-                query["bill_type"] = bill_type_param
+            bts = [b.strip() for b in str(bill_type_param).split(",") if b.strip()]
+            if len(bts) == 1:
+                try:
+                    int_val = int(bts[0])
+                    query["bill_type"] = {"$in": [int_val, str(int_val)]}
+                except (ValueError, TypeError):
+                    query["bill_type"] = bts[0]
+            elif len(bts) > 1:
+                val_list = []
+                for b in bts:
+                    try:
+                        int_v = int(b)
+                        val_list.extend([int_v, str(int_v)])
+                    except (ValueError, TypeError):
+                        val_list.append(b)
+                query["bill_type"] = {"$in": val_list}
 
         bill_type_no_param = request.GET.get('billTypeNo')
         if bill_type_no_param:
@@ -1630,12 +1849,12 @@ def billing_report_view(request):
             ]
 
         # ── Fetch billing data ─────────────────────────────────
-        data = list(collection.find(query))
+        data = list(collection.find(query).batch_size(1000))
 
         # ── Batch Refund Cache ─────────────────────────────────
-        invest_bill_nos = [
+        invest_bill_nos = list({
             doc.get("investBillNo") for doc in data if doc.get("investBillNo")
-        ]
+        })
 
         refunded_test_ids = {}
         refund_details = {}
@@ -1647,8 +1866,8 @@ def billing_report_view(request):
                     "is_active": True
                 },
                 {"_id": 0, "investBillNo": 1, "item": 1,
-         "refundBillNo": 1, "refundBillDate": 1, "refundRemarks": 1,
-         "is_approved": 1, "approved_by": 1, "approved_date": 1}
+                 "refundBillNo": 1, "refundBillDate": 1, "refundRemarks": 1,
+                 "is_approved": 1, "approved_by": 1, "approved_date": 1}
             )
 
             for rdoc in refund_docs:
@@ -1658,13 +1877,17 @@ def billing_report_view(request):
                 if isinstance(items, str):
                     try:
                         items = json.loads(items)
-                    except:
+                    except Exception:
                         items = []
+                if not isinstance(items, list):
+                    items = []
 
                 if bill_no not in refunded_test_ids:
                     refunded_test_ids[bill_no] = set()
 
                 for it in items:
+                    if not isinstance(it, dict):
+                        continue
                     tid = it.get("item_id") or it.get("test_id")
                     if tid is not None:
                         try:
@@ -1672,10 +1895,9 @@ def billing_report_view(request):
                         except (ValueError, TypeError):
                             refunded_test_ids[bill_no].add(tid)
 
-                            # ← NEW: collect full refund doc per bill
-                    if bill_no not in refund_details:
-                        refund_details[bill_no] = []
-                    refund_details[bill_no].append({
+                # One entry per refund document (previously duplicated per item)
+                if items:
+                    refund_details.setdefault(bill_no, []).append({
                         "refundBillNo":   rdoc.get("refundBillNo", ""),
                         "refundBillDate": rdoc.get("refundBillDate", ""),
                         "refundRemarks":  rdoc.get("refundRemarks", ""),
@@ -1713,7 +1935,7 @@ def billing_report_view(request):
             if bt:
                 try:
                     bill_type_ids.add(int(bt))
-                except:
+                except Exception:
                     pass
 
         bill_type_cache = {}
@@ -1723,45 +1945,38 @@ def billing_report_view(request):
                 {"_id": 0, "bill_type": 1, "bill_name": 1, "billTypeNo": 1}
             )
             for bt in bt_docs:
-                bill_type_cache[int(bt["bill_type"])] = {
-                    "bill_name":  bt.get("bill_name",  ""),
-                    "billTypeNo": bt.get("billTypeNo", "")
-                }
+                try:
+                    bill_type_cache[int(bt["bill_type"])] = {
+                        "bill_name":  bt.get("bill_name",  ""),
+                        "billTypeNo": bt.get("billTypeNo", "")
+                    }
+                except Exception:
+                    pass
 
-        # ── Batch Doctor / ReferredBy / Approver Cache ────────────────────
-        # Collect all employee IDs that are NOT "SELF"
-        doctor_ids      = set()
-        referred_by_ids = set()
-        approved_by_ids = set()
-
+        # ── Batch Doctor / ReferredBy / Approver Cache ─────────
+        all_profile_ids = set()
         for doc in data:
             doc_val = doc.get("doctor", "")
             ref_val = doc.get("referredBy", "")
             app_val = doc.get("approved_by")
 
-            if doc_val and doc_val.upper() != "SELF":
-                doctor_ids.add(str(doc_val))
-
-            if ref_val and ref_val.upper() != "SELF":
-                referred_by_ids.add(str(ref_val))
-
+            if doc_val and str(doc_val).upper() != "SELF":
+                all_profile_ids.add(str(doc_val))
+            if ref_val and str(ref_val).upper() != "SELF":
+                all_profile_ids.add(str(ref_val))
             if app_val:
-                approved_by_ids.add(str(app_val).strip())
+                all_profile_ids.add(str(app_val).strip())
 
-        # One query covers all sets — union of all IDs needed
-        all_profile_ids = doctor_ids | referred_by_ids | approved_by_ids
         diagnostics_profile_cache = {}   # employeeId → full name string
-
         if all_profile_ids:
             profile_docs = diagnostics_profile_coll.find(
                 {"employeeId": {"$in": list(all_profile_ids)}},
                 {"_id": 0, "employeeId": 1, "employeeName": 1}
             )
             for p in profile_docs:
-                emp_id   = str(p.get("employeeId", ""))
-                emp_name = p.get("employeeName", "")
+                emp_id = str(p.get("employeeId", ""))
                 if emp_id:
-                    diagnostics_profile_cache[emp_id] = emp_name
+                    diagnostics_profile_cache[emp_id] = p.get("employeeName", "")
 
         # ── Enrich & Filter Data ───────────────────────────────
         result = []
@@ -1769,7 +1984,7 @@ def billing_report_view(request):
         for doc in data:
 
             # Patient — use patient_cache if uhid exists, else fall back to doc fields
-            uhid = doc.get("uhid", "").strip()
+            uhid = str(doc.get("uhid", "") or "").strip()
             if uhid:
                 patient = patient_cache.get(uhid, {})
                 doc["salutation"] = patient.get("salutation", "")
@@ -1777,37 +1992,36 @@ def billing_report_view(request):
                 doc["lastName"]   = patient.get("lastName",   "")
                 doc["gender"]     = patient.get("gender",     "")
             else:
-                # Manual entry — fields already stored directly on the billing doc
                 doc["salutation"] = doc.get("salutation", "")
                 doc["firstName"]  = doc.get("firstName",  "")
                 doc["lastName"]   = doc.get("lastName",   "")
                 doc["gender"]     = doc.get("gender",     "")
 
-            # Age / room — always from the billing doc (not patient_cache)
-            doc["age"]      = doc.get("age",    "")
+            # Age / room — always from the billing doc
+            doc["age"]      = doc.get("age",      "")
             doc["age_type"] = doc.get("age_type", "")
             doc["roomNo"]   = doc.get("roomNo",   "")
 
             # Bill type
             try:
                 bt_key = int(doc.get("bill_type", 0))
-            except:
+            except Exception:
                 bt_key = 0
 
             bt_info = bill_type_cache.get(bt_key, {})
             doc["bill_name"]  = bt_info.get("bill_name",  "")
             doc["billTypeNo"] = bt_info.get("billTypeNo", "")
 
-            # ── Doctor name ────────────────────────────────────
+            # Doctor name
             doc_val = doc.get("doctor", "")
-            if doc_val and doc_val.upper() == "SELF":
+            if doc_val and str(doc_val).upper() == "SELF":
                 doc["doctorName"] = "SELF"
             else:
                 doc["doctorName"] = diagnostics_profile_cache.get(str(doc_val), str(doc_val) if doc_val else "")
 
-            # ── ReferredBy name ────────────────────────────────
+            # ReferredBy name
             ref_val = doc.get("referredBy", "")
-            if ref_val and ref_val.upper() == "SELF":
+            if ref_val and str(ref_val).upper() == "SELF":
                 doc["referredByName"] = "SELF"
             else:
                 doc["referredByName"] = diagnostics_profile_cache.get(str(ref_val), "")
@@ -1817,10 +2031,10 @@ def billing_report_view(request):
             if isinstance(items, str):
                 try:
                     items = json.loads(items)
-                except:
+                except Exception:
                     items = []
 
-            # ── Exclude already-refunded items ─────────────────
+            # Exclude already-refunded items
             bill_no          = doc.get("investBillNo", "")
             already_refunded = refunded_test_ids.get(bill_no, set())
             doc["original_items"] = items
@@ -1839,10 +2053,10 @@ def billing_report_view(request):
                 doc["item"] = filtered_items
 
                 # Recalculate total, discount, and finalPrice for remaining items
-                new_total = sum(float(it.get("price", 0) or 0) * int(it.get("quantity", 1) or 1) for it in filtered_items)
+                new_total  = sum(float(it.get("price", 0) or 0) * int(it.get("quantity", 1) or 1) for it in filtered_items)
                 orig_total = float(doc.get("total", 0) or 0)
-                orig_disc = float(doc.get("discount", 0) or 0)
-                disc_pct = float(doc.get("discountPercent", 0) or 0)
+                orig_disc  = float(doc.get("discount", 0) or 0)
+                disc_pct   = float(doc.get("discountPercent", 0) or 0)
                 orig_final = float(doc.get("finalPrice", 0) or 0)
 
                 doc["original_total"] = orig_total
@@ -1871,26 +2085,36 @@ def billing_report_view(request):
             else:
                 doc["item"] = items
 
-            # Check if deleted
+            # Check if deleted or delete initiated
             doc["is_delete_requested"] = bool(doc.get("is_delete_requested", False))
             is_deleted = (doc.get("is_active") is False) or (bool(doc.get("is_delete_requested")) and bool(doc.get("is_approved")))
+            is_delete_initiated = bool(doc["is_delete_requested"]) and not is_deleted and not bool(doc.get("is_approved"))
             if is_deleted:
                 doc["is_deleted"] = True
                 doc["paymentStatus"] = "Deleted"
                 doc["is_delete_requested"] = False
+            elif is_delete_initiated:
+                doc["paymentStatus"] = "Delete Initiated"
 
-            # Check if all items refunded (Sales Returned)
+            # Check refund status (Sales Refund Initiated vs Partially Refunded vs Sales Refunded)
             bill_refunds_check = refund_details.get(bill_no, [])
-            if not doc["item"] and (items or bill_refunds_check):
+            is_fully_refunded = (not doc["item"]) and bool(items or bill_refunds_check)
+            if is_fully_refunded:
                 doc["is_fully_refunded"] = True
-                if not is_deleted:
-                    doc["paymentStatus"] = "Sales Returned"
 
-            # ← NEW: attach refund details to the bill
+            if not is_deleted and not is_delete_initiated and bill_refunds_check:
+                has_pending_refund = any(not bool(r.get("is_approved", False)) for r in bill_refunds_check)
+                if has_pending_refund:
+                    doc["paymentStatus"] = "Sales Refund Initiated"
+                elif is_fully_refunded:
+                    doc["paymentStatus"] = "Sales Refunded"
+                else:
+                    doc["paymentStatus"] = "Partially Refunded"
+
             doc["refunds"] = bill_refunds_check
 
             # Approved By Name
-            app_val = str(doc.get("approved_by")or "").strip()
+            app_val = str(doc.get("approved_by") or "").strip()
             if app_val:
                 doc["approved_by_name"] = diagnostics_profile_cache.get(app_val, app_val)
                 doc["approvedByName"] = doc["approved_by_name"]
@@ -1901,24 +2125,22 @@ def billing_report_view(request):
             # Ensure latest editRemarks is populated on doc
             if not doc.get("editRemarks") and isinstance(doc.get("history"), list) and doc["history"]:
                 for h in reversed(doc["history"]):
-                    if h.get("editRemarks"):
+                    if isinstance(h, dict) and h.get("editRemarks"):
                         doc["editRemarks"] = h["editRemarks"]
                         break
 
             result.append(serialize_doc(doc))
 
-        client.close()
-
-        result.sort(key=lambda x: x.get("investBillDate", ""), reverse=True)
+        result.sort(key=lambda x: x.get("investBillDate", "") or "", reverse=True)
 
         return JsonResponse(result, safe=False)
 
     except Exception as e:
+        traceback.print_exc()
         return JsonResponse(
             {"error": "Failed to generate billing report", "details": str(e)},
             status=500
         )
-
 
 
 @api_view(['PATCH'])
@@ -1941,69 +2163,84 @@ def delete_bill_view(request):
         now = timezone.now()
 
         # Cash requires approval in Dept BUD Report; Credit is directly deleted with audit.
-        # Neither stores is_approved: True by default.
         existing_bill = db['hospital_investbilling'].find_one(
             {"$or": [{"investBillNo": investBillNo}, {"EstBillNo": investBillNo}], "is_active": True}
         )
+        if existing_bill and existing_bill.get("is_delete_requested"):
+            return JsonResponse({'error': 'Delete request is already pending approval'}, status=400)
+
+        is_invest_bill = existing_bill is not None
         if not existing_bill:
             existing_bill = db['hospital_estimatebilling'].find_one(
                 {"EstBillNo": investBillNo, "is_active": True}
             )
 
-        pm = str((existing_bill.get('paymentMethod') if existing_bill else None) or request.data.get('paymentMethod', '')).strip().lower()
-        is_cash = (pm == 'cash')
+        pm = str((existing_bill.get("paymentMethod") if existing_bill else None) or request.data.get("paymentMethod") or "").strip().lower()
+        is_credit = (pm == "credit")
+        bill_pm = (existing_bill.get("paymentMethod") if existing_bill else "") or request.data.get('paymentMethod', '') or ""
 
-        if is_cash:
-            # Cash bill: requires approval in Dept BUD Report
-            update_data = {
-                "is_delete_requested": True,
-                "deletedBy":           employeeId,
-                "deletedAt":           now,
-                "deleteRemarks":       delete_remarks,
-                "is_approved":         False,
-                "approved_by":         None,
-                "approved_date":       None,
-            }
-        else:
-            # Credit bill: directly store is_approved: True and is_active: False
+        if is_credit:
             update_data = {
                 "is_active":           False,
-                "is_delete_requested": True,
+                "paymentStatus":       "Deleted",
                 "deletedBy":           employeeId,
                 "deletedAt":           now,
-                "deleteRemarks":       delete_remarks,
                 "is_approved":         True,
                 "approved_by":         employeeId,
                 "approved_date":       now,
             }
-
-        delete_history_entry = {
-            "action": "delete",
-            "modified_date": now,
-            "modified_by": employeeId,
-            "editRemarks": delete_remarks,
-            "deleteRemarks": delete_remarks,
-            "is_approved": not is_cash,
-            "approved_by": employeeId if not is_cash else None,
-            "approved_date": now if not is_cash else None,
-            "paymentMethod": (existing_bill.get("paymentMethod") if existing_bill else "") or request.data.get('paymentMethod', '') or "",
-            "changes": {
-                "Status": {
-                    "old": "Active",
-                    "new": "Deleted" if not is_cash else "Delete Requested",
-                },
-                "Delete Reason": {
-                    "old": "—",
-                    "new": delete_remarks,
-                },
+            delete_history_entry = {
+                "action": "delete",
+                "modified_date": now,
+                "modified_by": employeeId,
+                "deleteRemarks": delete_remarks,
+                "is_approved": True,
+                "approved_by": employeeId,
+                "approved_date": now,
+                "paymentMethod": bill_pm,
+                "changes": {
+                    "Status": {
+                        "old": "Active",
+                        "new": "Deleted",
+                    },
+                    "Delete Reason": {
+                        "old": "—",
+                        "new": delete_remarks,
+                    },
+                }
             }
-        }
+        else:
+            update_data = {
+                "is_delete_requested": True,
+                "deletedBy":           employeeId,
+                "deletedAt":           now,
+                "is_approved":         False,
+                "approved_by":         None,
+                "approved_date":       None,
+            }
+            delete_history_entry = {
+                "action": "delete",
+                "modified_date": now,
+                "modified_by": employeeId,
+                "deleteRemarks": delete_remarks,
+                "is_approved": False,
+                "paymentMethod": bill_pm,
+                "changes": {
+                    "Status": {
+                        "old": "Active",
+                        "new": "Delete Requested",
+                    },
+                    "Delete Reason": {
+                        "old": "—",
+                        "new": delete_remarks,
+                    },
+                }
+            }
 
         result = db['hospital_investbilling'].update_one(
             {
                 "$or": [{"investBillNo": investBillNo}, {"EstBillNo": investBillNo}],
                 "is_active": True,
-                "is_delete_requested": {"$ne": True},
             },
             {
                 "$set": update_data,
@@ -2012,7 +2249,6 @@ def delete_bill_view(request):
         )
 
         if result.matched_count == 0:
-            # Estimate bills have no approval flow in the audit report -> keep old behaviour
             result = db['hospital_estimatebilling'].update_one(
                 {"EstBillNo": investBillNo, "is_active": True},
                 {"$set": {
@@ -2024,9 +2260,22 @@ def delete_bill_view(request):
             )
 
         if result.matched_count == 0:
-            return JsonResponse({'error': 'Bill not found or delete already requested'}, status=404)
+            return JsonResponse({'error': 'Bill not found or already deleted'}, status=404)
 
-        return JsonResponse({'message': 'Delete request submitted for approval'}, status=200)
+        if is_invest_bill and not is_credit:
+            return JsonResponse({
+                'message': 'Delete request submitted for approval',
+                'is_delete_requested': True,
+                'is_approved': False,
+                'paymentStatus': 'Delete Initiated',
+            }, status=200)
+
+        return JsonResponse({
+            'message': 'Bill deleted successfully',
+            'is_delete_requested': False,
+            'is_approved': True,
+            'paymentStatus': 'Deleted',
+        }, status=200)
 
     except Exception as e:
         return JsonResponse({'error': 'Failed to delete bill', 'details': str(e)}, status=500)
@@ -2389,11 +2638,16 @@ def dept_budr_view(request):
                     hist.append(synthetic_del_entry)
                 doc["history"] = hist
 
-            # Ensure latest editRemarks is populated on doc
+            # Ensure latest editRemarks / deleteRemarks are populated on response doc from history
             if not doc.get("editRemarks") and isinstance(doc.get("history"), list) and doc["history"]:
                 for h in reversed(doc["history"]):
                     if h.get("editRemarks"):
                         doc["editRemarks"] = h["editRemarks"]
+                        break
+            if not doc.get("deleteRemarks") and isinstance(doc.get("history"), list) and doc["history"]:
+                for h in reversed(doc["history"]):
+                    if h.get("deleteRemarks"):
+                        doc["deleteRemarks"] = h["deleteRemarks"]
                         break
 
             result.append(serialize_doc(doc))
@@ -2476,6 +2730,7 @@ def dept_budr_approve_view(request):
                 q,
                 {"$set": {
                     "is_active":     False,      # <-- only here when approved!
+                    "paymentStatus": "Deleted",
                     "is_approved":   True,
                     "approved_by":   user_id,
                     "approved_date": now,
@@ -2569,6 +2824,18 @@ def invest_refund_create(request):
 
         data = {k: v for k, v in request.data.items()
                 if not k.startswith('auth-')}
+
+        # ── Resolve doctor ID if name passed ───────────────────
+        if data.get("doctor"):
+            g_client = None
+            try:
+                g_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+                data["doctor"] = resolve_doctor_id_backend(data["doctor"], g_client['Global'])
+            except Exception as err:
+                print("Error resolving doctor in invest_billing_create:", err)
+            finally:
+                if g_client:
+                    g_client.close()
 
         # ── Validate required fields ────────────────────────────────────────
         required = ['investBillNo', 'uhid', 'bill_type', 'item', 'refund_finalPrice']

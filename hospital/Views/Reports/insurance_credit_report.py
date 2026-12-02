@@ -158,9 +158,20 @@ def insurance_credit_report_view(request):
         admissions_by_uhid = {}
         active_adm_by_uhid = {}
         try:
-            adm_cur = hms_db['hospital_admission'].find(
-                {"is_cancelled": {"$ne": True}}
-            )
+            adm_q = {
+                "is_cancelled": {"$ne": True},
+                "$or": [
+                    {"is_admitted": True, "is_discharged": {"$ne": True}},
+                    {"admissionDateTime": {"$gte": dt_start, "$lte": dt_end}}
+                ]
+            }
+            adm_proj = {
+                "uhid": 1, "ipNumber": 1, "is_admitted": 1, "is_discharged": 1,
+                "roomShitingDetails": 1, "room_details": 1, "admittingDoctor": 1,
+                "insurance_company": 1, "company_code": 1, "customer_type": 1,
+                "admissionDateTime": 1, "packageName": 1, "reasonForAdmission": 1, "_id": 0
+            }
+            adm_cur = hms_db['hospital_admission'].find(adm_q, adm_proj)
             for adm in adm_cur:
                 uhid = str(adm.get('uhid') or '').strip()
                 ip_no = str(adm.get('ipNumber') or '').strip()
@@ -228,7 +239,18 @@ def insurance_credit_report_view(request):
         # Grouped by uhid and by ipNumber
         investigations_by_uhid = {}
         try:
-            inv_cur = hms_db['hospital_investbilling'].find({})
+            inv_q = {
+                "$or": [
+                    {"investBillDate": {"$gte": dt_start, "$lte": dt_end}},
+                    {"created_date": {"$gte": dt_start, "$lte": dt_end}}
+                ]
+            }
+            inv_proj = {
+                "uhid": 1, "ipNumber": 1, "investBillNo": 1, "finalPrice": 1, "total": 1,
+                "paymentMethod": 1, "paymentStatus": 1, "investBillDate": 1, "created_date": 1,
+                "item": 1, "_id": 0
+            }
+            inv_cur = hms_db['hospital_investbilling'].find(inv_q, inv_proj)
             for inv in inv_cur:
                 uhid = str(inv.get('uhid') or '').strip()
                 if not uhid:
@@ -289,12 +311,23 @@ def insurance_credit_report_view(request):
 
         # From hospital_billing:
         billing_query = {
-            "$or": [
-                {"payment_method": {"$in": ["Insurance Credit", "Pay Later", "Credit", "Insurance"]}},
-                {"payment_status": "Pending"}
+            "$and": [
+                {"$or": [
+                    {"payment_method": {"$in": ["Insurance Credit", "Pay Later", "Credit", "Insurance"]}},
+                    {"payment_status": "Pending"}
+                ]},
+                {"$or": [
+                    {"billed_date": {"$gte": dt_start, "$lte": dt_end}},
+                    {"created_date": {"$gte": dt_start, "$lte": dt_end}}
+                ]}
             ]
         }
-        credit_bills_cursor = hms_db['hospital_billing'].find(billing_query)
+        bill_proj = {
+            "patient_id": 1, "uhid": 1, "bill_no": 1, "billNo": 1, "total_amount": 1,
+            "net_amount": 1, "paid_amount": 1, "payment_method": 1, "payment_status": 1,
+            "billed_date": 1, "created_date": 1, "_id": 0
+        }
+        credit_bills_cursor = hms_db['hospital_billing'].find(billing_query, bill_proj)
         bills_by_uhid = {}
         for b in credit_bills_cursor:
             pid = str(b.get('patient_id') or '').strip()
@@ -329,7 +362,13 @@ def insurance_credit_report_view(request):
                 {"id": {"$in": [int(x) for x in target_uhids if x.isdigit()]}}
             ]
         }
-        patients_cur = hms_db['hospital_patient'].find(p_query)
+        pat_proj = {
+            "uhid": 1, "id": 1, "salutation": 1, "firstName": 1, "first_name": 1,
+            "lastName": 1, "last_name": 1, "age": 1, "gender": 1,
+            "mobilePhone": 1, "mobile_phone": 1, "emergency_contact": 1,
+            "customer_type": 1, "company_code": 1, "company_name": 1, "_id": 0
+        }
+        patients_cur = hms_db['hospital_patient'].find(p_query, pat_proj)
         for p in patients_cur:
             u = str(p.get('uhid') or '').strip()
             pk = str(p.get('id') or '').strip()

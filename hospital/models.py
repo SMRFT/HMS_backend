@@ -1098,6 +1098,7 @@ class Admission(AuditModel):
  
     # ── Ward / admission status ───────────────────────────────────────────────
     ward_status         = models.CharField(max_length=50, blank=True, null=True)
+    ward_status_history = MongoJSONField(default=list, blank=True, null=True)
  
     # ── Core boolean flags ────────────────────────────────────────────────────
     is_discharged       = models.BooleanField(default=False)

@@ -173,6 +173,7 @@ urlpatterns = [
     # GRN URLs
     path('grn-receive/', inventory.grn_receive_view, name='grn_receive'),
     re_path(r'^_b_a_c_k_e_n_d/HMS/grn-receive/?$', inventory.grn_receive_view, name='grn_receive_prefix'),
+    path('check-grn-invoice/', inventory.check_grn_invoice, name='check_grn_invoice'),
     path('grn/', inventory.grn_view, name='grn_list'),
     re_path(r'^grn/(?P<pk>.+)/$', inventory.grn_view, name='grn_detail'),
     path("pharmacy_stock_history/", inventory.pharmacy_stock_history, name="pharmacy_stock_history"),
@@ -394,6 +395,7 @@ urlpatterns = [
     re_path(r'^preliminary-approve-summary/(?P<ip_no>.+)/$', summary.preliminary_approve_summary, name='preliminary_approve_summary'),
     re_path(r'^approve-summary/(?P<ip_no>.+)/$', summary.approve_summary, name='approve_summary'),
     re_path(r'^delete-summary/(?P<ip_no>.+)/$', summary.delete_summary, name='delete_summary'),
+    re_path(r'^revert-summary/(?P<ip_no>.+)/$', summary.revert_summary, name='revert_summary'),
     re_path(r'^get-editsummary/(?P<ip_no>.+)/$', summary.get_editsummary, name='get_editsummary'),
     re_path(r'^update-summary/(?P<ip_no>.+)/$', summary.update_summary_fields, name='update_summary_fields'),
     re_path(r'^patient-investigations/(?P<ip_no>[\w%/-]+)/$', summary.get_patient_investigations, name='get_patient_investigations'),
@@ -516,6 +518,7 @@ urlpatterns = [
 
     # Dedicated Specialized Insurance Reports APIs
     path('report-patient-wise-pharmacy-ip-bill/', insurance_dedicated_apis.patient_wise_pharmacy_ip_bill_api, name='report_patient_wise_pharmacy_ip_bill'),
+    path('report-patient-wise-pharmacy-ip-bill-old/', insurance_dedicated_apis.patient_wise_pharmacy_ip_bill_old_api, name='report_patient_wise_pharmacy_ip_bill_old'),
     path('report-lab-abstract/', insurance_dedicated_apis.lab_abstract_api, name='report_lab_abstract'),
     path('report-occupancy-company-wise/', insurance_dedicated_apis.occupancy_company_wise_api, name='report_occupancy_company_wise'),
     path('report-insurance-bills-status/', insurance_dedicated_apis.insurance_bills_status_api, name='report_insurance_bills_status'),
@@ -524,6 +527,7 @@ urlpatterns = [
     path('report-insurance-discharge-bill-all/', insurance_dedicated_apis.insurance_discharge_bill_all_api, name='report_insurance_discharge_bill_all'),
     path('report-prescription-details/', insurance_dedicated_apis.prescription_details_api, name='report_prescription_details'),
     path('report-medicine-abstract/', insurance_dedicated_apis.medicine_abstract_api, name='report_medicine_abstract'),
+    path('report-medicine-abstract-old/', insurance_dedicated_apis.medicine_abstract_old_api, name='report_medicine_abstract_old'),
     path('get-ip-numbers-by-uhid/', insurance_dedicated_apis.get_ip_numbers_by_uhid_api, name='get_ip_numbers_by_uhid'),
 
     path('DrugPurchaseReportsDashboard/', drug_purchase_reports.drug_purchase_reports_dashboard_view, name='drug_purchase_reports_dashboard'),
