@@ -3543,6 +3543,33 @@ def sales_tax_register(request):
                 for pb in PharmacyBilling.objects.filter(bill_no__in=l_pharm_nos[i:i + 200]):
                     ledger_pb_map[str(pb.bill_no)] = pb
 
+            missing_l_nos = [bn for bn in l_pharm_nos if bn not in ledger_pb_map]
+            if missing_l_nos:
+                try:
+                    from django.conf import settings as _dj_settings
+                    from pymongo import MongoClient as _MongoClient
+                    _mc = _MongoClient(_dj_settings.DATABASES['default']['CLIENT']['host'])
+                    _mdb = _mc[_dj_settings.DATABASES['default']['NAME']]
+                    class _RawPB:
+                        def __init__(self, doc):
+                            self.bill_no = doc.get('bill_no') or doc.get('billed_bill_no') or doc.get('converted_bill_no')
+                            self.medicine_particulars = doc.get('medicine_particulars') or []
+                    for i in range(0, len(missing_l_nos), 200):
+                        chunk = missing_l_nos[i:i + 200]
+                        for doc in _mdb['hospital_pharmacybilling'].find({
+                            '$or': [
+                                {'bill_no': {'$in': chunk}},
+                                {'billed_bill_no': {'$in': chunk}},
+                                {'converted_bill_no': {'$in': chunk}},
+                            ]
+                        }):
+                            rpb = _RawPB(doc)
+                            for k_bn in (doc.get('bill_no'), doc.get('billed_bill_no'), doc.get('converted_bill_no')):
+                                if k_bn and str(k_bn) in chunk:
+                                    ledger_pb_map[str(k_bn)] = rpb
+                except Exception:
+                    pass
+
             l_ret_nos = list({str(lb.get("bill_no")) for lb in ledger_return_rows if lb.get("bill_no")})
             for i in range(0, len(l_ret_nos), 200):
                 chunk = l_ret_nos[i:i + 200]
@@ -3582,15 +3609,42 @@ def sales_tax_register(request):
 
         rate_map = {}
         item_rate_map = {}
+        stock_price_map = {}
+        item_price_map = {}
         if item_ids:
             for s in PharmacyStock.objects.filter(item_id__in=item_ids):
                 cg = _to_float(s.CGST_Percentage)
                 sg = _to_float(s.SGST_Percentage)
+                unit_p = _to_float(getattr(s, "mrp", 0)) or _to_float(getattr(s, "Selling_Price", 0))
                 key = (str(s.item_id), str(s.batch_number or ""))
                 if key not in rate_map:
                     rate_map[key] = (cg, sg)
                 if str(s.item_id) not in item_rate_map and (cg > 0 or sg > 0):
                     item_rate_map[str(s.item_id)] = (cg, sg)
+                if key not in stock_price_map and unit_p > 0:
+                    stock_price_map[key] = unit_p
+                if str(s.item_id) not in item_price_map and unit_p > 0:
+                    item_price_map[str(s.item_id)] = unit_p
+
+        def _resolve_line_amount(med):
+            tot_val = _to_float(med.get("total"))
+            if tot_val > 0:
+                return tot_val
+            calc_val = _to_float(med.get("calculated_price"))
+            disc_val = _to_float(med.get("discount_amount"))
+            if calc_val > 0:
+                return max(0.0, calc_val - disc_val)
+            price_val = _to_float(med.get("price"))
+            if price_val > 0:
+                return max(0.0, price_val - disc_val)
+            qty = _to_float(med.get("dispatched_qty") or med.get("qty") or 0)
+            if qty > 0:
+                iid_str = str(med.get("item_id"))
+                batch_str = str(med.get("batch_number") or "")
+                unit_p = _to_float(med.get("mrp")) or stock_price_map.get((iid_str, batch_str)) or item_price_map.get(iid_str, 0.0)
+                if unit_p > 0:
+                    return max(0.0, qty * unit_p - disc_val)
+            return 0.0
 
         item_name_map = {i.item_id: i.item_name for i in PharmacyItem.objects.filter(item_id__in=item_ids)} if item_ids else {}
 
@@ -3657,18 +3711,7 @@ def sales_tax_register(request):
 
             bill_items = []
             for med in bill_meds:
-                tot_val = _to_float(med.get("total"))
-                calc_val = _to_float(med.get("calculated_price"))
-                disc_val = _to_float(med.get("discount_amount"))
-                price_val = _to_float(med.get("price"))
-                if tot_val > 0:
-                    amount = tot_val
-                elif calc_val > 0:
-                    amount = max(0.0, calc_val - disc_val)
-                elif price_val > 0:
-                    amount = max(0.0, price_val - disc_val)
-                else:
-                    amount = 0.0
+                amount = _resolve_line_amount(med)
                 if amount <= 0:
                     continue
                 bill_items.append((med, amount))
@@ -3757,11 +3800,7 @@ def sales_tax_register(request):
                 ]
                 raw_items = []
                 for med in pb_meds:
-                    tot_val = _to_float(med.get("total"))
-                    calc_val = _to_float(med.get("calculated_price"))
-                    disc_val = _to_float(med.get("discount_amount"))
-                    price_val = _to_float(med.get("price"))
-                    amt = tot_val if tot_val > 0 else (max(0.0, calc_val - disc_val) if calc_val > 0 else max(0.0, price_val - disc_val))
+                    amt = _resolve_line_amount(med)
                     if amt > 0:
                         raw_items.append((med, amt))
 
