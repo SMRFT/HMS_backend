@@ -2739,36 +2739,74 @@ def get_mainblock_pendingbills(request):
         # - Received Bills: allow all counter payments (Cash, Multiple Payment, Card, UPI, etc.)
         # =========================================================
         cash_variants = ["Cash", "cash", "CASH", "PAY CASH", "pay cash", "Pay Cash"]
+        credit_variants = [
+            "Credit", "credit", "CREDIT",
+            "Insurance", "insurance", "INSURANCE",
+            "Insurance Credit", "insurance credit", "INSURANCE CREDIT",
+            "pay later", "Pay Later", "PAY LATER",
+            "Corporate", "corporate", "CORPORATE"
+        ]
         pending_cash_filter = {
-            "$or": [
-                {"payment_method": {"$in": cash_variants}},
-                {"paymentMethod": {"$in": cash_variants}},
-                {"payment_details.method": {"$in": cash_variants}},
-                {"payment_details.payment_mode": {"$in": cash_variants}},
+            "$and": [
+                {
+                    "$or": [
+                        {"payment_method": {"$in": cash_variants}},
+                        {"paymentMethod": {"$in": cash_variants}},
+                        {"payment_mode": {"$in": cash_variants}},
+                        {"payment_details.method": {"$in": cash_variants}},
+                        {"payment_details.payment_mode": {"$in": cash_variants}},
+                    ]
+                },
+                {"payment_method": {"$nin": credit_variants}},
+                {"paymentMethod": {"$nin": credit_variants}},
+                {"payment_mode": {"$nin": credit_variants}},
+                {"payment_details.method": {"$nin": credit_variants}},
+                {"payment_details.payment_mode": {"$nin": credit_variants}},
             ]
         }
 
         received_payment_filter = {
-            "$or": [
-                {"payment_method": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
-                {"paymentMethod": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
-                {"payment_details.method": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
-                {"payment_details.breakdown.method": {"$in": cash_variants}},
-                {"shiftno": {"$ne": None}},
-                {"CashierID": {"$ne": None}},
+            "$and": [
+                {
+                    "$or": [
+                        {"payment_method": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
+                        {"paymentMethod": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
+                        {"payment_mode": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
+                        {"payment_details.method": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
+                        {"payment_details.payment_mode": {"$in": ["Cash", "cash", "CASH", "Multiple Payment", "multiple payment", "Multiple payment", "Card", "card", "UPI", "upi", "Cheque", "cheque"]}},
+                        {"payment_details.breakdown.method": {"$in": cash_variants}},
+                        {"shiftno": {"$ne": None}},
+                        {"CashierID": {"$ne": None}},
+                    ]
+                },
+                {"payment_method": {"$nin": credit_variants}},
+                {"paymentMethod": {"$nin": credit_variants}},
+                {"payment_mode": {"$nin": credit_variants}},
+                {"payment_details.method": {"$nin": credit_variants}},
+                {"payment_details.payment_mode": {"$nin": credit_variants}},
             ]
         }
 
         def is_allowed_bill_doc(doc):
             if not isinstance(doc, dict):
                 return False
+            # Explicitly reject any Credit or Insurance payment methods across all counter tabs
+            for fld in ("payment_method", "paymentMethod", "payment_mode"):
+                val = str(doc.get(fld) or "").strip().lower()
+                if val in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
+                    return False
+            pd = doc.get("payment_details")
+            if isinstance(pd, dict):
+                for fld in ("method", "payment_mode"):
+                    val = str(pd.get(fld) or "").strip().lower()
+                    if val in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
+                        return False
             if is_received_req:
                 return True
-            for fld in ("payment_method", "paymentMethod"):
+            for fld in ("payment_method", "paymentMethod", "payment_mode"):
                 val = doc.get(fld)
                 if isinstance(val, str) and val.strip().lower() in ["cash", "pay cash"]:
                     return True
-            pd = doc.get("payment_details")
             if isinstance(pd, dict):
                 for fld in ("method", "payment_mode"):
                     val = pd.get(fld)
@@ -2862,10 +2900,21 @@ def get_mainblock_pendingbills(request):
         discharge_query = build_module_query("status", status_dis, "bill_date")
         if not is_received_req:
             discharge_cash_or_zero = {
-                "$or": [
-                    pending_cash_filter,
-                    {"net_amount": {"$in": [0, 0.0, "0", "0.00", Decimal128("0.00")]}},
-                    {"total_amount": {"$in": [0, 0.0, "0", "0.00", Decimal128("0.00")]}},
+                "$and": [
+                    {"payment_method": {"$nin": credit_variants}},
+                    {"paymentMethod": {"$nin": credit_variants}},
+                    {"payment_mode": {"$nin": credit_variants}},
+                    {
+                        "$or": [
+                            pending_cash_filter,
+                            {"net_amount": {"$in": [0, 0.0, "0", "0.00", Decimal128("0.00"), Decimal128("0")]}},
+                            {"total_amount": {"$in": [0, 0.0, "0", "0.00", Decimal128("0.00"), Decimal128("0")]}},
+                            {"payment_method": None},
+                            {"payment_method": {"$exists": False}},
+                            {"payment_mode": None},
+                            {"payment_mode": {"$exists": False}},
+                        ]
+                    }
                 ]
             }
             discharge_conds = [c for c in discharge_query.get("$and", []) if c != pending_cash_filter]
@@ -3049,8 +3098,16 @@ def get_mainblock_pendingbills(request):
             )
 
             doc_display = _get_doctor_display(bill.get("doctor_id") or bill.get("doctor_name") or bill.get("doctor"))
-            raw_pm = bill.get("payment_method") or (bill.get("payment_details", {}).get("method") if isinstance(bill.get("payment_details"), dict) else None)
-            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else ("Cash" if is_received_req else "-")
+            raw_pm = (
+                bill.get("payment_mode")
+                or bill.get("payment_method")
+                or bill.get("paymentMethod")
+                or (bill.get("payment_details", {}).get("method") if isinstance(bill.get("payment_details"), dict) else None)
+                or (bill.get("payment_details", {}).get("payment_mode") if isinstance(bill.get("payment_details"), dict) else None)
+            )
+            if str(raw_pm).strip().lower() in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
+                continue
+            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else ("Cash" if is_received_req else "Cash")
             total_fee = convert_decimal(bill.get("total_fees") or bill.get("consulting_fee") or 0)
 
             # ✅ Zero-bill check: When 0 bills arise in cash counter, check customer_type in hospital_patient.
@@ -3090,6 +3147,7 @@ def get_mainblock_pendingbills(request):
                 "status": bill.get("payment_status"),
                 "doctor": doc_display,
                 "doctor_name": doc_display,
+                "payment_mode": pay_method,
                 "payment_method": pay_method,
                 "customer_type": p_cust_type,
                 "is_mhc": is_mhc_bill,
@@ -3133,8 +3191,16 @@ def get_mainblock_pendingbills(request):
             )
 
             doc_display = _get_doctor_display(inv.get("doctor") or inv.get("doctor_name") or inv.get("referedDoctor") or inv.get("prescribedBy"))
-            raw_pm = inv.get("payment_method") or inv.get("paymentMethod") or (inv.get("payment_details", {}).get("method") if isinstance(inv.get("payment_details"), dict) else None)
-            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else ("Cash" if is_received_req else "-")
+            raw_pm = (
+                inv.get("payment_mode")
+                or inv.get("payment_method")
+                or inv.get("paymentMethod")
+                or (inv.get("payment_details", {}).get("method") if isinstance(inv.get("payment_details"), dict) else None)
+                or (inv.get("payment_details", {}).get("payment_mode") if isinstance(inv.get("payment_details"), dict) else None)
+            )
+            if str(raw_pm).strip().lower() in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
+                continue
+            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else ("Cash" if is_received_req else "Cash")
             total_amt = convert_decimal(inv.get("finalPrice") or inv.get("totalAmount") or 0)
 
             final_uhid = resolved_uhid or (f"P-{inv.get('patient_id')}" if inv.get('patient_id') else "-")
@@ -3154,6 +3220,7 @@ def get_mainblock_pendingbills(request):
                 "status": inv.get("paymentStatus"),
                 "doctor": doc_display,
                 "doctor_name": doc_display,
+                "payment_mode": pay_method,
                 "payment_method": pay_method,
                 "date": (inv.get("paid_date") if is_received_req else None) or inv.get("investBillDate") or inv.get("created_date"),
                 "billed_date": inv.get("investBillDate") or inv.get("created_date"),
@@ -3164,15 +3231,28 @@ def get_mainblock_pendingbills(request):
             })
 
         # =========================================================
-        # ✅ 3. DISCHARGE BILLING (payment_method: 'Cash' alone)
+        # ✅ 3. DISCHARGE BILLING (payment_method: 'Cash' alone & 0 Amount Allowed)
         # =========================================================
         for dis in discharge_docs:
             total_amt = convert_decimal(dis.get("net_amount") if dis.get("net_amount") is not None else (dis.get("total_amount") or 0))
             is_zero_amt_dis = (total_amt == 0)
 
-            # Allow 0 amount bills also for payment, otherwise enforce cash payment filter
-            if not is_zero_amt_dis and not is_allowed_bill_doc(dis):
+            # Explicit check: If payment_method is Credit or Insurance, reject it
+            raw_pm = (
+                dis.get("payment_mode")
+                or dis.get("payment_method")
+                or dis.get("paymentMethod")
+                or (dis.get("payment_details", {}).get("method") if isinstance(dis.get("payment_details"), dict) else None)
+                or (dis.get("payment_details", {}).get("payment_mode") if isinstance(dis.get("payment_details"), dict) else None)
+            )
+            if str(raw_pm).strip().lower() in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
                 continue
+
+            # Allow 0 amount discharge bills to be payable! If non-zero, check cash filter
+            if not is_zero_amt_dis and not is_allowed_bill_doc(dis):
+                if raw_pm is not None and str(raw_pm).strip() not in ["", "None", "null", "-"]:
+                    continue
+
             if not is_discharge_allowed and allowed_bill_type_ids:
                 continue
 
@@ -3203,8 +3283,8 @@ def get_mainblock_pendingbills(request):
             resolved_uhid = (patient.get("uhid") if patient else None) or dis.get("uhid")
             resolved_patient_name = format_patient_name(patient) or dis.get("patient_name") or dis.get("patient")
             doc_display = _get_doctor_display(dis.get("doctor_name") or dis.get("doctor") or dis.get("admittingDoctor") or dis.get("consultingDoctor"))
-            raw_pm = dis.get("payment_method") or (dis.get("payment_details", {}).get("method") if isinstance(dis.get("payment_details"), dict) else None)
-            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else ("Cash" if (is_received_req or is_zero_amt_dis) else "-")
+            
+            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else "Cash"
 
             is_dis_refund = total_amt < 0
             bt_display_name = "DISCHARGE (REFUND)" if is_dis_refund else "DISCHARGE"
@@ -3226,6 +3306,7 @@ def get_mainblock_pendingbills(request):
                 "status": dis.get("status"),
                 "doctor": doc_display,
                 "doctor_name": doc_display,
+                "payment_mode": pay_method,
                 "payment_method": pay_method,
                 "is_refund": is_dis_refund,
                 "refund_amount": abs(total_amt) if is_dis_refund else 0,
@@ -3274,6 +3355,7 @@ def get_mainblock_pendingbills(request):
             "message": str(e)
 
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 
 
 
