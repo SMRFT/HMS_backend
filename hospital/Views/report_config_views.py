@@ -94,6 +94,38 @@ def serialize_doc(doc):
             else:
                 pages.append(drug_date_card)
 
+    elif str(group_name).strip().lower() in ['front office reports', 'front office'] or str(group_id).strip() == '4':
+        fo_extra_pages = [
+            {
+                'page_id': 411,
+                'name': 'Daily Investigation Count',
+                'route': '/DailyInvestigationCount',
+                'icon': 'Activity',
+                'description': 'Date-wise Lab, Radiology & Diagnostics test counts with Cash & Credit totals.',
+                'permissions': {'Daily Investigation Count': 'HMS-RPT-DAILY-INVESTIGATION'}
+            },
+            {
+                'page_id': 412,
+                'name': 'Cash & Credit Records',
+                'route': '/CashAndCreditRecords',
+                'icon': 'Wallet',
+                'description': 'Bill-wise Cash vs. Credit (Card, UPI, Insurance) records across OP, Investigations & Pharmacy.',
+                'permissions': {'Cash & Credit Records': 'HMS-RPT-CASH-CREDIT-RECORDS'}
+            },
+            {
+                'page_id': 413,
+                'name': 'OP Pharmacy Bills',
+                'route': '/OPPharmacyBills',
+                'icon': 'Pill',
+                'description': 'Complete OP Pharmacy billing register with payment mode, discount, GST & net sales.',
+                'permissions': {'OP Pharmacy Bills': 'HMS-RPT-OP-PHARMACY-BILLS'}
+            },
+        ]
+        existing_routes = {p.get('route') for p in pages}
+        for ep in fo_extra_pages:
+            if ep['route'] not in existing_routes:
+                pages.append(ep)
+
     elif str(group_name).strip().lower() in ['master accounts', 'master accounts reports'] or str(group_id).strip() == '7':
         if not any(p.get('route') == '/MasterDoctorRevenueReport' for p in pages):
             doc_rev_card = {

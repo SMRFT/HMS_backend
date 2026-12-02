@@ -1195,6 +1195,14 @@ class StoresPurchaseReturnSerializer(serializers.ModelSerializer):
                     representation['items'] = []
         elif val is None:
             representation['items'] = []
+
+        status_upper = str(representation.get('status') or '').upper()
+        is_approved = bool(getattr(instance, 'is_approved', False) or status_upper in ('APPROVED', 'COMPLETED'))
+        representation['is_approved'] = is_approved
+
+        employee_map = self.context.get('employee_map') or {}
+        approved_by = getattr(instance, 'approved_by', None)
+        representation['approved_by_name'] = employee_map.get(str(approved_by), approved_by) if approved_by else None
         return representation
 
 

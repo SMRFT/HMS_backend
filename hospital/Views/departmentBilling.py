@@ -1552,9 +1552,10 @@ def invest_billing_create(request):
                     {"error": "editRemarks is required when editing a bill."},
                     status=drf_status.HTTP_400_BAD_REQUEST
                 )
-            # ── Check payment method: Cash requires approval, Credit does not ──
+            # ── Check payment method: Credit auto-approves, Cash requires approval ──
             pm = str(data.get("paymentMethod") or existing_record.get("paymentMethod") or "").strip().lower()
-            is_cash = (pm == "cash")
+            is_credit = (pm == "credit")
+            now = timezone.now()
 
             # ── Build history snapshot with old & new values of changed fields ─────
             fields_to_ignore = {"_id", "history", "investBillNo", "lastmodified_by",
@@ -1574,20 +1575,27 @@ def invest_billing_create(request):
 
             history_edit = {
                 "action": "edit",
-                "modified_date": timezone.now(),
+                "modified_date": now,
                 "modified_by": current_user,
                 "editRemarks": edit_remarks,
                 "changes": changed_fields,
-                "is_approved": not is_cash,
+                "is_approved": is_credit,
                 "paymentMethod": data.get("paymentMethod") or existing_record.get("paymentMethod") or "",
+                **({"approved_by": current_user, "approved_date": now} if is_credit else {}),
             }
 
             data["lastmodified_by"] = current_user
-            data["lastmodified_date"] = timezone.now()
-            data["editRemarks"] = edit_remarks
-            data["is_approved"] = True
-            data["approved_by"] = current_user
-            data["approved_date"] = timezone.now()
+            data["lastmodified_date"] = now
+            data.pop("editRemarks", None)
+            data.pop("deleteRemarks", None)
+            if is_credit:
+                data["is_approved"] = True
+                data["approved_by"] = current_user
+                data["approved_date"] = now
+            else:
+                data["is_approved"] = False
+                data["approved_by"] = None
+                data["approved_date"] = None
             data.pop("investBillNo", None)
             data.pop("investBillDate", None)
 
@@ -1628,6 +1636,8 @@ def invest_billing_create(request):
         invest_bill_no = f"{prefix}{next_number:06d}"
 
         # Stamp fields
+        data.pop("editRemarks", None)
+        data.pop("deleteRemarks", None)
         data["investBillNo"] = invest_bill_no
         data["created_by"] = current_user
         data["branch_code"] = branch_code
@@ -2075,20 +2085,31 @@ def billing_report_view(request):
             else:
                 doc["item"] = items
 
-            # Check if deleted
+            # Check if deleted or delete initiated
             doc["is_delete_requested"] = bool(doc.get("is_delete_requested", False))
             is_deleted = (doc.get("is_active") is False) or (bool(doc.get("is_delete_requested")) and bool(doc.get("is_approved")))
+            is_delete_initiated = bool(doc["is_delete_requested"]) and not is_deleted and not bool(doc.get("is_approved"))
             if is_deleted:
                 doc["is_deleted"] = True
                 doc["paymentStatus"] = "Deleted"
                 doc["is_delete_requested"] = False
+            elif is_delete_initiated:
+                doc["paymentStatus"] = "Delete Initiated"
 
-            # Check if all items refunded (Sales Returned)
+            # Check refund status (Sales Refund Initiated vs Partially Refunded vs Sales Refunded)
             bill_refunds_check = refund_details.get(bill_no, [])
-            if not doc["item"] and (items or bill_refunds_check):
+            is_fully_refunded = (not doc["item"]) and bool(items or bill_refunds_check)
+            if is_fully_refunded:
                 doc["is_fully_refunded"] = True
-                if not is_deleted:
-                    doc["paymentStatus"] = "Sales Returned"
+
+            if not is_deleted and not is_delete_initiated and bill_refunds_check:
+                has_pending_refund = any(not bool(r.get("is_approved", False)) for r in bill_refunds_check)
+                if has_pending_refund:
+                    doc["paymentStatus"] = "Sales Refund Initiated"
+                elif is_fully_refunded:
+                    doc["paymentStatus"] = "Sales Refunded"
+                else:
+                    doc["paymentStatus"] = "Partially Refunded"
 
             doc["refunds"] = bill_refunds_check
 
@@ -2142,47 +2163,79 @@ def delete_bill_view(request):
         now = timezone.now()
 
         # Cash requires approval in Dept BUD Report; Credit is directly deleted with audit.
-        # Neither stores is_approved: True by default.
         existing_bill = db['hospital_investbilling'].find_one(
             {"$or": [{"investBillNo": investBillNo}, {"EstBillNo": investBillNo}], "is_active": True}
         )
+        if existing_bill and existing_bill.get("is_delete_requested"):
+            return JsonResponse({'error': 'Delete request is already pending approval'}, status=400)
+
+        is_invest_bill = existing_bill is not None
         if not existing_bill:
             existing_bill = db['hospital_estimatebilling'].find_one(
                 {"EstBillNo": investBillNo, "is_active": True}
             )
 
-        update_data = {
-            "is_active":           False,
-            "paymentStatus":       "Deleted",
-            "deletedBy":           employeeId,
-            "deletedAt":           now,
-            "deleteRemarks":       delete_remarks,
-            "is_approved":         True,
-            "approved_by":         employeeId,
-            "approved_date":       now,
-        }
+        pm = str((existing_bill.get("paymentMethod") if existing_bill else None) or request.data.get("paymentMethod") or "").strip().lower()
+        is_credit = (pm == "credit")
+        bill_pm = (existing_bill.get("paymentMethod") if existing_bill else "") or request.data.get('paymentMethod', '') or ""
 
-        delete_history_entry = {
-            "action": "delete",
-            "modified_date": now,
-            "modified_by": employeeId,
-            "editRemarks": delete_remarks,
-            "deleteRemarks": delete_remarks,
-            "is_approved": True,
-            "approved_by": employeeId,
-            "approved_date": now,
-            "paymentMethod": (existing_bill.get("paymentMethod") if existing_bill else "") or request.data.get('paymentMethod', '') or "",
-            "changes": {
-                "Status": {
-                    "old": "Active",
-                    "new": "Deleted",
-                },
-                "Delete Reason": {
-                    "old": "—",
-                    "new": delete_remarks,
-                },
+        if is_credit:
+            update_data = {
+                "is_active":           False,
+                "paymentStatus":       "Deleted",
+                "deletedBy":           employeeId,
+                "deletedAt":           now,
+                "is_approved":         True,
+                "approved_by":         employeeId,
+                "approved_date":       now,
             }
-        }
+            delete_history_entry = {
+                "action": "delete",
+                "modified_date": now,
+                "modified_by": employeeId,
+                "deleteRemarks": delete_remarks,
+                "is_approved": True,
+                "approved_by": employeeId,
+                "approved_date": now,
+                "paymentMethod": bill_pm,
+                "changes": {
+                    "Status": {
+                        "old": "Active",
+                        "new": "Deleted",
+                    },
+                    "Delete Reason": {
+                        "old": "—",
+                        "new": delete_remarks,
+                    },
+                }
+            }
+        else:
+            update_data = {
+                "is_delete_requested": True,
+                "deletedBy":           employeeId,
+                "deletedAt":           now,
+                "is_approved":         False,
+                "approved_by":         None,
+                "approved_date":       None,
+            }
+            delete_history_entry = {
+                "action": "delete",
+                "modified_date": now,
+                "modified_by": employeeId,
+                "deleteRemarks": delete_remarks,
+                "is_approved": False,
+                "paymentMethod": bill_pm,
+                "changes": {
+                    "Status": {
+                        "old": "Active",
+                        "new": "Delete Requested",
+                    },
+                    "Delete Reason": {
+                        "old": "—",
+                        "new": delete_remarks,
+                    },
+                }
+            }
 
         result = db['hospital_investbilling'].update_one(
             {
@@ -2209,7 +2262,20 @@ def delete_bill_view(request):
         if result.matched_count == 0:
             return JsonResponse({'error': 'Bill not found or already deleted'}, status=404)
 
-        return JsonResponse({'message': 'Bill deleted successfully'}, status=200)
+        if is_invest_bill and not is_credit:
+            return JsonResponse({
+                'message': 'Delete request submitted for approval',
+                'is_delete_requested': True,
+                'is_approved': False,
+                'paymentStatus': 'Delete Initiated',
+            }, status=200)
+
+        return JsonResponse({
+            'message': 'Bill deleted successfully',
+            'is_delete_requested': False,
+            'is_approved': True,
+            'paymentStatus': 'Deleted',
+        }, status=200)
 
     except Exception as e:
         return JsonResponse({'error': 'Failed to delete bill', 'details': str(e)}, status=500)
@@ -2572,11 +2638,16 @@ def dept_budr_view(request):
                     hist.append(synthetic_del_entry)
                 doc["history"] = hist
 
-            # Ensure latest editRemarks is populated on doc
+            # Ensure latest editRemarks / deleteRemarks are populated on response doc from history
             if not doc.get("editRemarks") and isinstance(doc.get("history"), list) and doc["history"]:
                 for h in reversed(doc["history"]):
                     if h.get("editRemarks"):
                         doc["editRemarks"] = h["editRemarks"]
+                        break
+            if not doc.get("deleteRemarks") and isinstance(doc.get("history"), list) and doc["history"]:
+                for h in reversed(doc["history"]):
+                    if h.get("deleteRemarks"):
+                        doc["deleteRemarks"] = h["deleteRemarks"]
                         break
 
             result.append(serialize_doc(doc))
@@ -2659,6 +2730,7 @@ def dept_budr_approve_view(request):
                 q,
                 {"$set": {
                     "is_active":     False,      # <-- only here when approved!
+                    "paymentStatus": "Deleted",
                     "is_approved":   True,
                     "approved_by":   user_id,
                     "approved_date": now,

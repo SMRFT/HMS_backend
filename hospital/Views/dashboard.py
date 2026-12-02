@@ -61,7 +61,6 @@ def dashboard_stats(request):
             {"created_date": {"$gte": start_utc, "$lte": end_utc}},
             {"uhid": 1, "_id": 0}
         ))
-        new_patients = len(new_patient_docs)
         new_uhids = {str(p.get("uhid") or "").strip() for p in new_patient_docs if p.get("uhid")}
 
         op_bills = list(mongo_db["hospital_billing"].find(
@@ -73,8 +72,10 @@ def dashboard_stats(request):
             {"uhid": 1, "_id": 0}
         ))
         op_count = len(op_bills)
-        # Renewals = OP visits whose UHID was NOT registered fresh within this selected range
-        renewals = sum(1 for b in op_bills if str(b.get("uhid") or "").strip() not in new_uhids)
+        # New = OP visits whose UHID was registered fresh within this selected range
+        # Renewals = OP visits whose UHID was registered earlier
+        new_patients = sum(1 for b in op_bills if str(b.get("uhid") or "").strip() in new_uhids)
+        renewals = op_count - new_patients
 
         # Admissions: include all non-cancelled admissions (even same-day discharges)
         adm_docs = list(mongo_db["hospital_admission"].find(
@@ -136,7 +137,6 @@ def dashboard_stats(request):
                 {"created_date": {"$gte": d_start, "$lte": d_end}},
                 {"uhid": 1, "_id": 0}
             ))
-            c_new = len(d_new_docs)
             d_new_uhids = {str(p.get("uhid") or "").strip() for p in d_new_docs if p.get("uhid")}
 
             d_op_bills = list(mongo_db["hospital_billing"].find(
@@ -148,7 +148,8 @@ def dashboard_stats(request):
                 {"uhid": 1, "_id": 0}
             ))
             c_op = len(d_op_bills)
-            c_renew = sum(1 for b in d_op_bills if str(b.get("uhid") or "").strip() not in d_new_uhids)
+            c_new = sum(1 for b in d_op_bills if str(b.get("uhid") or "").strip() in d_new_uhids)
+            c_renew = c_op - c_new
 
             c_ip = mongo_db["hospital_admission"].count_documents({
                 "admissionDateTime": {"$gte": d_start, "$lte": d_end},
