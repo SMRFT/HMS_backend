@@ -37,19 +37,20 @@ def get_financial_year_string():
 def generate_custom_id(model_class, id_field_name, prefix, sequence_length):
     fy_str = get_financial_year_string()
     base_prefix = f"{prefix}{fy_str}"
+    exact_pattern = f"^{re.escape(base_prefix)}\\d{{{sequence_length}}}$"
     try:
         from ..dbcollection import hms_db
         col_name = model_class._meta.db_table
         col = hms_db[col_name]
         last_doc = col.find_one(
-            {id_field_name: {'$regex': f'^{base_prefix}'}},
+            {id_field_name: {'$regex': exact_pattern}},
             sort=[(id_field_name, -1)]
         )
         max_seq = 0
         if last_doc:
             val = str(last_doc.get(id_field_name, ''))
             rem = val[len(base_prefix):]
-            if rem.isdigit():
+            if rem.isdigit() and len(rem) == sequence_length:
                 max_seq = int(rem)
         new_sequence = max_seq + 1
         new_id = f"{base_prefix}{str(new_sequence).zfill(sequence_length)}"
@@ -58,16 +59,14 @@ def generate_custom_id(model_class, id_field_name, prefix, sequence_length):
             new_id = f"{base_prefix}{str(new_sequence).zfill(sequence_length)}"
         return new_id
     except Exception:
-        last_record = model_class.objects.filter(**{f"{id_field_name}__startswith": base_prefix}).order_by('-created_date').first()
-        if last_record:
-            last_id = getattr(last_record, id_field_name)
-            try:
-                last_sequence = int(last_id.replace(base_prefix, ''))
-                new_sequence = last_sequence + 1
-            except ValueError:
-                new_sequence = 1
-        else:
-            new_sequence = 1
+        last_records = model_class.objects.filter(**{f"{id_field_name}__startswith": base_prefix}).order_by('-created_date')
+        max_seq = 0
+        for rec in last_records:
+            last_id = str(getattr(rec, id_field_name, '') or '')
+            rem = last_id[len(base_prefix):]
+            if rem.isdigit() and len(rem) == sequence_length:
+                max_seq = max(max_seq, int(rem))
+        new_sequence = max_seq + 1
         return f"{base_prefix}{new_sequence:0{sequence_length}d}"
 
 def generate_custom_id_without_fy(model_class, id_field_name, prefix, sequence_length):
@@ -3067,7 +3066,8 @@ def stores_grn_supplier_report(request):
         to_date=to_date,
         vendor_id=vendor_id,
         search_query=search_query,
-        vendor_map=vendor_map
+        vendor_map=vendor_map,
+        department=department_filter
     )
 
     total_returns_count = 0
@@ -3311,7 +3311,8 @@ def stores_grn_date_report(request):
         to_date=to_date,
         vendor_id=vendor_id,
         search_query=search_query,
-        vendor_map=vendor_map
+        vendor_map=vendor_map,
+        department=department_filter
     )
 
     total_returns_count = 0
@@ -3708,6 +3709,46 @@ def _deduct_purchase_return_stock(items, employee_id):
                 item_master.save(update_fields=['total_quantity', 'approved_quantity', 'lastmodified_by'])
 
 
+def generate_department_return_id(dept_raw=None, grn_number=None):
+    fy_str = get_financial_year_string()
+    dept_code = "36"
+    src = str(dept_raw or '').strip()
+    if not src and grn_number and '/' in str(grn_number):
+        src = str(grn_number).split('/')[0].strip()
+    if src:
+        m_dept = re.search(r'(\d+)', src)
+        if m_dept:
+            dept_code = f"{int(m_dept.group(1)):02d}"
+
+    base_prefix = f"RTV-{dept_code}-{fy_str}-"
+    exact_pattern = f"^{re.escape(base_prefix)}(\\d{{5}})$"
+    try:
+        from ..dbcollection import hms_db
+        col = hms_db[StoresPurchaseReturn._meta.db_table]
+        max_seq = 0
+        for doc in col.find({'return_id': {'$regex': f'^{re.escape(base_prefix)}'}}, {'return_id': 1}):
+            val = str(doc.get('return_id') or '')
+            m = re.match(exact_pattern, val)
+            if m:
+                seq = int(m.group(1))
+                if seq > max_seq:
+                    max_seq = seq
+        new_sequence = max_seq + 1
+        new_id = f"{base_prefix}{new_sequence:05d}"
+        while col.find_one({'return_id': new_id}):
+            new_sequence += 1
+            new_id = f"{base_prefix}{new_sequence:05d}"
+        return new_id
+    except Exception:
+        last_records = StoresPurchaseReturn.objects.filter(return_id__startswith=base_prefix).order_by('-created_date')
+        max_seq = 0
+        for rec in last_records:
+            m = re.match(exact_pattern, str(getattr(rec, 'return_id', '') or ''))
+            if m:
+                max_seq = max(max_seq, int(m.group(1)))
+        return f"{base_prefix}{max_seq + 1:05d}"
+
+
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
 def stores_purchase_return_list_create(request):
@@ -3720,6 +3761,7 @@ def stores_purchase_return_list_create(request):
         from_date = request.query_params.get('from_date') or request.GET.get('from_date')
         to_date = request.query_params.get('to_date') or request.GET.get('to_date')
         vendor_id = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
+        department_filter = (request.query_params.get('department') or request.GET.get('department') or '').strip()
         status_filter = (request.query_params.get('status') or request.GET.get('status') or '').strip().upper()
         search_query = request.query_params.get('search') or request.GET.get('search') or ''
 
@@ -3738,26 +3780,72 @@ def stores_purchase_return_list_create(request):
             qs = qs.filter(
                 Q(return_id__icontains=search_query) |
                 Q(grn_number__icontains=search_query) |
+                Q(return_invoice_no__icontains=search_query) |
                 Q(vendor_name__icontains=search_query) |
                 Q(debit_note_no__icontains=search_query)
             )
 
         serializer = StoresPurchaseReturnSerializer(qs, many=True)
-        return_list = serializer.data
+        return_list = list(serializer.data)
 
-        total_return_value = sum(safe_float(r.get('total_return_amount')) for r in return_list)
+        # Enrich department / department_name from matching GRN and Department master
+        grn_nos = list({str(r.get('grn_number')).strip() for r in return_list if r.get('grn_number')})
+        grn_dept_map = {}
+        if grn_nos:
+            for g in storesGRN.objects.filter(grn_number__in=grn_nos):
+                grn_dept_map[str(g.grn_number)] = str(getattr(g, 'department', '') or '').strip()
+
+        dept_name_map = {}
+        for d in Department.objects.all():
+            d_code = str(getattr(d, 'department_code', '') or getattr(d, 'department_id', '') or '').strip()
+            d_name = str(getattr(d, 'department_name', '') or getattr(d, 'name', '') or '').strip()
+            if d_code and d_name:
+                dept_name_map[d_code.lower()] = d_name
+
+        dept_cands_lower = set()
+        if department_filter and department_filter.upper() != 'ALL':
+            dept_cands_lower = {str(c).strip().lower() for c in get_department_candidates(department_filter) if c}
+
+        enriched_list = []
+        for r in return_list:
+            dept_code = str(r.get('department') or '').strip()
+            if not dept_code and r.get('grn_number'):
+                dept_code = grn_dept_map.get(str(r.get('grn_number')).strip(), '')
+            if not dept_code and r.get('grn_number') and '/' in str(r.get('grn_number')):
+                dept_code = str(r.get('grn_number')).split('/')[0].strip()
+            dept_name = str(r.get('department_name') or '').strip() or dept_name_map.get(dept_code.lower(), '')
+            r['department'] = dept_code
+            r['department_name'] = dept_name
+
+            if dept_cands_lower:
+                if dept_code.lower() not in dept_cands_lower and dept_name.lower() not in dept_cands_lower:
+                    continue
+            enriched_list.append(r)
+
+        total_return_value = sum(safe_float(r.get('total_return_amount')) for r in enriched_list)
 
         return Response({
             "success": True,
-            "count": len(return_list),
+            "count": len(enriched_list),
             "total_return_value": round(total_return_value, 2),
-            "data": return_list
+            "data": enriched_list
         }, status=status.HTTP_200_OK)
 
     elif request.method == 'POST':
         data = request.data.copy()
+
+        # Resolve department from payload or linked GRN
+        grn_no = data.get('grn_number')
+        grn_obj = storesGRN.objects.filter(grn_number=grn_no, is_active__in=[True]).first() if grn_no else None
+        if not data.get('department') and grn_obj:
+            data['department'] = getattr(grn_obj, 'department', '') or ''
+        if not data.get('department_name') and data.get('department'):
+            d_obj = Department.objects.filter(department_code=str(data['department']).strip()).first()
+            if d_obj:
+                data['department_name'] = getattr(d_obj, 'department_name', '') or ''
+
         if not data.get('return_id'):
-            data['return_id'] = generate_custom_id(StoresPurchaseReturn, 'return_id', 'RTV', 5)
+            data['return_id'] = generate_department_return_id(data.get('department'), grn_no)
         if not data.get('debit_note_no'):
             data['debit_note_no'] = generate_custom_id(StoresPurchaseReturn, 'debit_note_no', 'DBN', 5)
 

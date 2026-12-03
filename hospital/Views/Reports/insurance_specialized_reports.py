@@ -158,7 +158,8 @@ def build_specialized_insurance_report(request, report_key):
             'EMPLOYEES STATE INSURANCE (ESI)': '100006',
             'CGHS CREDIT': '100066',
             'CGHS Credit': '100066',
-            'CGHS CASH': 'CGHS CASH',
+            'CGHS CASH': '100068',
+            'CGHS Cash': '100068',
             'CENTRAL GOVERNMENT HEALTH SCHEME (CGHS)': '100066',
             'TNCMCHIS': '100004',
             'CHIEF MINISTER COMPREHENSIVE HEALTH INSURANCE SCHEME': '100004',
@@ -248,7 +249,9 @@ def build_specialized_insurance_report(request, report_key):
         # ---------------------------------------------------------
         def resolve_company(c_name, c_code=None, adm=None, pat=None, claim=None):
             if c_name and c_name not in ['N', 'Y', 'None', '', 'PRIVATE / CASH', 'CASH / PRIVATE', 'PRIVATE', 'CASH']:
-                return company_map.get(str(c_name).strip(), c_name)
+                cn_str = str(c_name).strip()
+                mapped_code = name_to_code_map.get(cn_str.upper())
+                return company_map.get(cn_str) or (company_map.get(mapped_code) if mapped_code else None) or cn_str
             if adm:
                 ac = adm.get('insurance_company')
                 if ac and ac not in ['N', 'Y', 'None', '']:
