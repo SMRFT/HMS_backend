@@ -1875,6 +1875,10 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                     parsed = []
                 return _json.loads(_json.dumps(parsed, default=str))
 
+            def _is_auto_cleaned_room(room_no):
+                rn = str(room_no or "").strip().upper()
+                return rn == "DLS" or any(k in rn for k in ("CHEMO", "DAYCARE", "DIALYSIS"))
+
             # Update room_details (strictly as native array)
             room_details = parse_json_field(adm.room_details)
             updated_room_details = []
@@ -1883,7 +1887,9 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                     r_copy = dict(r)
                     if r_copy.get("is_roomActive"):
                         r_copy["is_roomActive"] = False
-                        r_copy["is_roomCleaned"] = False
+                        r_copy["is_roomCleaned"] = _is_auto_cleaned_room(
+                            r_copy.get("roomNo") or r_copy.get("roomNumber") or r_copy.get("room_number")
+                        )
                         r_copy["endDateTime"] = disch_iso
                     # Ensure no extra non-standard date variables exist
                     r_copy.pop("end_time", None)
@@ -1900,7 +1906,9 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                     s_copy = dict(s)
                     if s_copy.get("is_roomActive"):
                         s_copy["is_roomActive"] = False
-                        s_copy["is_roomCleaned"] = False
+                        s_copy["is_roomCleaned"] = _is_auto_cleaned_room(
+                            s_copy.get("newRoomNo") or s_copy.get("roomNo") or s_copy.get("room_number")
+                        )
                         s_copy["endDateTime"] = disch_iso
                     # Ensure no extra non-standard date variables exist
                     s_copy.pop("end_time", None)
