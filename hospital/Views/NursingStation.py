@@ -2109,13 +2109,22 @@ def get_medicine_ward_requests(request):
                 orig_qty = float(itm.get("requested_qty") if itm.get("requested_qty") is not None else (itm.get("quantity") or itm.get("qty") or 0))
                 is_billed_or_paid = (raw_st == "Billed" or doc.get("paymentStatus") == "Paid")
                 disp_qty = float(itm.get("dispatched_qty") if itm.get("dispatched_qty") is not None else (orig_qty if is_billed_or_paid else 0))
+                sub_qty = float(itm.get("substituted_qty") or 0)
+                del_qty = float(itm.get("deleted_qty") or 0)
                 item_disp_status = itm.get("dispatch_status") or (
-                    "dispatched" if (orig_qty > 0 and disp_qty >= orig_qty)
-                    else ("partial" if disp_qty > 0 else "pending")
+                    "deleted" if (orig_qty > 0 and orig_qty - del_qty <= 0)
+                    else (
+                        "substituted" if (orig_qty > 0 and orig_qty - sub_qty <= 0 and disp_qty <= 0 and del_qty <= 0)
+                        else (
+                            "dispatched" if (orig_qty > 0 and (orig_qty - del_qty) <= (disp_qty + sub_qty))
+                            else ("partial" if (disp_qty + sub_qty) > 0 else "pending")
+                        )
+                    )
                 )
 
                 medicines.append({
                     "item_id": itm.get("item_id") or itm.get("item_code", ""),
+                    "substitute_for": itm.get("substitute_for"),
                     "item_name": resolved_name,
                     "name": resolved_name,
                     "batch_number": itm.get("batch_number", ""),
@@ -2123,7 +2132,12 @@ def get_medicine_ward_requests(request):
                     "qty": orig_qty,
                     "requested_qty": orig_qty,
                     "dispatched_qty": disp_qty,
-                    "pending_qty": max(0.0, orig_qty - disp_qty),
+                    "substituted_qty": sub_qty,
+                    "deleted_qty": del_qty,
+                    "deleted_remarks": itm.get("deleted_remarks"),
+                    "deleted_by": itm.get("deleted_by"),
+                    "deleted_date": itm.get("deleted_date"),
+                    "pending_qty": max(0.0, orig_qty - del_qty - disp_qty - sub_qty),
                     "dispatch_status": item_disp_status,
                     "pharmacy_bills": itm.get("pharmacy_bills") or [],
                     "dosage": itm.get("dosage", ""),
@@ -2615,7 +2629,12 @@ def save_medicine_ward_request(request):
                 "requested_qty": orig_q,
                 "dispatch_status": "pending",
                 "dispatched_qty": None,
+                "substituted_qty": 0.0,
                 "pharmacy_bills": [],
+                "deleted_qty": 0.0,
+                "deleted_remarks": None,
+                "deleted_by": None,
+                "deleted_date": None,
                 "dosage": item.get("dosage", ""),
                 "noOfDays": item.get("noOfDays", ""),
                 "remark": item.get("remark", ""),
@@ -3043,25 +3062,18 @@ def remove_individual_medicine_from_ward_request(request):
         return Response({"success": False, "error": str(e)}, status=500)
 
 
-def apply_ward_request_dispatch_update(
-    ward_request_id,
-    *,
-    bill_no="",
-    items=None,
-    ward_request_status="",
-    changed_by="system",
-):
-    """
-    Reusable Python helper for updating hospital_wardrequest.
-    Can be called directly from other backend views (e.g. pharmacy.py)
-    or via the HTTP endpoint `update_ward_request_dispatch`.
+def _parse_ward_particulars(raw_particulars):
+    if isinstance(raw_particulars, str):
+        import json
+        try:
+            raw_particulars = json.loads(raw_particulars)
+        except Exception:
+            raw_particulars = []
+    return list(raw_particulars or [])
 
-    Returns (payload_dict, http_status_code).
-    """
+
+def _find_ward_request_doc(ward_request_id):
     from bson import ObjectId
-
-    if not ward_request_id:
-        return {"success": False, "error": "ward_request_id or request_no is required"}, 400
 
     queries = []
     if str(ward_request_id).isdigit():
@@ -3073,7 +3085,98 @@ def apply_ward_request_dispatch_update(
 
     query = {"$or": queries} if len(queries) > 1 else queries[0]
     collection = mongo_db["hospital_wardrequest"]
-    wr_doc = collection.find_one(query)
+    return collection, collection.find_one(query)
+
+
+def _recompute_item_and_request_status(particulars, current_wr_status="Processing"):
+    """
+    Validates and recomputes per-item `dispatch_status` and request-level rollup:
+      - requested_qty - deleted_qty < dispatched_qty + substituted_qty -> raises ValueError
+      - requested_qty - deleted_qty == 0 -> 'deleted'
+      - requested_qty - substituted_qty == 0 (del=0, disp=0) -> 'substituted'
+      - requested_qty - deleted_qty == dispatched_qty + substituted_qty -> 'dispatched'
+      - dispatched_qty + substituted_qty == 0 -> 'pending'
+      - requested_qty - deleted_qty > dispatched_qty + substituted_qty -> 'partial'
+    Returns (new_wr_status, new_is_dispatched, new_dispatch_status, new_is_active).
+    """
+    statuses = []
+    for itm in particulars:
+        if not isinstance(itm, dict):
+            continue
+        if itm.get("is_deleted") or itm.get("deleted_is"):
+            statuses.append("deleted")
+            continue
+
+        req_qty = float(
+            itm.get("requested_qty")
+            if itm.get("requested_qty") is not None
+            else (itm.get("qty") or itm.get("quantity") or 0)
+        )
+        del_qty = float(itm.get("deleted_qty") or 0)
+        disp_qty = float(itm.get("dispatched_qty") or 0)
+        sub_qty = float(itm.get("substituted_qty") or 0)
+
+        effective_req = round(req_qty - del_qty, 3)
+        fulfilled_qty = round(disp_qty + sub_qty, 3)
+
+        if effective_req < 0 or effective_req < fulfilled_qty:
+            raise ValueError(
+                f"Item {itm.get('item_id')}: requested_qty ({req_qty}) - deleted_qty ({del_qty}) "
+                f"cannot be less than dispatched_qty ({disp_qty}) + substituted_qty ({sub_qty})."
+            )
+
+        if effective_req == 0:
+            itm["dispatch_status"] = "deleted"
+        elif round(req_qty - sub_qty, 3) == 0 and del_qty == 0 and disp_qty == 0:
+            itm["dispatch_status"] = "substituted"
+        elif effective_req == fulfilled_qty:
+            itm["dispatch_status"] = "dispatched"
+        elif fulfilled_qty == 0:
+            itm["dispatch_status"] = "pending"
+        else:
+            itm["dispatch_status"] = "partial"
+
+        statuses.append(itm["dispatch_status"])
+
+    if not statuses:
+        return "Cancelled", False, "deleted", False
+
+    all_deleted = all(s == "deleted" for s in statuses)
+    if all_deleted:
+        return "Cancelled", False, "deleted", False
+
+    non_deleted = [s for s in statuses if s != "deleted"]
+    all_resolved = all(s in ("dispatched", "substituted") for s in non_deleted)
+    all_pending = all(s == "pending" for s in non_deleted)
+
+    if all_resolved:
+        return "Billed", True, "dispatched", True
+    if all_pending:
+        kept_status = "Pending" if str(current_wr_status).strip().lower() == "pending" else "Processing"
+        return kept_status, False, "pending", True
+    return "Processing", False, "partial", True
+
+
+def apply_ward_request_dispatch_update(
+    ward_request_id,
+    *,
+    bill_no="",
+    items=None,
+    ward_request_status="",
+    changed_by="system",
+):
+    """
+    Reusable Python helper for updating hospital_wardrequest.
+    Supports normal billing dispatch AND medicine substitution (`substitute_for`).
+    Can be called directly from other backend views (e.g. pharmacy.py)
+    or via the HTTP endpoint `update_ward_request_dispatch`.
+
+    Returns (payload_dict, http_status_code).
+    """
+    if not ward_request_id:
+        return {"success": False, "error": "ward_request_id or request_no is required"}, 400
+
+    collection, wr_doc = _find_ward_request_doc(ward_request_id)
 
     if not wr_doc:
         return {"success": False, "error": "Ward request not found in hospital_wardrequest"}, 404
@@ -3090,7 +3193,7 @@ def apply_ward_request_dispatch_update(
     incoming_items = items or []
     requested_status = str(ward_request_status or "").strip()
 
-    # Case 1: Convert to Billing (Pending -> Processing) without billed items
+    # Case 1: Convert to Billing (Pending -> Processing) without billed/substitute items
     if not incoming_items and not clean_bill_no:
         new_status = requested_status or "Processing"
         if current_status.lower() == "pending" or new_status.lower() == "processing":
@@ -3120,98 +3223,139 @@ def apply_ward_request_dispatch_update(
             "data": updated_doc,
         }, 200
 
-    # Case 2: Pharmacy Bill saved -> accumulate dispatched_qty & pharmacy_bills per item
+    # Case 2: Pharmacy Bill / Substitute saved
+    particulars = _parse_ward_particulars(wr_doc.get("medicine_particulars"))
     billed_qty_map = {}
+    substitute_entries = []
+
     for inc in incoming_items:
         if not isinstance(inc, dict):
             continue
         iid = inc.get("item_id")
         if iid in (None, ""):
             continue
+
+        sub_for = inc.get("substitute_for")
         try:
-            qty_val = float(
+            billed_val = float(
                 inc.get("billed_qty")
                 if inc.get("billed_qty") is not None
                 else (
                     inc.get("dispatched_qty")
                     if inc.get("dispatched_qty") is not None
-                    else (inc.get("qty") if inc.get("qty") is not None else inc.get("quantity", 0))
+                    else 0.0
                 )
             )
         except (ValueError, TypeError):
-            qty_val = 0.0
-        if qty_val > 0:
-            key = str(iid).strip()
-            billed_qty_map[key] = billed_qty_map.get(key, 0.0) + qty_val
+            billed_val = 0.0
 
-    raw_particulars = wr_doc.get("medicine_particulars") or []
-    if isinstance(raw_particulars, str):
-        import json
-        try:
-            raw_particulars = json.loads(raw_particulars)
-        except Exception:
-            raw_particulars = []
-    particulars = list(raw_particulars)
-    active_statuses = []
+        if sub_for not in (None, ""):
+            try:
+                sub_req_qty = float(
+                    inc.get("requested_qty")
+                    if inc.get("requested_qty") is not None
+                    else (inc.get("qty") if inc.get("qty") is not None else billed_val)
+                )
+            except (ValueError, TypeError):
+                sub_req_qty = billed_val
+            if sub_req_qty > 0:
+                substitute_entries.append({
+                    "item_id": iid,
+                    "substitute_for": sub_for,
+                    "requested_qty": sub_req_qty,
+                    "billed_qty": billed_val,
+                })
+        else:
+            if billed_val <= 0 and inc.get("qty") is not None:
+                try:
+                    billed_val = float(inc.get("qty") or 0)
+                except (ValueError, TypeError):
+                    billed_val = 0.0
+            if billed_val > 0:
+                key = str(iid).strip()
+                billed_qty_map[key] = billed_qty_map.get(key, 0.0) + billed_val
 
+    # 2a. Apply normal billed_qty to existing items
     for itm in particulars:
-        if not isinstance(itm, dict):
+        if not isinstance(itm, dict) or itm.get("is_deleted") or itm.get("deleted_is"):
             continue
-        if itm.get("is_deleted") or itm.get("deleted_is"):
-            continue
-
-        req_qty = float(
-            itm.get("requested_qty")
-            if itm.get("requested_qty") is not None
-            else (itm.get("qty") or itm.get("quantity") or 0)
-        )
-        prev_disp_raw = itm.get("dispatched_qty")
-        prev_disp = float(prev_disp_raw) if prev_disp_raw is not None else 0.0
-
         iid_key = str(itm.get("item_id") or "").strip()
         add_qty = billed_qty_map.get(iid_key, 0.0)
-
         if add_qty > 0:
-            new_disp = prev_disp + add_qty
-            if req_qty > 0:
-                new_disp = min(req_qty, new_disp)
-            itm["dispatched_qty"] = round(new_disp, 3)
-
+            prev_disp = float(itm.get("dispatched_qty") or 0)
+            itm["dispatched_qty"] = round(prev_disp + add_qty, 3)
             bills_list = list(itm.get("pharmacy_bills") or [])
             if clean_bill_no and clean_bill_no not in bills_list:
                 bills_list.append(clean_bill_no)
             itm["pharmacy_bills"] = bills_list
+        elif "pharmacy_bills" not in itm or itm.get("pharmacy_bills") is None:
+            itm["pharmacy_bills"] = []
+
+    # 2b. Apply substitutions: increment original's substituted_qty & add/update SD1
+    for sub in substitute_entries:
+        orig_key = str(sub["substitute_for"]).strip()
+        orig_item = next(
+            (
+                p for p in particulars
+                if isinstance(p, dict)
+                and str(p.get("item_id") or "").strip() == orig_key
+                and not p.get("is_deleted")
+            ),
+            None,
+        )
+        if not orig_item:
+            return {
+                "success": False,
+                "error": f"Original item {sub['substitute_for']} not found for substitute {sub['item_id']}",
+            }, 400
+
+        prev_sub = float(orig_item.get("substituted_qty") or 0)
+        orig_item["substituted_qty"] = round(prev_sub + sub["requested_qty"], 3)
+
+        sub_key = str(sub["item_id"]).strip()
+        existing_sub = next(
+            (
+                p for p in particulars
+                if isinstance(p, dict)
+                and str(p.get("item_id") or "").strip() == sub_key
+                and str(p.get("substitute_for") or "").strip() == orig_key
+            ),
+            None,
+        )
+        if existing_sub:
+            existing_sub["requested_qty"] = round(
+                float(existing_sub.get("requested_qty") or 0) + sub["requested_qty"], 3
+            )
+            if sub["billed_qty"] > 0:
+                existing_sub["dispatched_qty"] = round(
+                    float(existing_sub.get("dispatched_qty") or 0) + sub["billed_qty"], 3
+                )
+                bills_list = list(existing_sub.get("pharmacy_bills") or [])
+                if clean_bill_no and clean_bill_no not in bills_list:
+                    bills_list.append(clean_bill_no)
+                existing_sub["pharmacy_bills"] = bills_list
         else:
-            if "pharmacy_bills" not in itm or itm.get("pharmacy_bills") is None:
-                itm["pharmacy_bills"] = []
+            new_sub_item = {
+                "item_id": sub["item_id"],
+                "substitute_for": sub["substitute_for"],
+                "requested_qty": round(sub["requested_qty"], 3),
+                "dispatch_status": "pending",
+                "dispatched_qty": round(sub["billed_qty"], 3) if sub["billed_qty"] > 0 else None,
+                "substituted_qty": 0.0,
+                "pharmacy_bills": [clean_bill_no] if (sub["billed_qty"] > 0 and clean_bill_no) else [],
+                "deleted_qty": 0.0,
+                "deleted_remarks": None,
+                "deleted_by": None,
+                "deleted_date": None,
+            }
+            particulars.append(new_sub_item)
 
-        curr_disp = float(itm.get("dispatched_qty") or 0)
-        if req_qty > 0 and curr_disp >= req_qty:
-            itm["dispatch_status"] = "dispatched"
-        elif curr_disp > 0:
-            itm["dispatch_status"] = "partial"
-        else:
-            itm["dispatch_status"] = "pending"
-            if prev_disp_raw is None and add_qty <= 0:
-                itm["dispatched_qty"] = None
-
-        active_statuses.append(itm["dispatch_status"])
-
-    all_dispatched = len(active_statuses) > 0 and all(s == "dispatched" for s in active_statuses)
-    all_pending = len(active_statuses) > 0 and all(s == "pending" for s in active_statuses)
-
-    if all_dispatched:
-        new_wr_status = "Billed"
-        new_is_dispatched = True
-        new_dispatch_status = "dispatched"
-    elif all_pending:
-        new_wr_status = "Processing"
-        new_is_dispatched = False
-        new_dispatch_status = "pending"
-    else:
-        new_wr_status = "Processing"
-        new_is_dispatched = False
-        new_dispatch_status = "partial"
+    try:
+        new_wr_status, new_is_dispatched, new_dispatch_status, new_is_active = (
+            _recompute_item_and_request_status(particulars, current_wr_status="Processing")
+        )
+    except ValueError as ve:
+        return {"success": False, "error": str(ve)}, 400
 
     collection.update_one(
         {"_id": wr_doc["_id"]},
@@ -3221,12 +3365,13 @@ def apply_ward_request_dispatch_update(
                 "ward_request_status": new_wr_status,
                 "is_dispatched": new_is_dispatched,
                 "dispatch_status": new_dispatch_status,
+                "is_active": new_is_active,
                 "lastmodified_by": changed_by,
                 "lastmodified_date": now_dt,
             },
             "$push": {
                 "history": {
-                    "action": "bill_dispatched",
+                    "action": "bill_dispatched" if not substitute_entries else "substituted_and_dispatched",
                     "bill_no": clean_bill_no,
                     "ward_request_status": new_wr_status,
                     "dispatch_status": new_dispatch_status,
@@ -3234,6 +3379,7 @@ def apply_ward_request_dispatch_update(
                         {"item_id": k, "billed_qty": v}
                         for k, v in billed_qty_map.items()
                     ],
+                    "substitutes": substitute_entries,
                     "changed_by": changed_by,
                     "changed_at": now_dt,
                 }
@@ -3276,6 +3422,170 @@ def update_ward_request_dispatch(request):
             items=data.get("items") or data.get("medicine_particulars") or [],
             ward_request_status=data.get("ward_request_status") or data.get("status") or "",
             changed_by=changed_by,
+        )
+        return Response(payload, status=status_code)
+
+    except Exception as e:
+        print(traceback.format_exc())
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+def apply_ward_request_item_delete(
+    ward_request_id,
+    *,
+    items=None,
+    deleted_remarks="",
+    deleted_by="system",
+):
+    """
+    Reusable Python helper for partial or full item deletion in `hospital_wardrequest`.
+    Updates `deleted_qty`, `deleted_remarks`, `deleted_by`, `deleted_date`,
+    recomputes `dispatch_status` and request-level rollup, and appends to `history`.
+
+    Returns (payload_dict, http_status_code).
+    """
+    if not ward_request_id:
+        return {"success": False, "error": "ward_request_id or request_no is required"}, 400
+
+    incoming_items = items or []
+    if not incoming_items:
+        return {"success": False, "error": "items list is required"}, 400
+
+    collection, wr_doc = _find_ward_request_doc(ward_request_id)
+    if not wr_doc:
+        return {"success": False, "error": "Ward request not found in hospital_wardrequest"}, 404
+
+    current_status = str(wr_doc.get("ward_request_status") or "Pending").strip()
+    if current_status.lower() == "cancelled" or wr_doc.get("is_active") is False:
+        return {"success": False, "error": "Cannot delete items on a cancelled ward request"}, 400
+
+    now_dt = timezone.now()
+    particulars = _parse_ward_particulars(wr_doc.get("medicine_particulars"))
+    deleted_audit = []
+
+    for inc in incoming_items:
+        if not isinstance(inc, dict):
+            continue
+        iid = inc.get("item_id")
+        if iid in (None, ""):
+            continue
+        iid_key = str(iid).strip()
+        sub_for = inc.get("substitute_for")
+
+        target_item = next(
+            (
+                p for p in particulars
+                if isinstance(p, dict)
+                and str(p.get("item_id") or "").strip() == iid_key
+                and (sub_for in (None, "") or str(p.get("substitute_for") or "").strip() == str(sub_for).strip())
+            ),
+            None,
+        )
+        if not target_item:
+            return {"success": False, "error": f"Item {iid} not found in ward request"}, 404
+
+        req_qty = float(
+            target_item.get("requested_qty")
+            if target_item.get("requested_qty") is not None
+            else (target_item.get("qty") or target_item.get("quantity") or 0)
+        )
+        prev_del = float(target_item.get("deleted_qty") or 0)
+        disp_qty = float(target_item.get("dispatched_qty") or 0)
+        sub_qty = float(target_item.get("substituted_qty") or 0)
+        remaining_pending = max(0.0, round(req_qty - prev_del - disp_qty - sub_qty, 3))
+
+        if inc.get("deleted_qty") is not None:
+            try:
+                add_del = float(inc.get("deleted_qty"))
+            except (ValueError, TypeError):
+                return {"success": False, "error": f"Invalid deleted_qty for item {iid}"}, 400
+        else:
+            add_del = remaining_pending
+
+        if add_del <= 0:
+            return {"success": False, "error": f"No pending quantity left to delete for item {iid}"}, 400
+
+        target_item["deleted_qty"] = round(prev_del + add_del, 3)
+        target_item["deleted_remarks"] = str(inc.get("deleted_remarks") or deleted_remarks or "").strip() or None
+        target_item["deleted_by"] = deleted_by
+        target_item["deleted_date"] = now_dt
+        deleted_audit.append({
+            "item_id": iid,
+            "deleted_qty": add_del,
+            "deleted_remarks": target_item["deleted_remarks"],
+        })
+
+    try:
+        new_wr_status, new_is_dispatched, new_dispatch_status, new_is_active = (
+            _recompute_item_and_request_status(particulars, current_wr_status=current_status)
+        )
+    except ValueError as ve:
+        return {"success": False, "error": str(ve)}, 400
+
+    collection.update_one(
+        {"_id": wr_doc["_id"]},
+        {
+            "$set": {
+                "medicine_particulars": particulars,
+                "ward_request_status": new_wr_status,
+                "is_dispatched": new_is_dispatched,
+                "dispatch_status": new_dispatch_status,
+                "is_active": new_is_active,
+                "lastmodified_by": deleted_by,
+                "lastmodified_date": now_dt,
+            },
+            "$push": {
+                "history": {
+                    "action": "item_deleted",
+                    "ward_request_status": new_wr_status,
+                    "dispatch_status": new_dispatch_status,
+                    "items": deleted_audit,
+                    "changed_by": deleted_by,
+                    "changed_at": now_dt,
+                }
+            },
+        },
+    )
+
+    updated_doc = serialize_doc(collection.find_one({"_id": wr_doc["_id"]}))
+    return {
+        "success": True,
+        "message": f"Ward request items deleted ({new_wr_status} / {new_dispatch_status})",
+        "data": updated_doc,
+    }, 200
+
+
+@api_view(["POST", "PATCH"])
+@permission_classes([HasRoleAndDataPermission])
+def delete_ward_request_item(request):
+    """
+    HTTP Delete API for hospital_wardrequest items (`delete_ward_request_item/`).
+    Delegates to `apply_ward_request_item_delete`.
+    """
+    try:
+        data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+        req_id = (
+            data.get("ward_request_id")
+            or data.get("id")
+            or data.get("_id")
+            or data.get("record_id")
+            or data.get("request_no")
+        )
+        deleted_by = str(
+            data.get("deleted_by")
+            or data.get("auth-user-id")
+            or getattr(request.user, "username", None)
+            or "system"
+        )
+        items = data.get("items") or (
+            [{"item_id": data.get("item_id"), "deleted_qty": data.get("deleted_qty"), "deleted_remarks": data.get("deleted_remarks")}]
+            if data.get("item_id") is not None else []
+        )
+        payload, status_code = apply_ward_request_item_delete(
+            req_id,
+            items=items,
+            deleted_remarks=data.get("deleted_remarks") or data.get("reason") or "",
+            deleted_by=deleted_by,
         )
         return Response(payload, status=status_code)
 
