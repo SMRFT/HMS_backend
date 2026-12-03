@@ -448,6 +448,7 @@ urlpatterns = [
     path("approve_ward_return/", NursingStation.approve_ward_return, name="approve_ward_return"),
     path("get_ward_return_details/", NursingStation.get_ward_return_details, name="get_ward_return_details"),
     path("update_medicine_ward_request/", NursingStation.update_medicine_ward_request, name="update_medicine_ward_request"),
+    path("update_ward_request_dispatch/", NursingStation.update_ward_request_dispatch, name="update_ward_request_dispatch"),
     path("cancel_medicine_ward_request/", NursingStation.cancel_medicine_ward_request, name="cancel_medicine_ward_request"),
     path("remove_individual_medicine/", NursingStation.remove_individual_medicine_from_ward_request, name="remove_individual_medicine"),
     path("get_radiology_ward_requests/", NursingStation.get_radiology_ward_requests, name="get_radiology_ward_requests"),

@@ -491,28 +491,29 @@ def _resolve_seed_room_kit(db):
 
 
 def _resolve_seed_medicine_ward_request(db, prefix):
-    """Finds maximum sequence for medicine ward request prefix (e.g. MRIP or MROP)."""
+    """Finds maximum sequence for medicine ward request prefix (e.g. MRIP, MROP, WR-)."""
     max_num = 0
-    try:
-        cursor = db["hospital_pharmacybilling"].find(
-            {"$or": [
-                {"request_no": {"$regex": f"^{re.escape(prefix)}"}},
-                {"bill_no": {"$regex": f"^{re.escape(prefix)}"}}
-            ]},
-            {"request_no": 1, "bill_no": 1}
-        )
-        for doc in cursor:
-            raw = str(doc.get("request_no") or doc.get("bill_no") or "").strip()
-            digits = re.findall(r'\d+', raw.replace(prefix, ""))
-            if digits:
-                try:
-                    num = int(digits[0])
-                    if num > max_num:
-                        max_num = num
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    for coll_name in ("hospital_wardrequest", "hospital_pharmacybilling"):
+        try:
+            cursor = db[coll_name].find(
+                {"$or": [
+                    {"request_no": {"$regex": f"^{re.escape(prefix)}"}},
+                    {"bill_no": {"$regex": f"^{re.escape(prefix)}"}}
+                ]},
+                {"request_no": 1, "bill_no": 1}
+            )
+            for doc in cursor:
+                raw = str(doc.get("request_no") or doc.get("bill_no") or "").strip()
+                digits = re.findall(r'\d+', raw.replace(prefix, ""))
+                if digits:
+                    try:
+                        num = int(digits[0])
+                        if num > max_num:
+                            max_num = num
+                    except Exception:
+                        pass
+        except Exception:
+            pass
     return max_num
 
 
@@ -1026,6 +1027,56 @@ def get_next_est_bill_no(db_instance=None):
             {"$max": {"seq": candidate}}
         )
         return est_bill_no
+    finally:
+        if should_close:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+# 10. hospital_wardrequest Primary Key ward_request_id
+def get_next_ward_request_id(db_instance=None):
+    """
+    Returns the next strictly unique, collision-free integer ward_request_id
+    for hospital_wardrequest. Thread-safe and atomic via MongoDB 'counters'.
+    """
+    should_close = False
+    if db_instance is not None:
+        db = db_instance
+    else:
+        client, db = _get_db()
+        should_close = True
+
+    try:
+        counters = db["counters"]
+        wr_col = db["hospital_wardrequest"]
+        counter_name = "hospital_ward_request_id"
+
+        doc = counters.find_one_and_update(
+            {"_id": counter_name},
+            {"$inc": {"seq": 1}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        candidate = int(doc.get("seq", 1))
+
+        if wr_col.find_one({"ward_request_id": {"$in": [candidate, int(candidate)]}}, {"_id": 1}) is not None:
+            max_doc = wr_col.find_one(
+                {"ward_request_id": {"$ne": None}},
+                sort=[("ward_request_id", -1)],
+                projection={"ward_request_id": 1},
+            )
+            true_max = int(max_doc["ward_request_id"]) if (max_doc and max_doc.get("ward_request_id") is not None) else candidate
+            target = max(candidate, true_max) + 1
+
+            while wr_col.find_one({"ward_request_id": {"$in": [target, int(target)]}}, {"_id": 1}) is not None:
+                target += 1
+
+            counters.update_one({"_id": counter_name}, {"$max": {"seq": target}})
+            return target
+
+        return candidate
     finally:
         if should_close:
             try:
