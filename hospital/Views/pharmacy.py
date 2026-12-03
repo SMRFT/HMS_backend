@@ -579,6 +579,7 @@ FORBIDDEN_MEDICINE_FIELDS = {
     "taxable_value",
     "deleted_is",
     "is_save_later",
+    "billed_qty",
 }
 
 FORBIDDEN_BILL_DOC_FIELDS = {
@@ -1752,7 +1753,7 @@ def save_pharmacy_bill(request):
         if status == "Estimate":
             for it in (update_data.get("medicine_particulars") or []):
                 if isinstance(it, dict):
-                    it["billed_qty"] = None
+                    it.pop("billed_qty", None)
                     it["dispatched_qty"] = None
             _recalc_patch_totals(update_data)
             if not record.get("estimate_no"):
@@ -1776,7 +1777,7 @@ def save_pharmacy_bill(request):
             for it in (update_data.get("medicine_particulars") or []):
                 if isinstance(it, dict) and not it.get("is_deleted") and not it.get("is_out_of_stock"):
                     q_val = float(it.get("qty") or 0)
-                    it["billed_qty"] = q_val
+                    it.pop("billed_qty", None)
                     it["dispatched_qty"] = q_val
             _recalc_patch_totals(update_data)
             if not record.get("bill_no") or str(record.get("bill_no", "")).startswith("MR"):
@@ -1953,7 +1954,7 @@ def save_pharmacy_bill(request):
                     oos_entry = dict(m)
                     oos_entry["is_out_of_stock"] = True
                     oos_entry["dispatched_qty"] = 0.0
-                    oos_entry["billed_qty"] = 0.0
+                    oos_entry.pop("billed_qty", None)
                     oos_entry["calculated_price"] = 0.0
                     oos_entry["total"] = 0.0
                     oos_entry["CGST_Amt"] = 0.0
@@ -1967,7 +1968,7 @@ def save_pharmacy_bill(request):
                     b_qty = float(b_entry.get("qty") or 0)
                     b_entry["is_out_of_stock"] = False
                     b_entry["dispatched_qty"] = b_qty
-                    b_entry["billed_qty"] = b_qty
+                    b_entry.pop("billed_qty", None)
                     b_entry.pop("save_later", None)
                     b_entry.pop("is_save_later", None)
                     billed_meds.append(b_entry)
@@ -2737,11 +2738,10 @@ def save_estimate_pharmacy_billing(request):
         if not isinstance(it, dict) or it.get("is_deleted") or it.get("deleted_is"):
             continue
         q_val = _item_qty(it)
+        it.pop("billed_qty", None)
         if target_status == "Billed":
-            it["billed_qty"] = q_val
             it["dispatched_qty"] = q_val
         else:
-            it["billed_qty"] = None
             it["dispatched_qty"] = None
 
     totals = _recalculate_bill_totals(updated_meds, ov_type, ov_val, ov_amt, prefer_billed=(target_status == "Billed"))
@@ -2808,6 +2808,7 @@ def save_estimate_pharmacy_billing(request):
                 employee_id=employee_id,
                 session=session,
             )
+        clean_bill_document(update_data)
         bill_collection.update_one({"_id": record["_id"]}, {"$set": update_data}, session=session)
 
     try:
@@ -3124,7 +3125,7 @@ def dispatch_pending_items(request):
                 updated_med["save_later"] = False
                 updated_med["is_save_later"] = False
                 updated_med["dispatched_qty"] = dispatch_qty
-                updated_med["billed_qty"] = dispatch_qty
+                updated_med.pop("billed_qty", None)
 
                 # Add edit_history entry
                 history = list(updated_med.get("edit_history") or [])
@@ -6078,15 +6079,9 @@ def finalize_bill(request):
                     item_entry.pop("medicine_name", None)
                     item_entry["qty"] = orig_req_qty if orig_req_qty > 0 else float(orig_m.get("qty", 1))
                     item_entry["dispatched_qty"] = prev_disp
-                    prev_billed = float(orig_m.get("billed_qty") if orig_m.get("billed_qty") is not None else prev_disp)
-                    if prev_disp > 0 and prev_billed == 0.0:
-                        prev_billed = prev_disp
-                    item_entry["billed_qty"] = prev_billed
+                    item_entry["billed_qty"] = 0.0
                     item_entry["is_deleted"] = False
-                    if prev_disp > 0:
-                        item_entry["is_out_of_stock"] = False
-                    else:
-                        item_entry["is_out_of_stock"] = bool(orig_m.get("is_out_of_stock") or orig_m.get("save_later") or orig_m.get("is_save_later"))
+                    item_entry["is_out_of_stock"] = True
                     item_entry.pop("save_later", None)
                     item_entry.pop("product_value", None)
                     item_entry.pop("taxable_value", None)
@@ -6202,16 +6197,6 @@ def finalize_bill(request):
                         item_entry.pop("pending_qty", None)
                         item_entry.pop("last_billed_qty", None)
                         eh = list(item_entry.get("edit_history") or [])
-                        if sm_idx == 0 and total_iid_billed != expected_pending:
-                            diff_q = total_iid_billed - expected_pending
-                            eh.append({
-                                "action": "qty_added" if diff_q > 0 else "qty_deleted",
-                                "old_qty": expected_pending,
-                                "new_qty": total_iid_billed,
-                                "blocked_change": diff_q,
-                                "timestamp": datetime.utcnow().isoformat(),
-                                "edited_by": employee_id,
-                            })
                         item_entry["edit_history"] = eh
                         billed_particulars.append(item_entry)
                     else:
@@ -6443,7 +6428,11 @@ def finalize_bill(request):
             else:
                 set_payload["billing_status"]       = "Billed"
                 set_payload["is_dispatched"]        = True
-            set_payload["medicine_particulars"] = billed_particulars
+            set_payload["medicine_particulars"] = [
+                {k: v for k, v in it.items() if k != "billed_qty"}
+                if isinstance(it, dict) else it
+                for it in billed_particulars
+            ]
             if new_bill_no:
                 set_payload["bill_no"]          = new_bill_no
             if bill_date:
@@ -6506,7 +6495,11 @@ def finalize_bill(request):
             set_payload["billing_status"]       = "Processing"
             set_payload["is_dispatched"]        = False
             set_payload["bill_no"]              = None
-            set_payload["medicine_particulars"] = billed_particulars
+            set_payload["medicine_particulars"] = [
+                {k: v for k, v in it.items() if k != "billed_qty"}
+                if isinstance(it, dict) else it
+                for it in billed_particulars
+            ]
             set_payload["total_amount"]         = 0.0
             set_payload["net_amount"]           = 0.0
             set_payload["total_item_discount"]  = 0.0
