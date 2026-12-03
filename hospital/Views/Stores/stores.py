@@ -3066,7 +3066,8 @@ def stores_grn_supplier_report(request):
         to_date=to_date,
         vendor_id=vendor_id,
         search_query=search_query,
-        vendor_map=vendor_map
+        vendor_map=vendor_map,
+        department=department_filter
     )
 
     total_returns_count = 0
@@ -3310,7 +3311,8 @@ def stores_grn_date_report(request):
         to_date=to_date,
         vendor_id=vendor_id,
         search_query=search_query,
-        vendor_map=vendor_map
+        vendor_map=vendor_map,
+        department=department_filter
     )
 
     total_returns_count = 0
@@ -3800,6 +3802,10 @@ def stores_purchase_return_list_create(request):
             if d_code and d_name:
                 dept_name_map[d_code.lower()] = d_name
 
+        dept_cands_lower = set()
+        if department_filter and department_filter.upper() != 'ALL':
+            dept_cands_lower = {str(c).strip().lower() for c in get_department_candidates(department_filter) if c}
+
         enriched_list = []
         for r in return_list:
             dept_code = str(r.get('department') or '').strip()
@@ -3811,9 +3817,8 @@ def stores_purchase_return_list_create(request):
             r['department'] = dept_code
             r['department_name'] = dept_name
 
-            if department_filter and department_filter.upper() != 'ALL':
-                target_low = department_filter.lower()
-                if dept_code.lower() != target_low and dept_name.lower() != target_low:
+            if dept_cands_lower:
+                if dept_code.lower() not in dept_cands_lower and dept_name.lower() not in dept_cands_lower:
                     continue
             enriched_list.append(r)
 

@@ -697,13 +697,13 @@ def apply_date_filter(filter_q, request, date_field="created_date"):
     return filter_q
 
 
-def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, search_query=None, vendor_map=None):
+def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, search_query=None, vendor_map=None, department=None):
     """
     Fetch and unify purchase returns from BOTH:
     1. hospital_storespurchasereturn (StoresPurchaseReturn)
     2. hospital_purchasereturn (Pharmacy/General PurchaseReturn)
     Matches debit notes, resolves vendor details, computes accurate item-level or bill-level return values,
-    and applies date/vendor/search filtering.
+    and applies date/vendor/department/search filtering.
     """
     from hospital.Views.dbcollection import hms_db
     if vendor_map is None:
@@ -720,6 +720,32 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             spr_by_key[d_no[-10:]] = spr
 
     pr_docs = list(hms_db['hospital_purchasereturn'].find())
+
+    dept_cands_lower = set()
+    grn_dept_map = {}
+    if department and str(department).strip().upper() != 'ALL':
+        from hospital.Views.Stores.serializer import get_department_candidates
+        dept_cands_lower = {str(c).strip().lower() for c in get_department_candidates(str(department).strip()) if c}
+        all_grn_nos = list({
+            str(doc.get('grn_number') or '').strip()
+            for doc in (spr_docs + pr_docs)
+            if doc.get('grn_number') and str(doc.get('grn_number')).strip() != '-'
+        })
+        if all_grn_nos:
+            for g in hms_db['hospital_storesgrn'].find({'grn_number': {'$in': all_grn_nos}}, {'grn_number': 1, 'department': 1}):
+                grn_dept_map[str(g.get('grn_number')).strip()] = str(g.get('department') or '').strip()
+
+    def _matches_dept(d_code, d_name, grn_no):
+        if not dept_cands_lower:
+            return True
+        code = str(d_code or '').strip()
+        if not code and grn_no and str(grn_no).strip() != '-':
+            code = grn_dept_map.get(str(grn_no).strip(), '')
+        if not code and grn_no and '/' in str(grn_no):
+            code = str(grn_no).split('/')[0].strip()
+        name = str(d_name or '').strip()
+        return (code.lower() in dept_cands_lower) or (name.lower() in dept_cands_lower)
+
     unified = []
     seen_spr_ids = set()
 
@@ -777,6 +803,10 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             continue
         if vendor_id and vendor_id != 'all' and str(vid) != str(vendor_id):
             continue
+        ret_dept = (spr_match.get('department') if spr_match else None) or pr.get('department') or ''
+        ret_dept_name = (spr_match.get('department_name') if spr_match else None) or pr.get('department_name') or ''
+        if not _matches_dept(ret_dept, ret_dept_name, grn_no):
+            continue
         if search_query:
             sq = search_query.lower()
             if sq not in str(vname).lower() and sq not in str(vid).lower() and sq not in str(b_no).lower() and sq not in str(debit_no).lower() and sq not in str(grn_no).lower():
@@ -789,6 +819,8 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             'vendor_id': vid,
             'vendor_name': vname,
             'grn_number': grn_no,
+            'department': ret_dept,
+            'department_name': ret_dept_name,
             'reason': reason,
             'total_amount': round(amt, 2),
             'items_count': len(items) if isinstance(items, list) else 0,
@@ -815,6 +847,8 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
         if to_date and d_str and d_str > str(to_date)[:10]:
             continue
         if vendor_id and vendor_id != 'all' and str(vid) != str(vendor_id):
+            continue
+        if not _matches_dept(spr.get('department'), spr.get('department_name'), spr.get('grn_number')):
             continue
         if search_query:
             sq = search_query.lower()
