@@ -3042,5 +3042,73 @@ class TumourTemplate(AuditModel):
         return f"{self.template_id} - {self.template_name}"
 
 
+class HospitalWardRequest(AuditModel):
+    """Dedicated collection for Ward / OT / Discharge Medicine Requests."""
+
+    ward_request_id = models.IntegerField(primary_key=True)
+    request_no = models.CharField(max_length=50, blank=True, null=True)
+    ward_request_date = models.DateTimeField(default=timezone.now)
+    uhid = models.CharField(max_length=50, blank=True, null=True)
+    inpatient_number = models.CharField(max_length=50, blank=True, null=True)
+    patientname = models.CharField(max_length=150, blank=True, null=True)
+    age = models.IntegerField(blank=True, null=True)
+    doctor_id = models.CharField(max_length=50, blank=True, null=True)
+    room_no = models.CharField(max_length=100, blank=True, null=True)
+    billing_mode = models.CharField(max_length=50, default="WARD REQUEST")
+    bill_type = models.IntegerField(blank=True, null=True)
+    is_ward_request = models.BooleanField(default=True)
+    Package_id = models.CharField(max_length=100, blank=True, default="")
+    medicine_particulars = models.JSONField(default=list)
+    ward_request_status = models.CharField(max_length=20, default="Pending")
+    is_dispatched = models.BooleanField(default=False)
+    dispatch_status = models.CharField(max_length=20, default="pending")
+    is_received = models.BooleanField(default=False)
+    pending_returns = models.JSONField(default=list, blank=True)
+    history = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+
+
+    class Meta:
+        db_table = "hospital_wardrequest"
+
+    def save(self, *args, **kwargs):
+        is_new = self._state.adding or not self.ward_request_id
+        if is_new:
+            from .counter_service import get_next_ward_request_id, _get_db
+
+            if "force_insert" not in kwargs and not kwargs.get("force_update"):
+                kwargs["force_insert"] = True
+
+            max_retries = 5
+            for attempt in range(max_retries):
+                if not self.ward_request_id or attempt > 0:
+                    self.ward_request_id = get_next_ward_request_id()
+
+                try:
+                    client, db = _get_db()
+                    try:
+                        while db["hospital_wardrequest"].find_one({"ward_request_id": int(self.ward_request_id)}, {"_id": 1}) is not None:
+                            self.ward_request_id = get_next_ward_request_id(db_instance=db)
+                    finally:
+                        client.close()
+                except Exception:
+                    pass
+
+                try:
+                    super().save(*args, **kwargs)
+                    return
+                except Exception as e:
+                    err_msg = str(e).lower()
+                    if attempt < max_retries - 1 and ("duplicate" in err_msg or "unique" in err_msg or "11000" in err_msg or "databaseerror" in str(type(e)).lower()):
+                        self.ward_request_id = None
+                        continue
+                    raise
+        else:
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"WR {self.ward_request_id} ({self.request_no or self.uhid}) - {self.ward_request_status}"
+
+
 
 
