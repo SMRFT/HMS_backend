@@ -20,26 +20,63 @@ def _get_db():
     return client["HMS"]
 
 
+IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _to_ist_datetime(val):
+    """
+    Parse a datetime or ISO datetime string and convert it to IST (+05:30).
+    Naive datetimes and naive ISO strings are treated as UTC (MongoDB ISODate).
+    Returns None for empty values or pure date-only values (YYYY-MM-DD).
+    """
+    if not val:
+        return None
+    if isinstance(val, datetime.datetime):
+        dt = val
+    elif isinstance(val, datetime.date):
+        return None
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s or _DATE_ONLY_RE.match(s):
+            return None
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(s)
+        except Exception:
+            return None
+    else:
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(IST_TZ)
+
+
 def _format_datetime(dt):
     if not dt:
         return ""
-    if isinstance(dt, str):
-        return dt
-    try:
+    ist_dt = _to_ist_datetime(dt)
+    if ist_dt is not None:
+        return ist_dt.isoformat()
+    if isinstance(dt, datetime.date):
         return dt.isoformat()
-    except Exception:
-        return str(dt)
+    if isinstance(dt, str):
+        return dt.strip()
+    return str(dt)
 
 
 def _format_date(d):
     if not d:
         return ""
-    if isinstance(d, datetime.datetime):
-        return d.date().isoformat()
+    ist_dt = _to_ist_datetime(d)
+    if ist_dt is not None:
+        return ist_dt.date().isoformat()
     if isinstance(d, datetime.date):
         return d.isoformat()
     if isinstance(d, str):
-        return d.split("T")[0]
+        return d.strip().split("T")[0]
     return str(d)
 
 
@@ -111,32 +148,28 @@ def mrd_discharged_files(request):
         to_date_str   = request.GET.get("to_date", "").strip()
         search_query  = request.GET.get("q", "").strip().lower()
 
-        # 1. Date range filter for MongoDB
+        # 1. Date range filter for MongoDB (IST +05:30 boundaries converted to UTC)
         date_conditions = []
         if from_date_str or to_date_str:
-            str_cond = {}
-            if from_date_str:
-                str_cond["$gte"] = from_date_str[:10]
-            if to_date_str:
-                str_cond["$lte"] = to_date_str[:10]
-            if str_cond:
-                date_conditions.append({"discharge_date": str_cond})
-
             try:
-                dt_from = None
-                dt_to = None
-                if from_date_str:
-                    f_d = datetime.datetime.strptime(from_date_str[:10], "%Y-%m-%d")
-                    dt_from = f_d - datetime.timedelta(hours=5, minutes=30)
-                if to_date_str:
-                    t_d = datetime.datetime.strptime(to_date_str[:10], "%Y-%m-%d") + datetime.timedelta(days=1)
-                    dt_to = t_d - datetime.timedelta(hours=5, minutes=30)
+                from_d = datetime.datetime.strptime(from_date_str[:10], "%Y-%m-%d").date() if from_date_str else None
+                to_d = datetime.datetime.strptime(to_date_str[:10], "%Y-%m-%d").date() if to_date_str else None
+
+                # Widen lower bound by 1 day on discharge_date string so UTC-dated strings
+                # whose IST timestamp falls into [from_d, to_d] are fetched; exact IST filter runs below.
+                str_cond = {}
+                if from_d:
+                    str_cond["$gte"] = (from_d - datetime.timedelta(days=1)).isoformat()
+                if to_d:
+                    str_cond["$lte"] = to_d.isoformat()
+                if str_cond:
+                    date_conditions.append({"discharge_date": str_cond})
 
                 dt_cond = {}
-                if dt_from:
-                    dt_cond["$gte"] = dt_from
-                if dt_to:
-                    dt_cond["$lt"] = dt_to
+                if from_d:
+                    dt_cond["$gte"] = datetime.datetime.combine(from_d, datetime.time.min) - datetime.timedelta(hours=5, minutes=30)
+                if to_d:
+                    dt_cond["$lt"] = datetime.datetime.combine(to_d + datetime.timedelta(days=1), datetime.time.min) - datetime.timedelta(hours=5, minutes=30)
 
                 if dt_cond:
                     date_conditions.append({"dischargeDateTime": dt_cond})
@@ -252,7 +285,8 @@ def mrd_discharged_files(request):
                 if not ward_name and active_r.get("wardName"):
                     ward_name = active_r.get("wardName")
 
-            discharge_dt = adm.get("discharge_date") or adm.get("dischargeDateTime") or adm.get("lastmodified_date") or adm.get("admissionDateTime")
+            # Prefer full timestamp dischargeDateTime over date-only discharge_date
+            discharge_dt = adm.get("dischargeDateTime") or adm.get("discharge_date") or adm.get("lastmodified_date") or adm.get("admissionDateTime")
 
             item = {
                 "ip_no": ip_no,
@@ -330,24 +364,41 @@ def mrd_discharged_files(request):
                 item["pdf_deleted_date"]    = ""
 
 
+            all_records.append(item)
+
+        # 7. Apply IST Date Range & Search Filters first, then compute stats, then Status Filter
+        filtered_records = []
+        for r in all_records:
+            # Date Range Filter on IST discharge_date (YYYY-MM-DD)
+            d_str = str(r.get("discharge_date") or "")[:10]
+            if from_date_str or to_date_str:
+                if not d_str:
+                    continue
+                if from_date_str and d_str < from_date_str[:10]:
+                    continue
+                if to_date_str and d_str > to_date_str[:10]:
+                    continue
+
+            # Global Search Filter
+            if search_query:
+                haystack = f"{r['ip_no']} {r['uhid']} {r['patient_name']} {r['doctor_name']} {r['mrd_id']} {r['nurse_error']} {r['doctor_error']}".lower()
+                if search_query not in haystack:
+                    continue
+
+            # Compute counts on records matching the active date range & search query
             counts["total"] += 1
-            if item["status"] == "Received":
+            if r["status"] == "Received":
                 counts["received"] += 1
-            elif item["status"] == "Scanned":
+            elif r["status"] == "Scanned":
                 counts["scanned"] += 1
             else:
                 counts["pending"] += 1
 
-            if item["is_error"] and not item["is_error_resolved"]:
+            if r["is_error"] and not r["is_error_resolved"]:
                 counts["has_error"] += 1
-            if item["is_error"] and item["is_error_resolved"]:
+            if r["is_error"] and r["is_error_resolved"]:
                 counts["resolved_error"] += 1
 
-            all_records.append(item)
-
-        # 7. Apply Filters (Status, Date Range, Search Query)
-        filtered_records = []
-        for r in all_records:
             # Status Filter
             if status_filter and status_filter.lower() != "all":
                 if status_filter.lower() in ["error", "unresolved"]:
@@ -357,22 +408,6 @@ def mrd_discharged_files(request):
                     if not r["is_error"] or not r["is_error_resolved"]:
                         continue
                 elif r["status"].lower() != status_filter.lower():
-                    continue
-
-
-            # Date Range Filter on discharge_date
-            d_str = str(r.get("discharge_date") or "")[:10]
-            if from_date_str and d_str:
-                if d_str < from_date_str[:10]:
-                    continue
-            if to_date_str and d_str:
-                if d_str > to_date_str[:10]:
-                    continue
-
-            # Global Search Filter
-            if search_query:
-                haystack = f"{r['ip_no']} {r['uhid']} {r['patient_name']} {r['doctor_name']} {r['mrd_id']} {r['nurse_error']} {r['doctor_error']}".lower()
-                if search_query not in haystack:
                     continue
 
             filtered_records.append(r)
