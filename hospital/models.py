@@ -1846,6 +1846,8 @@ class SurgerySchedule(AuditModel):
     reference_no = models.CharField(max_length=20, primary_key=True)
     ip_number   = models.CharField(max_length=30)         
     ot_id            = models.CharField(max_length=20)     # Operation Theater
+    billTypeNo       = models.CharField(max_length=20, blank=True, default="")
+    surgery_category = models.CharField(max_length=30, blank=True, default="")
     surgery_name     = models.CharField(max_length=100)    # billTypeNo maps to surgery
     surgeon_id       = models.CharField(max_length=30)     # Scheduled Surgeon
     scheduled_date   = models.DateField()
