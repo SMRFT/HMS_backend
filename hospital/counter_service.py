@@ -1083,3 +1083,4 @@ def get_next_ward_request_id(db_instance=None):
                 client.close()
             except Exception:
                 pass
+

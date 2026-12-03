@@ -629,6 +629,28 @@ class PharmacyBilling(AuditModel):
 
     # ✅ AUTO-INCREMENT LOGIC (Guaranteed Unique & Collision-Free)
     def save(self, *args, **kwargs):
+        # Normalize medicine_particulars so redundant keys (deleted_is, is_save_later) are NEVER stored
+        if self.medicine_particulars and isinstance(self.medicine_particulars, list):
+            cleaned = []
+            for item in self.medicine_particulars:
+                if isinstance(item, dict):
+                    clean_m = dict(item)
+                    if "deleted_is" in clean_m:
+                        if "is_deleted" not in clean_m:
+                            clean_m["is_deleted"] = bool(clean_m["deleted_is"])
+                        clean_m.pop("deleted_is", None)
+                    if "is_save_later" in clean_m:
+                        if "save_later" not in clean_m:
+                            clean_m["save_later"] = bool(clean_m["is_save_later"])
+                        clean_m.pop("is_save_later", None)
+                    clean_m.pop("medicine_name", None)
+                    clean_m.pop("product_value", None)
+                    clean_m.pop("taxable_value", None)
+                    cleaned.append(clean_m)
+                else:
+                    cleaned.append(item)
+            self.medicine_particulars = cleaned
+
         is_new = self._state.adding or not self.Bill_id
         if is_new:
             from .counter_service import get_next_pharmacy_bill_id, _get_db
@@ -3044,6 +3066,7 @@ class HospitalWardRequest(AuditModel):
     dispatch_status = models.CharField(max_length=20, default="pending")
     is_received = models.BooleanField(default=False)
     pending_returns = models.JSONField(default=list, blank=True)
+    linked_Hospital_wardRequest_ids = models.JSONField(default=list, blank=True)
     history = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
 
@@ -3088,6 +3111,7 @@ class HospitalWardRequest(AuditModel):
 
     def __str__(self):
         return f"WR {self.ward_request_id} ({self.request_no or self.uhid}) - {self.ward_request_status}"
+
 
 
 
