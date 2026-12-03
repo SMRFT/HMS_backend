@@ -4237,9 +4237,10 @@ def update_admission_status(request):
             update_fields["billing_status"] = "Pending"
             update_fields["is_billed"] = False
 
+        if should_log or not isinstance(existing_doc.get("ward_status_history"), list):
+            update_fields["ward_status_history"] = updated_history
+
         update_op = {"$set": update_fields}
-        if should_log:
-            update_op["$push"] = {"ward_status_history": history_entry}
 
         mongo_db["hospital_admission"].update_one({"ipNumber": ip_number}, update_op)
 

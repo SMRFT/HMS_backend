@@ -7,7 +7,7 @@ from django.utils.timezone import now
 from rest_framework.parsers import MultiPartParser, FormParser
 from bson import Decimal128, ObjectId
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from django.utils import timezone
 import re
 import logging
@@ -1010,6 +1010,18 @@ def _create_pharmacy_stock_for_grn(grn_obj, employee_id, hospital_code=None, bra
     h_code = hospital_code or (getattr(grn_obj, "hospital_code", None) if not isinstance(grn_obj, dict) else grn_obj.get("hospital_code"))
     b_code = branch_code or (getattr(grn_obj, "branch_code", None) if not isinstance(grn_obj, dict) else grn_obj.get("branch_code"))
 
+    VALID_HALF_GST = (
+        Decimal("0.00"), Decimal("2.50"), Decimal("6.00"),
+        Decimal("9.00"), Decimal("14.00"), Decimal("20.00"),
+    )
+
+    def _to_dec2(val):
+        try:
+            return Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except Exception:
+            return Decimal("0.00")
+
+    _, hms_db = get_hms_db()
     now = timezone.now()
     created_count = 0
     for it in items:
@@ -1026,8 +1038,31 @@ def _create_pharmacy_stock_for_grn(grn_obj, employee_id, hospital_code=None, bra
                 except Exception:
                     expiry_date = None
 
-        cgst_pct = float(it.get("selling_cgst_percent", 0) or 0)
-        sgst_pct = float(it.get("selling_sgst_percent", 0) or 0)
+        # Normalize CGST_Percentage == SGST_Percentage to a valid half-GST slab
+        raw_c = _to_dec2(it.get("selling_cgst_percent") or it.get("cgst_percent") or 0)
+        raw_s = _to_dec2(it.get("selling_sgst_percent") or it.get("sgst_percent") or 0)
+        if raw_c == Decimal("0.00") and raw_s == Decimal("0.00"):
+            raw_tot = _to_dec2(it.get("selling_tax_rate") or it.get("purchase_tax_rate") or 0)
+            if raw_tot > Decimal("0.00"):
+                raw_c = raw_s = (raw_tot / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if raw_c == raw_s and raw_c in VALID_HALF_GST:
+            half_pct = raw_c
+        elif raw_s in VALID_HALF_GST and raw_c not in VALID_HALF_GST:
+            half_pct = raw_s
+        elif raw_c in VALID_HALF_GST and raw_s not in VALID_HALF_GST:
+            half_pct = raw_c
+        else:
+            avg_pct = (raw_c + raw_s) / Decimal("2")
+            half_pct = min(VALID_HALF_GST, key=lambda x: abs(x - avg_pct))
+
+        mrp_dec = _to_dec2(it.get("unit_mrp") or it.get("mrp") or 0)
+        gst_rate = half_pct * Decimal("2")
+        if mrp_dec > Decimal("0.00") and gst_rate > Decimal("0.00"):
+            sp_dec = (mrp_dec / (Decimal("1.00") + gst_rate / Decimal("100.00"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            tax_amt_dec = (sp_dec * (half_pct / Decimal("100.00"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            sp_dec = mrp_dec
+            tax_amt_dec = Decimal("0.00")
 
         qty_val = float(it.get("quantity") or 0)
         free_val = float(it.get("free") or 0)
@@ -1040,14 +1075,15 @@ def _create_pharmacy_stock_for_grn(grn_obj, employee_id, hospital_code=None, bra
             free_addition = free_val if free_val > 0 else (free_pack_val * packing_val)
             total_stock_qty = int(round(qty_val + free_addition))
 
-        PharmacyStock.objects.create(
+        item_id_int = int(it.get("item_id") or 0)
+        stk = PharmacyStock.objects.create(
             hospital_code            = h_code,
             branch_code              = b_code,
             outlet_code              = outlet_code,
-            item_id                  = int(it.get("item_id") or 0),
+            item_id                  = item_id_int,
             batch_number             = str(it.get("batch") or ""),
             expiry_date              = expiry_date,
-            mrp                      = float(it.get("unit_mrp") or it.get("mrp") or 0),
+            mrp                      = mrp_dec,
             grn_number               = assigned_grn_no,
             total_stock              = total_stock_qty,
             sold_quantity            = 0,
@@ -1057,13 +1093,35 @@ def _create_pharmacy_stock_for_grn(grn_obj, employee_id, hospital_code=None, bra
             grn_return_quantity      = 0,
             blocked_quantity         = 0,
             sales_return_quantity    = 0,
-            CGST_Percentage          = cgst_pct,
-            SGST_Percentage          = sgst_pct,
-            CGST_Amt                 = float(it.get("selling_cgst_amt", 0) or 0),
-            SGST_Amt                 = float(it.get("selling_sgst_amt", 0) or 0),
-            Selling_Price            = float(it.get("selling_price", 0) or 0),
+            CGST_Percentage          = half_pct,
+            SGST_Percentage          = half_pct,
+            CGST_Amt                 = tax_amt_dec,
+            SGST_Amt                 = tax_amt_dec,
+            Selling_Price            = sp_dec,
             created_by               = employee_id,
             created_date             = now,
+        )
+        # Ensure exact BSON Int32 & Decimal128 types in MongoDB
+        hms_db["hospital_pharmacystock"].update_one(
+            {"stock_id": int(stk.stock_id)},
+            {"$set": {
+                "id": int(stk.stock_id),
+                "stock_id": int(stk.stock_id),
+                "item_id": item_id_int,
+                "total_stock": total_stock_qty,
+                "sold_quantity": 0,
+                "transferred_out_quantity": 0,
+                "stock_ref_id": 0,
+                "grn_return_quantity": 0,
+                "blocked_quantity": 0,
+                "sales_return_quantity": 0,
+                "mrp": Decimal128(mrp_dec),
+                "Selling_Price": Decimal128(sp_dec),
+                "CGST_Percentage": Decimal128(half_pct),
+                "SGST_Percentage": Decimal128(half_pct),
+                "CGST_Amt": Decimal128(tax_amt_dec),
+                "SGST_Amt": Decimal128(tax_amt_dec),
+            }},
         )
         created_count += 1
 
