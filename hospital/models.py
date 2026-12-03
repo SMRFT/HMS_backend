@@ -3042,6 +3042,7 @@ class HospitalWardRequest(AuditModel):
     dispatch_status = models.CharField(max_length=20, default="pending")
     is_received = models.BooleanField(default=False)
     pending_returns = models.JSONField(default=list, blank=True)
+    linked_Hospital_wardRequest_ids = models.JSONField(default=list, blank=True)
     history = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
 

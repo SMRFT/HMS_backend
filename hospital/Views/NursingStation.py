@@ -2111,13 +2111,17 @@ def get_medicine_ward_requests(request):
                 disp_qty = float(itm.get("dispatched_qty") if itm.get("dispatched_qty") is not None else (orig_qty if is_billed_or_paid else 0))
                 sub_qty = float(itm.get("substituted_qty") or 0)
                 del_qty = float(itm.get("deleted_qty") or 0)
+                trans_qty = float(itm.get("transferred_qty") or 0)
                 item_disp_status = itm.get("dispatch_status") or (
                     "deleted" if (orig_qty > 0 and orig_qty - del_qty <= 0)
                     else (
-                        "substituted" if (orig_qty > 0 and orig_qty - sub_qty <= 0 and disp_qty <= 0 and del_qty <= 0)
+                        "transferred" if (orig_qty > 0 and orig_qty - trans_qty <= 0 and disp_qty <= 0 and sub_qty <= 0 and del_qty <= 0)
                         else (
-                            "dispatched" if (orig_qty > 0 and (orig_qty - del_qty) <= (disp_qty + sub_qty))
-                            else ("partial" if (disp_qty + sub_qty) > 0 else "pending")
+                            "substituted" if (orig_qty > 0 and orig_qty - sub_qty <= 0 and disp_qty <= 0 and del_qty <= 0 and trans_qty <= 0)
+                            else (
+                                "dispatched" if (orig_qty > 0 and (orig_qty - del_qty) <= (disp_qty + sub_qty + trans_qty))
+                                else ("partial" if (disp_qty + sub_qty + trans_qty) > 0 else "pending")
+                            )
                         )
                     )
                 )
@@ -2137,7 +2141,9 @@ def get_medicine_ward_requests(request):
                     "deleted_remarks": itm.get("deleted_remarks"),
                     "deleted_by": itm.get("deleted_by"),
                     "deleted_date": itm.get("deleted_date"),
-                    "pending_qty": max(0.0, orig_qty - del_qty - disp_qty - sub_qty),
+                    "transferred_to": itm.get("transferred_to"),
+                    "transferred_qty": trans_qty,
+                    "pending_qty": max(0.0, orig_qty - del_qty - disp_qty - sub_qty - trans_qty),
                     "dispatch_status": item_disp_status,
                     "pharmacy_bills": itm.get("pharmacy_bills") or [],
                     "dosage": itm.get("dosage", ""),
@@ -2267,6 +2273,7 @@ def get_medicine_ward_requests(request):
                 "ward_request_status": doc.get("ward_request_status") or raw_st,
                 "dispatch_status": doc.get("dispatch_status") or ("dispatched" if raw_st == "Billed" else "pending"),
                 "is_dispatched": bool(doc.get("is_dispatched")),
+                "linked_Hospital_wardRequest_ids": doc.get("linked_Hospital_wardRequest_ids") or [],
                 "doctor": resolved_doctor_name,
                 "doctorId": str(raw_doc_id),
                 "doctorName": resolved_doctor_name,
@@ -2635,6 +2642,8 @@ def save_medicine_ward_request(request):
                 "deleted_remarks": None,
                 "deleted_by": None,
                 "deleted_date": None,
+                "transferred_to": None,
+                "transferred_qty": 0.0,
                 "dosage": item.get("dosage", ""),
                 "noOfDays": item.get("noOfDays", ""),
                 "remark": item.get("remark", ""),
@@ -2717,6 +2726,7 @@ def save_medicine_ward_request(request):
             dispatch_status="pending",
             is_received=False,
             pending_returns=[],
+            linked_Hospital_wardRequest_ids=[],
             history=[],
             created_by=current_user,
         )
@@ -2728,6 +2738,7 @@ def save_medicine_ward_request(request):
             {"$set": {
                 "medicine_particulars": cleaned_particulars,
                 "pending_returns": [],
+                "linked_Hospital_wardRequest_ids": [],
                 "history": [],
             }},
         )
@@ -3115,19 +3126,22 @@ def _recompute_item_and_request_status(particulars, current_wr_status="Processin
         del_qty = float(itm.get("deleted_qty") or 0)
         disp_qty = float(itm.get("dispatched_qty") or 0)
         sub_qty = float(itm.get("substituted_qty") or 0)
+        trans_qty = float(itm.get("transferred_qty") or 0)
 
         effective_req = round(req_qty - del_qty, 3)
-        fulfilled_qty = round(disp_qty + sub_qty, 3)
+        fulfilled_qty = round(disp_qty + sub_qty + trans_qty, 3)
 
         if effective_req < 0 or effective_req < fulfilled_qty:
             raise ValueError(
                 f"Item {itm.get('item_id')}: requested_qty ({req_qty}) - deleted_qty ({del_qty}) "
-                f"cannot be less than dispatched_qty ({disp_qty}) + substituted_qty ({sub_qty})."
+                f"cannot be less than dispatched_qty ({disp_qty}) + substituted_qty ({sub_qty}) + transferred_qty ({trans_qty})."
             )
 
         if effective_req == 0:
             itm["dispatch_status"] = "deleted"
-        elif round(req_qty - sub_qty, 3) == 0 and del_qty == 0 and disp_qty == 0:
+        elif round(req_qty - trans_qty, 3) == 0 and del_qty == 0 and disp_qty == 0 and sub_qty == 0:
+            itm["dispatch_status"] = "transferred"
+        elif round(req_qty - sub_qty, 3) == 0 and del_qty == 0 and disp_qty == 0 and trans_qty == 0:
             itm["dispatch_status"] = "substituted"
         elif effective_req == fulfilled_qty:
             itm["dispatch_status"] = "dispatched"
@@ -3146,11 +3160,12 @@ def _recompute_item_and_request_status(particulars, current_wr_status="Processin
         return "Cancelled", False, "deleted", False
 
     non_deleted = [s for s in statuses if s != "deleted"]
-    all_resolved = all(s in ("dispatched", "substituted") for s in non_deleted)
+    all_resolved = all(s in ("dispatched", "substituted", "transferred") for s in non_deleted)
     all_pending = all(s == "pending" for s in non_deleted)
 
     if all_resolved:
-        return "Billed", True, "dispatched", True
+        rollup_disp = "transferred" if all(s == "transferred" for s in non_deleted) else "dispatched"
+        return "Billed", True, rollup_disp, True
     if all_pending:
         kept_status = "Pending" if str(current_wr_status).strip().lower() == "pending" else "Processing"
         return kept_status, False, "pending", True
@@ -3347,6 +3362,8 @@ def apply_ward_request_dispatch_update(
                 "deleted_remarks": None,
                 "deleted_by": None,
                 "deleted_date": None,
+                "transferred_to": None,
+                "transferred_qty": 0.0,
             }
             particulars.append(new_sub_item)
 
@@ -3492,7 +3509,8 @@ def apply_ward_request_item_delete(
         prev_del = float(target_item.get("deleted_qty") or 0)
         disp_qty = float(target_item.get("dispatched_qty") or 0)
         sub_qty = float(target_item.get("substituted_qty") or 0)
-        remaining_pending = max(0.0, round(req_qty - prev_del - disp_qty - sub_qty, 3))
+        trans_qty = float(target_item.get("transferred_qty") or 0)
+        remaining_pending = max(0.0, round(req_qty - prev_del - disp_qty - sub_qty - trans_qty, 3))
 
         if inc.get("deleted_qty") is not None:
             try:
@@ -3586,6 +3604,264 @@ def delete_ward_request_item(request):
             items=items,
             deleted_remarks=data.get("deleted_remarks") or data.get("reason") or "",
             deleted_by=deleted_by,
+        )
+        return Response(payload, status=status_code)
+
+    except Exception as e:
+        print(traceback.format_exc())
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+def apply_ward_request_transfer(
+    ward_request_id,
+    *,
+    transferred_to,
+    items=None,
+    transferred_by="system",
+):
+    """
+    Transfers pending item quantities from the source `hospital_wardrequest`
+    to `transferred_to` outlet:
+      1) Updates source item `transferred_to`, `transferred_qty`, and `dispatch_status`.
+      2) Creates a new linked child `HospitalWardRequest` in `transferred_to` outlet.
+      3) Appends child `ward_request_id` to source `linked_Hospital_wardRequest_ids`.
+      4) Recomputes source status and records `"outlet_transferred"` in `history`.
+    Returns (payload_dict, http_status_code).
+    """
+    if not ward_request_id:
+        return {"success": False, "error": "ward_request_id or request_no is required"}, 400
+
+    target_outlet = str(transferred_to or "").strip()
+    if not target_outlet:
+        return {"success": False, "error": "transferred_to outlet_code is required"}, 400
+
+    incoming_items = items or []
+    if not incoming_items:
+        return {"success": False, "error": "items list is required"}, 400
+
+    collection, wr_doc = _find_ward_request_doc(ward_request_id)
+    if not wr_doc:
+        return {"success": False, "error": "Ward request not found in hospital_wardrequest"}, 404
+
+    current_status = str(wr_doc.get("ward_request_status") or "Pending").strip()
+    if current_status.lower() == "cancelled" or wr_doc.get("is_active") is False:
+        return {"success": False, "error": "Cannot transfer items on a cancelled ward request"}, 400
+
+    source_outlet = str(wr_doc.get("outlet_code") or "").strip()
+    if source_outlet and target_outlet.upper() == source_outlet.upper():
+        return {"success": False, "error": "transferred_to must be different from current outlet_code"}, 400
+
+    now_dt = timezone.now()
+    particulars = _parse_ward_particulars(wr_doc.get("medicine_particulars"))
+    child_particulars = []
+    transfer_audit = []
+
+    for inc in incoming_items:
+        if not isinstance(inc, dict):
+            continue
+        iid = inc.get("item_id")
+        if iid in (None, ""):
+            continue
+        iid_key = str(iid).strip()
+        sub_for = inc.get("substitute_for")
+
+        target_item = next(
+            (
+                p for p in particulars
+                if isinstance(p, dict)
+                and str(p.get("item_id") or "").strip() == iid_key
+                and (sub_for in (None, "") or str(p.get("substitute_for") or "").strip() == str(sub_for).strip())
+            ),
+            None,
+        )
+        if not target_item:
+            return {"success": False, "error": f"Item {iid} not found in ward request"}, 404
+
+        req_qty = float(
+            target_item.get("requested_qty")
+            if target_item.get("requested_qty") is not None
+            else (target_item.get("qty") or target_item.get("quantity") or 0)
+        )
+        del_qty = float(target_item.get("deleted_qty") or 0)
+        disp_qty = float(target_item.get("dispatched_qty") or 0)
+        sub_qty = float(target_item.get("substituted_qty") or 0)
+        prev_trans = float(target_item.get("transferred_qty") or 0)
+        remaining_pending = max(0.0, round(req_qty - del_qty - disp_qty - sub_qty - prev_trans, 3))
+
+        if inc.get("transferred_qty") is not None:
+            try:
+                add_trans = float(inc.get("transferred_qty"))
+            except (ValueError, TypeError):
+                return {"success": False, "error": f"Invalid transferred_qty for item {iid}"}, 400
+        else:
+            add_trans = remaining_pending
+
+        if add_trans <= 0:
+            return {"success": False, "error": f"No pending quantity left to transfer for item {iid}"}, 400
+        if add_trans > remaining_pending:
+            return {
+                "success": False,
+                "error": f"Item {iid}: transferred_qty ({add_trans}) exceeds remaining pending ({remaining_pending})",
+            }, 400
+
+        target_item["transferred_to"] = target_outlet
+        target_item["transferred_qty"] = round(prev_trans + add_trans, 3)
+
+        child_particulars.append({
+            "item_id": target_item.get("item_id"),
+            "requested_qty": round(add_trans, 3),
+            "dispatch_status": "pending",
+            "dispatched_qty": None,
+            "substituted_qty": 0.0,
+            "pharmacy_bills": [],
+            "deleted_qty": 0.0,
+            "deleted_remarks": None,
+            "deleted_by": None,
+            "deleted_date": None,
+            "transferred_to": None,
+            "transferred_qty": 0.0,
+            "dosage": target_item.get("dosage", ""),
+            "noOfDays": target_item.get("noOfDays", ""),
+            "remark": target_item.get("remark", ""),
+            "dose": target_item.get("dose", ""),
+            "doseUnit": target_item.get("doseUnit", ""),
+            "route": target_item.get("route", ""),
+        })
+        transfer_audit.append({
+            "item_id": iid,
+            "transferred_qty": add_trans,
+            "transferred_to": target_outlet,
+        })
+
+    try:
+        new_wr_status, new_is_dispatched, new_dispatch_status, new_is_active = (
+            _recompute_item_and_request_status(particulars, current_wr_status=current_status)
+        )
+    except ValueError as ve:
+        return {"success": False, "error": str(ve)}, 400
+
+    # Create child ward request in target outlet
+    raw_ip = str(wr_doc.get("inpatient_number") or "").strip()
+    is_ip = bool(raw_ip and raw_ip not in ["-", "null", "undefined", "None", ""])
+    child_req_no = get_next_medicine_ward_request_no(is_ip=is_ip, prefix="WR-")
+    child_history = [{
+        "action": "transferred_from",
+        "from_ward_request_id": wr_doc.get("ward_request_id"),
+        "from_outlet": source_outlet,
+        "changed_by": transferred_by,
+        "changed_at": now_dt,
+    }]
+    child_wr = HospitalWardRequest(
+        branch_code=wr_doc.get("branch_code"),
+        outlet_code=target_outlet,
+        hospital_code=wr_doc.get("hospital_code"),
+        is_active=True,
+        request_no=child_req_no,
+        ward_request_date=now_dt,
+        uhid=wr_doc.get("uhid"),
+        inpatient_number=wr_doc.get("inpatient_number"),
+        patientname=wr_doc.get("patientname"),
+        age=wr_doc.get("age"),
+        doctor_id=wr_doc.get("doctor_id"),
+        room_no=wr_doc.get("room_no"),
+        billing_mode=wr_doc.get("billing_mode") or "WARD REQUEST",
+        bill_type=wr_doc.get("bill_type"),
+        is_ward_request=True,
+        Package_id=wr_doc.get("Package_id") or "",
+        medicine_particulars=child_particulars,
+        ward_request_status="Pending",
+        is_dispatched=False,
+        dispatch_status="pending",
+        is_received=False,
+        pending_returns=[],
+        linked_Hospital_wardRequest_ids=[],
+        history=[],
+        created_by=transferred_by,
+    )
+    child_wr.save()
+    collection.update_one(
+        {"ward_request_id": child_wr.ward_request_id},
+        {"$set": {
+            "medicine_particulars": child_particulars,
+            "pending_returns": [],
+            "linked_Hospital_wardRequest_ids": [],
+            "history": child_history,
+            "parent_ward_request_id": wr_doc.get("ward_request_id"),
+        }},
+    )
+
+    linked_ids = list(wr_doc.get("linked_Hospital_wardRequest_ids") or [])
+    if child_wr.ward_request_id not in linked_ids:
+        linked_ids.append(child_wr.ward_request_id)
+
+    collection.update_one(
+        {"_id": wr_doc["_id"]},
+        {
+            "$set": {
+                "medicine_particulars": particulars,
+                "ward_request_status": new_wr_status,
+                "is_dispatched": new_is_dispatched,
+                "dispatch_status": new_dispatch_status,
+                "is_active": new_is_active,
+                "linked_Hospital_wardRequest_ids": linked_ids,
+                "lastmodified_by": transferred_by,
+                "lastmodified_date": now_dt,
+            },
+            "$push": {
+                "history": {
+                    "action": "outlet_transferred",
+                    "transferred_to": target_outlet,
+                    "child_ward_request_id": child_wr.ward_request_id,
+                    "child_request_no": child_req_no,
+                    "items": transfer_audit,
+                    "changed_by": transferred_by,
+                    "changed_at": now_dt,
+                }
+            },
+        },
+    )
+
+    updated_doc = serialize_doc(collection.find_one({"_id": wr_doc["_id"]}))
+    child_doc = serialize_doc(collection.find_one({"ward_request_id": child_wr.ward_request_id}))
+    return {
+        "success": True,
+        "message": f"Transferred to {target_outlet} (child WR: {child_req_no})",
+        "data": updated_doc,
+        "child_ward_request": child_doc,
+    }, 200
+
+
+@api_view(["POST", "PATCH"])
+@permission_classes([HasRoleAndDataPermission])
+def transfer_ward_request_items(request):
+    """
+    HTTP Outlet Transfer API for hospital_wardrequest (`transfer_ward_request_items/`).
+    Delegates to `apply_ward_request_transfer`.
+    """
+    try:
+        data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+        req_id = (
+            data.get("ward_request_id")
+            or data.get("id")
+            or data.get("_id")
+            or data.get("record_id")
+            or data.get("request_no")
+        )
+        transferred_by = str(
+            data.get("transferred_by")
+            or data.get("auth-user-id")
+            or getattr(request.user, "username", None)
+            or "system"
+        )
+        items = data.get("items") or (
+            [{"item_id": data.get("item_id"), "transferred_qty": data.get("transferred_qty")}]
+            if data.get("item_id") is not None else []
+        )
+        payload, status_code = apply_ward_request_transfer(
+            req_id,
+            transferred_to=data.get("transferred_to") or data.get("target_outlet") or "",
+            items=items,
+            transferred_by=transferred_by,
         )
         return Response(payload, status=status_code)
 
