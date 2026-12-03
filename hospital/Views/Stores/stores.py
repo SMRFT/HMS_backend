@@ -1136,6 +1136,22 @@ def stores_grn_list_create(request):
             request.GET.get('only_numbers')
         )
         if only_numbers:
+            search_q = (
+                request.query_params.get('search') or
+                request.GET.get('search') or
+                request.query_params.get('q') or ''
+            ).strip()
+            limit_raw = (request.query_params.get('limit') or request.GET.get('limit') or '100').strip().lower()
+            if search_q:
+                queryset = queryset.filter(
+                    Q(grn_number__icontains=search_q) | Q(invoice_no__icontains=search_q)
+                )
+            if limit_raw != 'all':
+                try:
+                    limit_val = max(1, min(int(limit_raw), 1000))
+                except ValueError:
+                    limit_val = 100
+                queryset = queryset[:limit_val]
             raw_vals = list(queryset.values('grn_number', 'invoice_no', 'date', 'department', 'vendor_id'))
             formatted_vals = []
             for item in raw_vals:
@@ -3649,15 +3665,48 @@ def stores_purchase_order_detail(request, pk):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == 'DELETE':
+        if str(po.status or '').upper() in ('APPROVED', 'RECEIVED', 'SENT'):
+            return Response({"error": "Cannot delete an approved/closed Purchase Order"}, status=status.HTTP_400_BAD_REQUEST)
         po.is_active = False
         po.lastmodified_by = employee_id
-        po.save()
+        po.save(update_fields=['is_active', 'lastmodified_by'])
         return Response({"message": "Purchase order deleted successfully"}, status=status.HTTP_200_OK)
 
 
 # ==============================================================================
 # 2. Purchase Return Views (Return to Vendor & Debit Note)
 # ==============================================================================
+
+def _deduct_purchase_return_stock(items, employee_id):
+    if isinstance(items, str):
+        try:
+            items = json.loads(items)
+        except Exception:
+            items = []
+    if not isinstance(items, list):
+        return
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        it_id = str(it.get('item_id') or it.get('id') or '').strip()
+        it_name = str(it.get('itemName') or it.get('name') or '').strip()
+        ret_qty = int(round(safe_float(it.get('return_qty') or it.get('quantity') or 0)))
+
+        if ret_qty > 0 and (it_id or it_name):
+            item_master = None
+            if it_id:
+                item_master = ItemMaster.objects.filter(item_id=it_id, is_active__in=[True]).first()
+            if not item_master and it_name:
+                item_master = ItemMaster.objects.filter(itemName__iexact=it_name, is_active__in=[True]).first()
+            if item_master:
+                curr_qty = int(round(safe_float(item_master.total_quantity)))
+                curr_app = int(round(safe_float(item_master.approved_quantity)))
+                item_master.total_quantity = max(0, curr_qty - ret_qty)
+                item_master.approved_quantity = max(0, curr_app - ret_qty)
+                item_master.lastmodified_by = employee_id
+                item_master.save(update_fields=['total_quantity', 'approved_quantity', 'lastmodified_by'])
+
 
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
@@ -3671,6 +3720,7 @@ def stores_purchase_return_list_create(request):
         from_date = request.query_params.get('from_date') or request.GET.get('from_date')
         to_date = request.query_params.get('to_date') or request.GET.get('to_date')
         vendor_id = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
+        status_filter = (request.query_params.get('status') or request.GET.get('status') or '').strip().upper()
         search_query = request.query_params.get('search') or request.GET.get('search') or ''
 
         qs = StoresPurchaseReturn.objects.filter(is_active__in=[True]).order_by('-return_date', '-created_date')
@@ -3680,6 +3730,10 @@ def stores_purchase_return_list_create(request):
             qs = qs.filter(return_date__lte=to_date)
         if vendor_id:
             qs = qs.filter(vendor_id=vendor_id)
+        if status_filter == 'PENDING':
+            qs = qs.filter(status__iexact='PENDING')
+        elif status_filter in ('APPROVED', 'COMPLETED'):
+            qs = qs.filter(Q(is_approved=True) | Q(status__in=['APPROVED', 'COMPLETED']))
         if search_query:
             qs = qs.filter(
                 Q(return_id__icontains=search_query) |
@@ -3707,6 +3761,8 @@ def stores_purchase_return_list_create(request):
         if not data.get('debit_note_no'):
             data['debit_note_no'] = generate_custom_id(StoresPurchaseReturn, 'debit_note_no', 'DBN', 5)
 
+        data['status'] = 'PENDING'
+        data['is_approved'] = False
         data['created_by'] = employee_id
         data['branch_code'] = branch_code
         data['outlet_code'] = outlet_code
@@ -3721,28 +3777,7 @@ def stores_purchase_return_list_create(request):
 
         serializer = StoresPurchaseReturnSerializer(data=data)
         if serializer.is_valid():
-            return_obj = serializer.save()
-
-            # Automatic stock deduction from ItemMaster for returned items
-            items = data.get('items', [])
-            if isinstance(items, str):
-                try:
-                    items = json.loads(items)
-                except Exception:
-                    items = []
-
-            for it in items:
-                it_id = it.get('item_id') or it.get('id')
-                ret_qty = safe_int(it.get('return_qty') or it.get('quantity'))
-
-                if it_id and ret_qty > 0:
-                    item_master = ItemMaster.objects.filter(item_id=it_id, is_active__in=[True]).first()
-                    if item_master:
-                        curr_qty = safe_int(item_master.total_quantity)
-                        item_master.total_quantity = max(0, curr_qty - ret_qty)
-                        item_master.lastmodified_by = employee_id
-                        item_master.save()
-
+            serializer.save()
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -3755,6 +3790,11 @@ def stores_purchase_return_detail(request, pk):
     if not ret:
         return Response({"error": "Purchase Return not found"}, status=status.HTTP_404_NOT_FOUND)
 
+    already_approved = bool(
+        getattr(ret, 'is_approved', False)
+        or str(ret.status or '').upper() in ('APPROVED', 'COMPLETED')
+    )
+
     if request.method == 'GET':
         serializer = StoresPurchaseReturnSerializer(ret)
         return Response(serializer.data)
@@ -3762,16 +3802,33 @@ def stores_purchase_return_detail(request, pk):
     elif request.method == 'PATCH':
         data = request.data.copy()
         data['lastmodified_by'] = employee_id
+
+        approving_now = (
+            (data.get('is_approved') is True
+             or str(data.get('status') or '').upper() == 'APPROVED'
+             or data.get('action') == 'approve')
+            and not already_approved
+        )
+        if approving_now:
+            data['is_approved'] = True
+            data['status'] = 'APPROVED'
+            data['approved_by'] = employee_id
+            data['approved_date'] = timezone.now()
+
         serializer = StoresPurchaseReturnSerializer(ret, data=data, partial=True)
         if serializer.is_valid():
-            serializer.save()
+            updated_ret = serializer.save()
+            if approving_now:
+                _deduct_purchase_return_stock(updated_ret.items, employee_id)
             return Response(serializer.data)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == 'DELETE':
+        if already_approved:
+            return Response({"error": "Approved Purchase Returns cannot be deleted"}, status=status.HTTP_400_BAD_REQUEST)
         ret.is_active = False
         ret.lastmodified_by = employee_id
-        ret.save()
+        ret.save(update_fields=['is_active', 'lastmodified_by'])
         return Response({"message": "Purchase return deleted successfully"}, status=status.HTTP_200_OK)
 
 

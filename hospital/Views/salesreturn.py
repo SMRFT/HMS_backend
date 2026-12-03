@@ -1160,6 +1160,24 @@ def OP_salesreturn_billdetails(request):
                     }
                 }
             )
+
+            # Sync Django ORM PharmacyStock model
+            try:
+                from ..models import PharmacyStock
+                from django.db.models import F, Q
+                s_id = existing_stock.get("stock_id") or existing_stock.get("id")
+                if s_id:
+                    PharmacyStock.objects.filter(
+                        Q(stock_id=s_id) | Q(id=s_id)
+                    ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                else:
+                    PharmacyStock.objects.filter(
+                        item_id=item_id,
+                        batch_number=batch_number,
+                        outlet_code=outlet_code
+                    ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+            except Exception:
+                pass
  
             # ─── 2. BILL: push a NEW edit_history entry ───────────────────────
             # We do NOT guard against the same bill_no being returned again —

@@ -3234,6 +3234,22 @@ def audit_report(request):
         f_dt = datetime.combine(f_date, datetime.min.time()) if f_date else None
         t_dt = datetime.combine(t_date, datetime.max.time()) if t_date else None
 
+        def _parse_meds(val):
+            if isinstance(val, list):
+                return val
+            if isinstance(val, str):
+                import json as _json, ast as _ast
+                try:
+                    parsed = _json.loads(val)
+                    return parsed if isinstance(parsed, list) else []
+                except Exception:
+                    try:
+                        parsed = _ast.literal_eval(val)
+                        return parsed if isinstance(parsed, list) else []
+                    except Exception:
+                        return []
+            return []
+
         item_ids = set()
         pharmacy_events = []
         pharm_bills = PharmacyBilling.objects.all()
@@ -3379,17 +3395,20 @@ def sales_tax_register(request):
     """
     GST Sales Tax Register for pharmacy OP/IP sales + sales returns.
 
-    APPROXIMATION NOTICE: sale/return line items only store one opaque 'tax'
-    number (no CGST/SGST rate breakdown persisted at sale time). This report
-    re-joins each line's item_id+batch_number back to PharmacyStock's
-    CURRENT CGST_Percentage/SGST_Percentage to estimate the rate-wise split.
-    Older bills whose batch's tax rate has since changed will be inaccurate.
+    Uses persisted line-item CGST_Percentage / SGST_Percentage / gst where available,
+    falling back to PharmacyStock by (item_id, batch_number) or item_id only when absent.
+    Filters valid sales statuses (Paid, Billed, Completed) in Python to avoid Djongo
+    AND+range filter bugs, respects line-level discounts, and converts UTC datetimes
+    to local timezone (IST) before date grouping.
 
     Query params:
     - patient_type = 'all' | 'op' | 'ip' (default: all)
     - report_type  = 'all' | 'sales' | 'returns' (default: all)
     """
     try:
+        from django.utils import timezone as dj_tz
+        from datetime import timedelta
+
         from_f = request.GET.get("from_date") or request.GET.get("start_date") or request.GET.get("from")
         to_f   = request.GET.get("to_date") or request.GET.get("end_date") or request.GET.get("to")
         patient_type = (request.GET.get("patient_type") or "all").lower()
@@ -3398,59 +3417,264 @@ def sales_tax_register(request):
         f_date = _parse_date(from_f) if from_f else None
         t_date = _parse_date(to_f) if to_f else None
 
+        def _to_local_dt(val):
+            if not val:
+                return None
+            if isinstance(val, datetime):
+                if dj_tz.is_aware(val):
+                    return dj_tz.localtime(val)
+                return val
+            if isinstance(val, date):
+                return datetime.combine(val, datetime.min.time())
+            return None
+
+        def _local_date(val):
+            dt = _to_local_dt(val)
+            if dt is not None:
+                return dt.date()
+            return _parse_date(val)
+
+        def _local_fmt(val):
+            dt = _to_local_dt(val)
+            if dt is not None:
+                return dt.strftime("%Y-%m-%d %H:%M:%S")
+            return _format_dt(val)
+
         def in_range(d):
             if f_date and d and d < f_date: return False
             if t_date and d and d > t_date: return False
             return True
 
-        f_dt = datetime.combine(f_date, datetime.min.time()) if f_date else None
-        t_dt = datetime.combine(t_date, datetime.max.time()) if t_date else None
+        # Buffer DB query by +/- 1 day so UTC vs IST boundary bills are never missed
+        f_dt = dj_tz.make_aware(datetime.combine(f_date - timedelta(days=1), datetime.min.time())) if f_date else None
+        t_dt = dj_tz.make_aware(datetime.combine(t_date + timedelta(days=1), datetime.max.time())) if t_date else None
 
-        sale_bills_qs = PharmacyBilling.objects.filter(billing_status="Paid")
-        if outlet_code and outlet_code.lower() != "all":
-            sale_bills_qs = sale_bills_qs.filter(outlet_code=outlet_code)
-        if f_dt and t_dt:
-            sale_bills_qs = sale_bills_qs.filter(bill_date__range=(f_dt, t_dt))
-        elif f_dt:
-            sale_bills_qs = sale_bills_qs.filter(bill_date__gte=f_dt)
-        elif t_dt:
-            sale_bills_qs = sale_bills_qs.filter(bill_date__lte=t_dt)
-        sale_bills = list(sale_bills_qs) if report_type in ("all", "sales", "sale") else []
+        valid_bill_statuses = {"paid", "billed", "completed"}
+        outlet_filter = str(outlet_code).strip() if outlet_code and str(outlet_code).strip().lower() != "all" else None
+        use_ledger_for_olet002 = bool(f_date and t_date and (outlet_filter is None or outlet_filter.upper() == "OLET002"))
 
-        returns_qs = SalesReturn.objects.all()
-        if outlet_code and outlet_code.lower() != "all":
-            returns_qs = returns_qs.filter(outlet_code=outlet_code)
-        if f_dt and t_dt:
-            returns_qs = returns_qs.filter(return_bill_date__range=(f_dt, t_dt))
-        elif f_dt:
-            returns_qs = returns_qs.filter(return_bill_date__gte=f_dt)
-        elif t_dt:
-            returns_qs = returns_qs.filter(return_bill_date__lte=t_dt)
-        returns = list(returns_qs) if report_type in ("all", "returns", "return") else []
+        # Exclude OLET002 from direct PB/SR when OLET002 is sourced from AccountsLedgerEngine (Bill Wise Detailed Report)
+        direct_outlet_skip = "OLET002" if use_ledger_for_olet002 else None
+
+        if outlet_filter and outlet_filter.upper() == "OLET002" and use_ledger_for_olet002:
+            sale_bills = []
+            returns = []
+        else:
+            sale_bills_qs = PharmacyBilling.objects.all()
+            if f_dt and t_dt:
+                sale_bills_qs = sale_bills_qs.filter(bill_date__range=(f_dt, t_dt))
+            elif f_dt:
+                sale_bills_qs = sale_bills_qs.filter(bill_date__gte=f_dt)
+            elif t_dt:
+                sale_bills_qs = sale_bills_qs.filter(bill_date__lte=t_dt)
+
+            if report_type in ("all", "sales", "sale"):
+                sale_bills = []
+                for b in sale_bills_qs:
+                    st_low = str(getattr(b, "billing_status", "") or "").strip().lower()
+                    oc_up = str(getattr(b, "outlet_code", "") or "").strip().upper()
+                    if direct_outlet_skip and oc_up == direct_outlet_skip:
+                        continue
+                    allowed_statuses = {"paid", "completed"} if oc_up == "OLET002" else valid_bill_statuses
+                    if (
+                        st_low in allowed_statuses
+                        and not bool(getattr(b, "is_deleted", False))
+                        and getattr(b, "is_active", True) is not False
+                        and (not outlet_filter or oc_up == outlet_filter.upper())
+                    ):
+                        sale_bills.append(b)
+            else:
+                sale_bills = []
+
+            returns_qs = SalesReturn.objects.all()
+            if f_dt and t_dt:
+                returns_qs = returns_qs.filter(return_bill_date__range=(f_dt, t_dt))
+            elif f_dt:
+                returns_qs = returns_qs.filter(return_bill_date__gte=f_dt)
+            elif t_dt:
+                returns_qs = returns_qs.filter(return_bill_date__lte=t_dt)
+            returns = list(returns_qs) if report_type in ("all", "returns", "return") else []
 
         return_bill_nos = {r.bill_no for r in returns if r.bill_no}
         orig_bill_map = {b.bill_no: b for b in PharmacyBilling.objects.filter(bill_no__in=return_bill_nos)} if return_bill_nos else {}
 
+        if returns:
+            valid_returns = []
+            for r in returns:
+                orig = orig_bill_map.get(r.bill_no) if r.bill_no else None
+                if orig and (
+                    str(getattr(orig, "billing_status", "") or "").strip().lower() in ("cancelled", "deleted")
+                    or bool(getattr(orig, "is_deleted", False))
+                    or getattr(orig, "is_active", True) is False
+                ):
+                    continue
+                r_outlet = str(getattr(orig, "outlet_code", "") or "").strip() if orig else ""
+                if not r_outlet:
+                    r_outlet = str(getattr(r, "outlet_code", "") or "").strip()
+                if direct_outlet_skip and r_outlet.upper() == direct_outlet_skip:
+                    continue
+                if outlet_filter and r_outlet.upper() != outlet_filter.upper():
+                    continue
+                valid_returns.append(r)
+            returns = valid_returns
+
+        # Fetch OLET002 bills & returns from AccountsLedgerEngine so OP Pharmacy matches Bill Wise Detailed Report
+        ledger_pharm_rows = []
+        ledger_return_rows = []
+        ledger_pb_map = {}
+        ledger_sr_by_orig = {}
+        ledger_sr_by_rbn = {}
+        if use_ledger_for_olet002:
+            from hospital.Views.MasterAccountsReport.core_ledger_engine import AccountsLedgerEngine
+            ledger_res = AccountsLedgerEngine.get_ledger_data(
+                from_str=f_date.strftime("%Y-%m-%d"),
+                to_str=t_date.strftime("%Y-%m-%d"),
+                outlet_code="OLET002",
+            )
+            for lb in (ledger_res.get("bills") or []):
+                cat_up = str(lb.get("category") or "").strip().upper()
+                if cat_up == "PHARMACY" and report_type in ("all", "sales", "sale"):
+                    ledger_pharm_rows.append(lb)
+                elif cat_up in ("SALES RETURN", "INVESTIGATION REFUND") and report_type in ("all", "returns", "return"):
+                    ledger_return_rows.append(lb)
+
+            l_pharm_nos = list({str(lb.get("bill_no")) for lb in ledger_pharm_rows if lb.get("bill_no")})
+            for i in range(0, len(l_pharm_nos), 200):
+                for pb in PharmacyBilling.objects.filter(bill_no__in=l_pharm_nos[i:i + 200]):
+                    ledger_pb_map[str(pb.bill_no)] = pb
+
+            missing_l_nos = [bn for bn in l_pharm_nos if bn not in ledger_pb_map]
+            if missing_l_nos:
+                try:
+                    from django.conf import settings as _dj_settings
+                    from pymongo import MongoClient as _MongoClient
+                    _mc = _MongoClient(_dj_settings.DATABASES['default']['CLIENT']['host'])
+                    _mdb = _mc[_dj_settings.DATABASES['default']['NAME']]
+                    class _RawPB:
+                        def __init__(self, doc):
+                            self.bill_no = doc.get('bill_no') or doc.get('billed_bill_no') or doc.get('converted_bill_no')
+                            self.medicine_particulars = doc.get('medicine_particulars') or []
+                    for i in range(0, len(missing_l_nos), 200):
+                        chunk = missing_l_nos[i:i + 200]
+                        for doc in _mdb['hospital_pharmacybilling'].find({
+                            '$or': [
+                                {'bill_no': {'$in': chunk}},
+                                {'billed_bill_no': {'$in': chunk}},
+                                {'converted_bill_no': {'$in': chunk}},
+                            ]
+                        }):
+                            rpb = _RawPB(doc)
+                            for k_bn in (doc.get('bill_no'), doc.get('billed_bill_no'), doc.get('converted_bill_no')):
+                                if k_bn and str(k_bn) in chunk:
+                                    ledger_pb_map[str(k_bn)] = rpb
+                except Exception:
+                    pass
+
+            l_ret_nos = list({str(lb.get("bill_no")) for lb in ledger_return_rows if lb.get("bill_no")})
+            for i in range(0, len(l_ret_nos), 200):
+                chunk = l_ret_nos[i:i + 200]
+                for sr in SalesReturn.objects.filter(bill_no__in=chunk):
+                    ledger_sr_by_orig.setdefault(str(sr.bill_no), []).append(sr)
+                for sr in SalesReturn.objects.filter(return_bill_no__in=chunk):
+                    ledger_sr_by_rbn[str(sr.return_bill_no)] = sr
+
+        def _parse_meds(val):
+            if isinstance(val, list):
+                return val
+            if isinstance(val, str):
+                import json as _json, ast as _ast
+                try:
+                    parsed = _json.loads(val)
+                    return parsed if isinstance(parsed, list) else []
+                except Exception:
+                    try:
+                        parsed = _ast.literal_eval(val)
+                        return parsed if isinstance(parsed, list) else []
+                    except Exception:
+                        return []
+            return []
+
         item_ids = set()
-        for b in sale_bills:
-            for med in (b.medicine_particulars or []):
+        for b in list(sale_bills) + list(ledger_pb_map.values()):
+            for med in _parse_meds(b.medicine_particulars):
                 if isinstance(med, dict) and med.get("item_id") is not None:
                     try: item_ids.add(int(med["item_id"]))
                     except (TypeError, ValueError): pass
-        for r in returns:
-            for med in (r.medicine_particulars or []):
+        all_srs_for_ids = list(returns) + list(ledger_sr_by_rbn.values()) + [sr for lst in ledger_sr_by_orig.values() for sr in lst]
+        for r in all_srs_for_ids:
+            for med in _parse_meds(r.medicine_particulars):
                 if isinstance(med, dict) and med.get("item_id") is not None:
                     try: item_ids.add(int(med["item_id"]))
                     except (TypeError, ValueError): pass
 
         rate_map = {}
+        item_rate_map = {}
+        stock_price_map = {}
+        item_price_map = {}
         if item_ids:
             for s in PharmacyStock.objects.filter(item_id__in=item_ids):
-                key = (str(s.item_id), str(s.batch_number))
+                cg = _to_float(s.CGST_Percentage)
+                sg = _to_float(s.SGST_Percentage)
+                unit_p = _to_float(getattr(s, "mrp", 0)) or _to_float(getattr(s, "Selling_Price", 0))
+                key = (str(s.item_id), str(s.batch_number or ""))
                 if key not in rate_map:
-                    rate_map[key] = (_to_float(s.CGST_Percentage), _to_float(s.SGST_Percentage))
+                    rate_map[key] = (cg, sg)
+                if str(s.item_id) not in item_rate_map and (cg > 0 or sg > 0):
+                    item_rate_map[str(s.item_id)] = (cg, sg)
+                if key not in stock_price_map and unit_p > 0:
+                    stock_price_map[key] = unit_p
+                if str(s.item_id) not in item_price_map and unit_p > 0:
+                    item_price_map[str(s.item_id)] = unit_p
+
+        def _resolve_line_amount(med):
+            tot_val = _to_float(med.get("total"))
+            if tot_val > 0:
+                return tot_val
+            calc_val = _to_float(med.get("calculated_price"))
+            disc_val = _to_float(med.get("discount_amount"))
+            if calc_val > 0:
+                return max(0.0, calc_val - disc_val)
+            price_val = _to_float(med.get("price"))
+            if price_val > 0:
+                return max(0.0, price_val - disc_val)
+            qty = _to_float(med.get("dispatched_qty") or med.get("qty") or 0)
+            if qty > 0:
+                iid_str = str(med.get("item_id"))
+                batch_str = str(med.get("batch_number") or "")
+                unit_p = _to_float(med.get("mrp")) or stock_price_map.get((iid_str, batch_str)) or item_price_map.get(iid_str, 0.0)
+                if unit_p > 0:
+                    return max(0.0, qty * unit_p - disc_val)
+            return 0.0
 
         item_name_map = {i.item_id: i.item_name for i in PharmacyItem.objects.filter(item_id__in=item_ids)} if item_ids else {}
+
+        used_stock_fallback = False
+
+        def _parse_gst_pct(val):
+            if val is None:
+                return None
+            s = str(val).replace("%", "").strip()
+            if not s:
+                return None
+            try:
+                return float(s)
+            except ValueError:
+                return None
+
+        def _resolve_rates(med):
+            nonlocal used_stock_fallback
+            if "CGST_Percentage" in med or "SGST_Percentage" in med:
+                return _to_float(med.get("CGST_Percentage")), _to_float(med.get("SGST_Percentage"))
+            gst_pct = _parse_gst_pct(med.get("gst") or med.get("tax_percentage") or med.get("GST"))
+            if gst_pct is not None:
+                half = gst_pct / 2.0
+                return half, half
+            used_stock_fallback = True
+            iid_str = str(med.get("item_id"))
+            batch_str = str(med.get("batch_number") or "")
+            if (iid_str, batch_str) in rate_map:
+                return rate_map[(iid_str, batch_str)]
+            return item_rate_map.get(iid_str, (0.0, 0.0))
 
         def tax_split(amount, cgst_pct, sgst_pct):
             total_rate = cgst_pct + sgst_pct
@@ -3459,24 +3683,60 @@ def sales_tax_register(request):
             taxable = amount / (1 + total_rate / 100)
             return taxable, taxable * cgst_pct / 100, taxable * sgst_pct / 100
 
+        def _resolve_category(outlet_val, bill_obj):
+            oc = str(outlet_val or "").strip().upper()
+            if oc == "OLET001":
+                return "IP"
+            if oc == "OLET002":
+                return "OP"
+            if bill_obj and (
+                bill_obj.inpatient_number
+                or getattr(bill_obj, 'ip_number', None)
+                or (getattr(bill_obj, 'patient_type', '') or '').upper() == 'IP'
+            ):
+                return "IP"
+            return "OP"
+
         sales_lines = []
         for b in sale_bills:
-            d = _parse_date(b.bill_date)
+            d = _local_date(b.bill_date)
             if not in_range(d): continue
-            category = "IP" if (b.inpatient_number or getattr(b, 'ip_number', None) or (getattr(b, 'patient_type', '') or '').upper() == 'IP') else "OP"
+            category = _resolve_category(getattr(b, "outlet_code", None), b)
             if patient_type in ("ip", "op") and category.lower() != patient_type: continue
 
-            for med in (b.medicine_particulars or []):
-                if not isinstance(med, dict): continue
-                amount = _to_float(med.get("calculated_price"))
-                if amount <= 0: continue
+            bill_meds = [
+                m for m in (b.medicine_particulars or [])
+                if isinstance(m, dict) and not bool(m.get("is_deleted")) and not bool(m.get("deleted_is"))
+            ]
+
+            bill_items = []
+            for med in bill_meds:
+                amount = _resolve_line_amount(med)
+                if amount <= 0:
+                    continue
+                bill_items.append((med, amount))
+
+            if not bill_items:
+                continue
+
+            # For collected bills (Paid/Completed) where collected net_amount is less than billed line sum
+            # (e.g. partial payment / bill-level adjustment), scale proportionally to collected amount
+            scale_factor = 1.0
+            if str(getattr(b, "billing_status", "") or "").strip().lower() in ("paid", "completed"):
+                line_sum = sum(amt for _, amt in bill_items)
+                net_amt = _to_float(getattr(b, "net_amount", 0))
+                if line_sum > 0 and 0 < net_amt < line_sum and (line_sum - net_amt) > 1.0:
+                    scale_factor = net_amt / line_sum
+
+            for med, raw_amount in bill_items:
+                amount = raw_amount * scale_factor
                 try: iid = int(med.get("item_id"))
                 except (TypeError, ValueError): iid = None
-                cgst_pct, sgst_pct = rate_map.get((str(med.get("item_id")), str(med.get("batch_number") or "")), (0.0, 0.0))
+                cgst_pct, sgst_pct = _resolve_rates(med)
                 taxable, cgst_amt, sgst_amt = tax_split(amount, cgst_pct, sgst_pct)
                 sales_lines.append({
                     "type": "Sale", "patient_type": category, "bill_no": b.bill_no,
-                    "date": _format_dt(b.bill_date),
+                    "date": _local_fmt(b.bill_date),
                     "item_name": med.get("item_name") or item_name_map.get(iid, ""),
                     "batch_no": med.get("batch_number") or "",
                     "rate": round(cgst_pct + sgst_pct, 2),
@@ -3487,9 +3747,10 @@ def sales_tax_register(request):
         return_lines = []
         for r in returns:
             orig = orig_bill_map.get(r.bill_no)
-            category = "IP" if (orig and (orig.inpatient_number or getattr(orig, 'ip_number', None) or (getattr(orig, 'patient_type', '') or '').upper() == 'IP')) else "OP"
+            r_outlet = getattr(r, "outlet_code", None) or (getattr(orig, "outlet_code", None) if orig else None)
+            category = _resolve_category(r_outlet, orig)
             if patient_type in ("ip", "op") and category.lower() != patient_type: continue
-            d = _parse_date(r.return_bill_date)
+            d = _local_date(r.return_bill_date)
             if not in_range(d): continue
 
             for med in (r.medicine_particulars or []):
@@ -3498,19 +3759,135 @@ def sales_tax_register(request):
                 if amount <= 0: continue
                 try: iid = int(med.get("item_id"))
                 except (TypeError, ValueError): iid = None
-                cgst_pct, sgst_pct = rate_map.get((str(med.get("item_id")), str(med.get("batch_number") or "")), (0.0, 0.0))
+                cgst_pct, sgst_pct = _resolve_rates(med)
                 taxable, cgst_amt, sgst_amt = tax_split(amount, cgst_pct, sgst_pct)
                 return_lines.append({
                     "type": "Return", "patient_type": category,
                     "bill_no": r.return_bill_no,
                     "orig_bill_no": r.bill_no or "—",
-                    "date": _format_dt(r.return_bill_date),
+                    "date": _local_fmt(r.return_bill_date),
                     "item_name": item_name_map.get(iid, "") or med.get("item_name", ""),
                     "batch_no": med.get("batch_number") or "",
                     "rate": round(cgst_pct + sgst_pct, 2),
                     "taxable_value": taxable, "cgst_amount": cgst_amt, "sgst_amount": sgst_amt,
                     "total_tax": cgst_amt + sgst_amt, "gross_amount": amount,
                 })
+
+        def _parse_ledger_dt_str(date_str):
+            s = str(date_str or "").strip()
+            for fmt in ("%d/%m/%Y %I:%M %p", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(s, fmt).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
+            return s
+
+        if use_ledger_for_olet002 and patient_type != "ip":
+            for lb in ledger_pharm_rows:
+                bill_no = str(lb.get("bill_no") or "").strip()
+                bill_total = (
+                    _to_float(lb.get("cash"))
+                    + _to_float(lb.get("card"))
+                    + _to_float(lb.get("credit"))
+                )
+                if bill_total <= 0:
+                    continue
+                dt_fmt = _parse_ledger_dt_str(lb.get("date"))
+                pb = ledger_pb_map.get(bill_no)
+                pb_meds = [
+                    m for m in (_parse_meds(pb.medicine_particulars) if pb else [])
+                    if isinstance(m, dict) and not bool(m.get("is_deleted")) and not bool(m.get("deleted_is"))
+                ]
+                raw_items = []
+                for med in pb_meds:
+                    amt = _resolve_line_amount(med)
+                    if amt > 0:
+                        raw_items.append((med, amt))
+
+                raw_sum = sum(a for _, a in raw_items)
+                if raw_items and raw_sum > 0:
+                    scale = bill_total / raw_sum
+                    for med, raw_amt in raw_items:
+                        amount = raw_amt * scale
+                        try: iid = int(med.get("item_id"))
+                        except (TypeError, ValueError): iid = None
+                        cgst_pct, sgst_pct = _resolve_rates(med)
+                        taxable, cgst_amt, sgst_amt = tax_split(amount, cgst_pct, sgst_pct)
+                        sales_lines.append({
+                            "type": "Sale", "patient_type": "OP", "bill_no": bill_no,
+                            "date": dt_fmt,
+                            "item_name": med.get("item_name") or item_name_map.get(iid, ""),
+                            "batch_no": med.get("batch_number") or "",
+                            "rate": round(cgst_pct + sgst_pct, 2),
+                            "taxable_value": taxable, "cgst_amount": cgst_amt, "sgst_amount": sgst_amt,
+                            "total_tax": cgst_amt + sgst_amt, "gross_amount": amount,
+                        })
+                else:
+                    sales_lines.append({
+                        "type": "Sale", "patient_type": "OP", "bill_no": bill_no,
+                        "date": dt_fmt,
+                        "item_name": "OP Pharmacy Bill",
+                        "batch_no": "",
+                        "rate": 0.0,
+                        "taxable_value": bill_total, "cgst_amount": 0.0, "sgst_amount": 0.0,
+                        "total_tax": 0.0, "gross_amount": bill_total,
+                    })
+
+            for lb in ledger_return_rows:
+                bill_no = str(lb.get("bill_no") or "").strip()
+                ret_total = abs(
+                    _to_float(lb.get("cash"))
+                    + _to_float(lb.get("card"))
+                    + _to_float(lb.get("credit"))
+                )
+                if ret_total <= 0:
+                    ret_total = abs(_to_float(lb.get("sales_return")))
+                if ret_total <= 0:
+                    continue
+                dt_fmt = _parse_ledger_dt_str(lb.get("date"))
+                sr = ledger_sr_by_rbn.get(bill_no)
+                if not sr and bill_no in ledger_sr_by_orig:
+                    # Pick best matching SalesReturn for this original bill_no
+                    cands = ledger_sr_by_orig[bill_no]
+                    sr = min(cands, key=lambda x: abs(_to_float(x.return_amount) - ret_total))
+                sr_meds = [m for m in (_parse_meds(sr.medicine_particulars) if sr else []) if isinstance(m, dict)]
+                raw_items = []
+                for med in sr_meds:
+                    amt = _to_float(med.get("return_amount"))
+                    if amt > 0:
+                        raw_items.append((med, amt))
+                raw_sum = sum(a for _, a in raw_items)
+                if raw_items and raw_sum > 0:
+                    scale = ret_total / raw_sum
+                    for med, raw_amt in raw_items:
+                        amount = raw_amt * scale
+                        try: iid = int(med.get("item_id"))
+                        except (TypeError, ValueError): iid = None
+                        cgst_pct, sgst_pct = _resolve_rates(med)
+                        taxable, cgst_amt, sgst_amt = tax_split(amount, cgst_pct, sgst_pct)
+                        return_lines.append({
+                            "type": "Return", "patient_type": "OP",
+                            "bill_no": getattr(sr, "return_bill_no", None) or bill_no,
+                            "orig_bill_no": getattr(sr, "bill_no", None) or bill_no,
+                            "date": dt_fmt,
+                            "item_name": item_name_map.get(iid, "") or med.get("item_name", ""),
+                            "batch_no": med.get("batch_number") or "",
+                            "rate": round(cgst_pct + sgst_pct, 2),
+                            "taxable_value": taxable, "cgst_amount": cgst_amt, "sgst_amount": sgst_amt,
+                            "total_tax": cgst_amt + sgst_amt, "gross_amount": amount,
+                        })
+                else:
+                    return_lines.append({
+                        "type": "Return", "patient_type": "OP",
+                        "bill_no": bill_no,
+                        "orig_bill_no": bill_no,
+                        "date": dt_fmt,
+                        "item_name": "Pharmacy Sales Return",
+                        "batch_no": "",
+                        "rate": 0.0,
+                        "taxable_value": ret_total, "cgst_amount": 0.0, "sgst_amount": 0.0,
+                        "total_tax": 0.0, "gross_amount": ret_total,
+                    })
 
         # Calculate Sales Summary
         sales_rate_summary = {}
@@ -3801,7 +4178,7 @@ def sales_tax_register(request):
             "day_wise_returns_grand_total": day_wise_returns_gt,
             "day_wise_net": day_wise_net,
             "day_wise_net_grand_total": day_wise_net_gt,
-            "is_approximate": True
+            "is_approximate": used_stock_fallback
         })
     except Exception as e:
         import traceback
@@ -3854,6 +4231,22 @@ def stock_report_ip_op(request):
         elif t_date:
             bills_qs = bills_qs.filter(bill_date__lte=datetime.combine(t_date, datetime.max.time()))
         bills = list(bills_qs)
+        def _parse_meds(val):
+            if isinstance(val, list):
+                return val
+            if isinstance(val, str):
+                import json as _json, ast as _ast
+                try:
+                    parsed = _json.loads(val)
+                    return parsed if isinstance(parsed, list) else []
+                except Exception:
+                    try:
+                        parsed = _ast.literal_eval(val)
+                        return parsed if isinstance(parsed, list) else []
+                    except Exception:
+                        return []
+            return []
+
         item_ids = set()
         for b in bills:
             for med in (b.medicine_particulars or []):

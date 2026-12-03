@@ -336,7 +336,10 @@ class StoresPurchaseReturn(AuditModel):
     debit_note_no = models.CharField(max_length=50, blank=True, null=True)
     items = djongo_models.JSONField(default=list, blank=True)
     total_return_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
-    status = models.CharField(max_length=50, default='COMPLETED') # PENDING, APPROVED, COMPLETED
+    status = models.CharField(max_length=50, default='PENDING') # PENDING, APPROVED, COMPLETED
+    is_approved = models.BooleanField(default=False)
+    approved_by = models.CharField(max_length=255, blank=True, null=True)
+    approved_date = models.DateTimeField(blank=True, null=True)
     remarks = models.TextField(blank=True, null=True)
     is_active = models.BooleanField(default=True)
 
