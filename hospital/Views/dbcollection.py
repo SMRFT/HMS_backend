@@ -52,6 +52,7 @@ hospital_tumour_template_collection = hms_db["hospital_tumourTemplate"]
 stores_intent_dept_approval_collection = hms_db["hospital_storesintentdepartmentapproval"]
 hospital_CardPaymentList = hms_db["hospital_CardPaymentList"]
 salesreturn_collection   = hms_db["hospital_salesreturn"]
+hospital_wardrequest = hms_db["hospital_wardrequest"]
 
 import re
 
@@ -672,8 +673,10 @@ def get_pharmacy_items_with_stock(hospital_code, branch_code, outlet_code, item_
         "Selling_Price": 1,
         "total_stock": 1,
         "sold_quantity": 1,
+        "blocked_quantity": 1,
         "transferred_out_quantity": 1,
         "grn_return_quantity": 1,
+        "sales_return_quantity": 1,
         "CGST_Percentage": 1,
         "SGST_Percentage": 1,
         "CGST_Amt": 1,
@@ -686,11 +689,18 @@ def get_pharmacy_items_with_stock(hospital_code, branch_code, outlet_code, item_
 
     stock_cursor = list(pharmacy_stock_collection.find(stock_query, stock_fields).sort("stock_id", -1))
 
-    # If no stock found with outlet_code filter, fallback to any outlet for pricing/metadata
+    # If no stock found with outlet_code filter, fallback to any outlet for pricing/metadata only.
+    # Tag fallback records so available_stock is not counted for them (wrong outlet).
+    fallback_used = False
     if not stock_cursor and outlet_code:
         fallback_query = dict(stock_query)
         fallback_query.pop("outlet_code", None)
-        stock_cursor = list(pharmacy_stock_collection.find(fallback_query, stock_fields).sort("stock_id", -1))
+        fallback_records = list(pharmacy_stock_collection.find(fallback_query, stock_fields).sort("stock_id", -1))
+        # Mark each fallback record so resolve_medicine_stock_details can exclude them from stock count
+        for rec in fallback_records:
+            rec["_is_fallback"] = True
+        stock_cursor = fallback_records
+        fallback_used = True
 
     for stk in stock_cursor:
         raw_id = stk.get("item_id")
@@ -789,27 +799,37 @@ def resolve_medicine_stock_details(item_dict, items_stock_data):
         )
 
     latest_stock = matched_stocks[0] if matched_stocks else None
-    if latest_stock and not req_batch:
+
+    # Only count stock from non-fallback records for available_stock calculation.
+    # Fallback records come from other outlets and should not inflate the displayed stock.
+    countable_stocks = [s for s in matched_stocks if not s.get("_is_fallback")]
+    # Prefer a non-fallback record (from the active outlet) for pricing and batch info
+    pricing_stock = (countable_stocks[0] if countable_stocks else latest_stock) if matched_stocks else None
+    if pricing_stock and not req_batch:
+        req_batch = pricing_stock.get("batch_number")
+    elif latest_stock and not req_batch:
         req_batch = latest_stock.get("batch_number")
 
-    total_stock = sum(_safe_float(s.get("total_stock")) for s in matched_stocks)
-    sold = sum(_safe_float(s.get("sold_quantity")) for s in matched_stocks)
-    transferred = sum(_safe_float(s.get("transferred_out_quantity")) for s in matched_stocks)
-    grn_return = sum(_safe_float(s.get("grn_return_quantity")) for s in matched_stocks)
-    blocked = sum(_safe_float(s.get("blocked_quantity")) for s in matched_stocks)
-    sales_return = sum(_safe_float(s.get("sales_return_quantity")) for s in matched_stocks)
+    total_stock = sum(_safe_float(s.get("total_stock")) for s in countable_stocks)
+    sold = sum(_safe_float(s.get("sold_quantity")) for s in countable_stocks)
+    transferred = sum(_safe_float(s.get("transferred_out_quantity")) for s in countable_stocks)
+    grn_return = sum(_safe_float(s.get("grn_return_quantity")) for s in countable_stocks)
+    blocked = sum(_safe_float(s.get("blocked_quantity")) for s in countable_stocks)
+    sales_return = sum(_safe_float(s.get("sales_return_quantity")) for s in countable_stocks)
     available_stock = max(0.0, total_stock - sold - transferred - grn_return - blocked + sales_return)
 
-    if latest_stock:
-        if not item_name and latest_stock.get("item_name"):
-            item_name = latest_stock.get("item_name")
-        mrp = _safe_float(latest_stock.get("mrp"))
-        selling_price = _safe_float(latest_stock.get("Selling_Price"))
-        cgst_per = _safe_float(latest_stock.get("CGST_Percentage"))
-        sgst_per = _safe_float(latest_stock.get("SGST_Percentage"))
-        cgst_amt = _safe_float(latest_stock.get("CGST_Amt"))
-        sgst_amt = _safe_float(latest_stock.get("SGST_Amt"))
-        exp_date = latest_stock.get("expiry_date")
+    # Use pricing_stock (prefers active outlet) for MRP/tax metadata; fallback to latest_stock
+    price_src = pricing_stock or latest_stock
+    if price_src:
+        if not item_name and price_src.get("item_name"):
+            item_name = price_src.get("item_name")
+        mrp = _safe_float(price_src.get("mrp"))
+        selling_price = _safe_float(price_src.get("Selling_Price"))
+        cgst_per = _safe_float(price_src.get("CGST_Percentage"))
+        sgst_per = _safe_float(price_src.get("SGST_Percentage"))
+        cgst_amt = _safe_float(price_src.get("CGST_Amt"))
+        sgst_amt = _safe_float(price_src.get("SGST_Amt"))
+        exp_date = price_src.get("expiry_date")
         if hasattr(exp_date, "isoformat"):
             exp_date = exp_date.isoformat()
         elif exp_date is not None:
@@ -821,8 +841,8 @@ def resolve_medicine_stock_details(item_dict, items_stock_data):
     hsn_val = (
         item_dict.get("hsn_code")
         or item_dict.get("hsn")
-        or (latest_stock.get("hsn_code") if latest_stock else None)
-        or (latest_stock.get("hsn") if latest_stock else None)
+        or (price_src.get("hsn_code") if price_src else None)
+        or (price_src.get("hsn") if price_src else None)
         or item_meta.get("hsn_code")
         or item_meta.get("hsn")
         or ""

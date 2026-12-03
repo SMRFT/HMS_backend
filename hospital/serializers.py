@@ -602,6 +602,8 @@ class SurgeryScheduleWriteSerializer(serializers.ModelSerializer):
         fields = [
             "ip_number",
             "ot_id",
+            "billTypeNo",
+            "surgery_category",
             "surgery_name",
             "surgeon_id",
             "scheduled_date",
@@ -635,6 +637,22 @@ class SurgeryScheduleWriteSerializer(serializers.ModelSerializer):
         if not value or not value.strip():
             raise serializers.ValidationError("Operation Theater is required.")
         return value.strip()
+
+    def validate_billTypeNo(self, value):
+        if not value or not value.strip():
+            raise serializers.ValidationError("Surgery Type is required.")
+        return value.strip()
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        bt = str(attrs.get("billTypeNo") or "").strip().upper()
+        if not self.partial and not bt:
+            raise serializers.ValidationError({"billTypeNo": "Surgery Type is required."})
+        if bt == "CAT01" or "CATH" in bt:
+            attrs["surgery_category"] = "Cath Lab"
+        elif bt == "SUR01" or "SUR" in bt:
+            attrs["surgery_category"] = "Surgery"
+        return attrs
 
     def validate_surgery_name(self, value):
         if not value or not value.strip():
