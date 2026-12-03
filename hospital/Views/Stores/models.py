@@ -318,6 +318,8 @@ class StoresPurchaseOrder(AuditModel):
     tax_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     discount_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     total_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    advance_percent = models.DecimalField(max_digits=7, decimal_places=2, default=0)
+    advance_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     status = models.CharField(max_length=50, default='APPROVED') # DRAFT, APPROVED, SENT, RECEIVED, CANCELLED
     remarks = models.TextField(blank=True, null=True)
     is_active = models.BooleanField(default=True)
@@ -329,6 +331,9 @@ class StoresPurchaseOrder(AuditModel):
 class StoresPurchaseReturn(AuditModel):
     return_id = models.CharField(max_length=50, unique=True, primary_key=True)
     grn_number = models.CharField(max_length=50, blank=True, null=True)
+    return_invoice_no = models.CharField(max_length=100, blank=True, null=True)
+    department = models.CharField(max_length=50, blank=True, null=True)
+    department_name = models.CharField(max_length=255, blank=True, null=True)
     vendor_id = models.CharField(max_length=255, blank=True, null=True)
     vendor_name = models.CharField(max_length=255, blank=True, null=True)
     return_date = models.DateField(default=now)

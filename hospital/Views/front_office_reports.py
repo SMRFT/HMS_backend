@@ -454,6 +454,400 @@ def front_office_report_view(request):
                 
             results.sort(key=lambda x: x.get("total_collection", 0), reverse=True)
 
+        elif report_type == 'daily_investigation_count':
+            dept_type = request.GET.get('dept_type', 'all').upper()
+            inv_query = {
+                "hospital_code": {"$in": [hospital_code, None, "system"]},
+                "branch_code": branch_code,
+                "is_active": {"$ne": False},
+                "$or": [
+                    {"investBillDate": {"$gte": start_date, "$lte": end_date}},
+                    {"investBillDate": {"$gte": start_date.isoformat(), "$lte": end_date.isoformat()}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ],
+            }
+
+            def _classify_dept(bt):
+                s = str(bt or '').upper()
+                if 'LAB' in s:
+                    return 'LAB'
+                if any(k in s for k in ('CT', 'MRI', 'USG', 'XRAY', 'PET', 'RAD', 'RDT', 'MAM', 'BMD')):
+                    return 'RADIOLOGY'
+                return 'OTHER'
+
+            daily = {}
+            for b in db['hospital_investbilling'].find(inv_query):
+                bdt = b.get('investBillDate') or b.get('created_date')
+                if isinstance(bdt, datetime):
+                    dkey = bdt.strftime('%Y-%m-%d')
+                elif isinstance(bdt, str) and len(bdt) >= 10:
+                    dkey = bdt[:10]
+                else:
+                    continue
+
+                items = b.get('item') if isinstance(b.get('item'), list) else []
+                lab_c = rad_c = oth_c = 0
+                matched_amt = 0.0
+                if items:
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        dcat = _classify_dept(it.get('billTypeNo') or b.get('billTypeNo'))
+                        if dept_type != 'ALL' and dcat != dept_type:
+                            continue
+                        qty = int(_safe_num(it.get('quantity') or 1)) or 1
+                        if dcat == 'LAB':
+                            lab_c += qty
+                        elif dcat == 'RADIOLOGY':
+                            rad_c += qty
+                        else:
+                            oth_c += qty
+                        matched_amt += _safe_num(it.get('price')) * qty
+                else:
+                    dcat = _classify_dept(b.get('billTypeNo'))
+                    if dept_type != 'ALL' and dcat != dept_type:
+                        continue
+                    if dcat == 'LAB':
+                        lab_c = 1
+                    elif dcat == 'RADIOLOGY':
+                        rad_c = 1
+                    else:
+                        oth_c = 1
+                    matched_amt = _safe_num(b.get('finalPrice') or b.get('total'))
+
+                t_cnt = lab_c + rad_c + oth_c
+                if t_cnt == 0:
+                    continue
+
+                bill_tot = _safe_num(b.get('finalPrice') or b.get('total')) if dept_type == 'ALL' else matched_amt
+                is_cash = str(b.get('paymentMethod') or '').strip().lower() == 'cash'
+
+                if dkey not in daily:
+                    daily[dkey] = {
+                        "date": dkey,
+                        "bill_count": 0,
+                        "test_count": 0,
+                        "lab_count": 0,
+                        "radiology_count": 0,
+                        "other_count": 0,
+                        "cash_amount": 0.0,
+                        "credit_amount": 0.0,
+                        "total_amount": 0.0,
+                    }
+                row = daily[dkey]
+                row["bill_count"] += 1
+                row["test_count"] += t_cnt
+                row["lab_count"] += lab_c
+                row["radiology_count"] += rad_c
+                row["other_count"] += oth_c
+                if is_cash:
+                    row["cash_amount"] += bill_tot
+                else:
+                    row["credit_amount"] += bill_tot
+                row["total_amount"] += bill_tot
+
+            results = sorted(daily.values(), key=lambda x: x["date"], reverse=True)
+            for r in results:
+                r["cash_amount"] = round(r["cash_amount"], 2)
+                r["credit_amount"] = round(r["credit_amount"], 2)
+                r["total_amount"] = round(r["total_amount"], 2)
+
+        elif report_type == 'cash_and_credit_records':
+            stream_filter = request.GET.get('stream', 'all').lower()
+            pm_filter = request.GET.get('payment_mode', 'all').lower()
+            outlet_filter = request.GET.get('outlet_code', 'all').strip()
+
+            billtype_map = {}
+            billtype_id_map = {}
+            for bt in db["hospital_billtype"].find({}, {"billTypeNo": 1, "bill_name": 1, "bill_type": 1}):
+                bt_no = bt.get("billTypeNo")
+                bt_name = bt.get("bill_name")
+                bt_id = bt.get("bill_type")
+                if bt_no and bt_name:
+                    billtype_map[str(bt_no).strip()] = str(bt_name).strip()
+                if bt_id is not None and bt_name:
+                    billtype_id_map[str(bt_id).strip()] = str(bt_name).strip()
+
+            def _resolve_bt(doc, fallback):
+                bt_no = doc.get("billTypeNo")
+                if not bt_no and isinstance(doc.get("item"), list) and doc["item"]:
+                    bt_no = doc["item"][0].get("billTypeNo")
+                if bt_no and str(bt_no).strip() in billtype_map:
+                    return billtype_map[str(bt_no).strip()]
+                bt_id = doc.get("bill_type")
+                if bt_id is not None and str(bt_id).strip() in billtype_id_map:
+                    return billtype_id_map[str(bt_id).strip()]
+                return fallback
+
+            def _classify_head_sub(doc, mode_val, is_credit_override=False):
+                pd = doc.get("payment_details") or {}
+                m = str((pd.get("method") if isinstance(pd, dict) else None) or mode_val or "Cash").strip() or "Cash"
+                ml = m.lower()
+                scheme = str(
+                    doc.get("insurance_company")
+                    or doc.get("company_name")
+                    or doc.get("scheme")
+                    or doc.get("credit_type")
+                    or ""
+                ).strip()
+                if ml == "cash" and not is_credit_override and not scheme:
+                    return "Cash Bills", "Cash Bills", "Cash"
+                sub = scheme
+                if not sub:
+                    if any(k in ml for k in ("card", "visa", "rupay", "master")):
+                        sub = m.upper() if "card" in ml else "CARD"
+                    elif any(k in ml for k in ("upi", "gpay", "phonepe")):
+                        sub = m.upper()
+                    elif ml not in ("credit", "insurance", "scheme", ""):
+                        sub = m.upper()
+                    else:
+                        bno = str(doc.get("bill_no") or "")
+                        if "-" in bno:
+                            prefix = bno.split("-", 1)[0].strip()
+                            if prefix and not prefix.isdigit():
+                                sub = prefix.upper()
+                        if not sub:
+                            sub = "CREDIT"
+                return "Credit Bills", sub, m
+
+            def _split_pm(mode_val, amt):
+                m = str(mode_val or 'Cash').strip() or 'Cash'
+                is_cash = m.lower() == 'cash'
+                return m, (round(amt, 2) if is_cash else 0.0), (0.0 if is_cash else round(amt, 2))
+
+            base_q = {
+                "hospital_code": {"$in": [hospital_code, None, "system"]},
+                "branch_code": branch_code,
+            }
+            if outlet_filter and outlet_filter.lower() != 'all':
+                base_q["outlet_code"] = outlet_filter
+
+            if stream_filter in ('all', 'op_reg'):
+                q_op = dict(base_q)
+                q_op["$or"] = [
+                    {"billed_date": {"$gte": start_date, "$lte": end_date}},
+                    {"billed_date": {"$gte": start_date.isoformat(), "$lte": end_date.isoformat()}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ]
+                for b in db['hospital_billing'].find(q_op):
+                    amt = _safe_num(b.get('total_fees'))
+                    head, sub_head, raw_pm = _classify_head_sub(b, b.get('payment_method'))
+                    pm, cash_a, cred_a = _split_pm(raw_pm, amt)
+                    results.append({
+                        "date": b.get('billed_date') or b.get('created_date'),
+                        "bill_no": b.get('bill_number') or '-',
+                        "stream": "OP Registration",
+                        "bill_type": _resolve_bt(b, "REGISTRATION"),
+                        "head": head,
+                        "sub_head": sub_head,
+                        "uhid": b.get('uhid') or '-',
+                        "ip_no": b.get('ip_number') or b.get('ipNumber') or '-',
+                        "patient_name": b.get('patient_name') or '',
+                        "payment_mode": pm,
+                        "cash_amount": cash_a,
+                        "credit_amount": cred_a,
+                        "total_amount": round(amt, 2),
+                        "cashier": b.get('created_by') or '-',
+                    })
+
+            if stream_filter in ('all', 'investigation'):
+                q_inv = dict(base_q)
+                q_inv["is_active"] = {"$ne": False}
+                q_inv["$or"] = [
+                    {"investBillDate": {"$gte": start_date, "$lte": end_date}},
+                    {"investBillDate": {"$gte": start_date.isoformat(), "$lte": end_date.isoformat()}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ]
+                for b in db['hospital_investbilling'].find(q_inv):
+                    amt = _safe_num(b.get('finalPrice') or b.get('total'))
+                    is_cred = str(b.get('customer_type') or '').upper() == 'INSURANCE'
+                    head, sub_head, raw_pm = _classify_head_sub(b, b.get('paymentMethod') or b.get('payment_method'), is_credit_override=is_cred)
+                    pm, cash_a, cred_a = _split_pm(raw_pm, amt)
+                    pname = f"{b.get('firstName', '')} {b.get('lastName', '')}".strip()
+                    results.append({
+                        "date": b.get('investBillDate') or b.get('created_date'),
+                        "bill_no": b.get('investBillNo') or '-',
+                        "stream": "Investigation",
+                        "bill_type": _resolve_bt(b, "Investigation"),
+                        "head": head,
+                        "sub_head": sub_head,
+                        "uhid": b.get('uhid') or '-',
+                        "ip_no": b.get('ipNumber') or b.get('ip_number') or '-',
+                        "patient_name": pname,
+                        "payment_mode": pm,
+                        "cash_amount": cash_a,
+                        "credit_amount": cred_a,
+                        "total_amount": round(amt, 2),
+                        "cashier": b.get('created_by') or '-',
+                    })
+
+            if stream_filter in ('all', 'op_pharmacy'):
+                q_ph = dict(base_q)
+                if not outlet_filter or outlet_filter.lower() == 'all':
+                    q_ph["outlet_code"] = "OLET002"
+                q_ph["is_deleted"] = {"$ne": True}
+                q_ph["bill_no"] = {"$nin": [None, ""]}
+                q_ph["$or"] = [
+                    {"bill_date": {"$gte": start_date, "$lte": end_date}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ]
+                for b in db['hospital_pharmacybilling'].find(q_ph):
+                    amt = _safe_num(b.get('net_amount') or b.get('total_amount'))
+                    is_cred = str(b.get('customer_type') or '').upper() == 'INSURANCE'
+                    head, sub_head, raw_pm = _classify_head_sub(b, b.get('payment_mode'), is_credit_override=is_cred)
+                    pm, cash_a, cred_a = _split_pm(raw_pm, amt)
+                    results.append({
+                        "date": b.get('bill_date') or b.get('created_date'),
+                        "bill_no": b.get('bill_no') or '-',
+                        "stream": "OP Pharmacy",
+                        "bill_type": _resolve_bt(b, "PHARMACY"),
+                        "head": head,
+                        "sub_head": sub_head,
+                        "uhid": b.get('uhid') or '-',
+                        "ip_no": b.get('inpatient_number') or b.get('ip_no') or '-',
+                        "patient_name": b.get('patient_name') or b.get('patientname') or '',
+                        "payment_mode": pm,
+                        "cash_amount": cash_a,
+                        "credit_amount": cred_a,
+                        "total_amount": round(amt, 2),
+                        "cashier": b.get('cashier_id') or b.get('created_by') or '-',
+                    })
+
+            if stream_filter in ('all', 'discharge'):
+                q_dis = dict(base_q)
+                q_dis["is_cancelled"] = {"$ne": True}
+                q_dis["$or"] = [
+                    {"bill_date": {"$gte": start_date, "$lte": end_date}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ]
+                for b in db['hospital_dischargebilling'].find(q_dis):
+                    amt = _safe_num(b.get('net_amount') or b.get('total_amount'))
+                    is_cred = bool(b.get('is_insurance_bill') or str(b.get('customer_type') or '').upper() == 'INSURANCE')
+                    head, sub_head, raw_pm = _classify_head_sub(b, b.get('payment_method') or b.get('payment_mode'), is_credit_override=is_cred)
+                    pm, cash_a, cred_a = _split_pm(raw_pm, amt)
+                    results.append({
+                        "date": b.get('bill_date') or b.get('created_date'),
+                        "bill_no": b.get('bill_no') or '-',
+                        "stream": "Discharge Billing",
+                        "bill_type": _resolve_bt(b, "DISCHARGE"),
+                        "head": head,
+                        "sub_head": sub_head,
+                        "uhid": b.get('uhid') or '-',
+                        "ip_no": b.get('ip_number') or b.get('ipNumber') or '-',
+                        "patient_name": b.get('patient_name') or '',
+                        "payment_mode": pm,
+                        "cash_amount": cash_a,
+                        "credit_amount": cred_a,
+                        "total_amount": round(amt, 2),
+                        "cashier": b.get('created_by') or '-',
+                    })
+
+            if pm_filter == 'cash':
+                results = [r for r in results if r["cash_amount"] > 0]
+            elif pm_filter == 'credit':
+                results = [r for r in results if r["credit_amount"] > 0]
+
+            missing_uhids = list({r["uhid"] for r in results if not r["patient_name"] and r["uhid"] not in ('', '-')})
+            if missing_uhids:
+                pmap = {
+                    p['uhid']: f"{p.get('salutation', '')} {p.get('firstName', '')} {p.get('lastName', '')}".strip() or p.get('name') or ''
+                    for p in db['hospital_patient'].find({"uhid": {"$in": missing_uhids}}, {"uhid": 1, "salutation": 1, "firstName": 1, "lastName": 1, "name": 1})
+                }
+                for r in results:
+                    if not r["patient_name"]:
+                        r["patient_name"] = pmap.get(r["uhid"], "N/A")
+
+            results.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
+
+        elif report_type == 'op_pharmacy_bills':
+            pm_filter = request.GET.get('payment_mode', 'all').lower()
+            outlet_filter = request.GET.get('outlet_code', 'all').strip()
+            ph_query = {
+                "hospital_code": {"$in": [hospital_code, None, "system"]},
+                "branch_code": branch_code,
+                "outlet_code": outlet_filter if (outlet_filter and outlet_filter.lower() != 'all') else "OLET002",
+                "is_deleted": {"$ne": True},
+                "bill_no": {"$nin": [None, ""]},
+                "$or": [
+                    {"bill_date": {"$gte": start_date, "$lte": end_date}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ],
+            }
+            bills = list(db['hospital_pharmacybilling'].find(ph_query).sort("bill_date", -1))
+            uhids = list({b.get('uhid') for b in bills if b.get('uhid')})
+            pmap = {}
+            if uhids:
+                pmap = {
+                    p['uhid']: f"{p.get('salutation', '')} {p.get('firstName', '')} {p.get('lastName', '')}".strip() or p.get('name') or ''
+                    for p in db['hospital_patient'].find({"uhid": {"$in": uhids}}, {"uhid": 1, "salutation": 1, "firstName": 1, "lastName": 1, "name": 1})
+                }
+
+            for b in bills:
+                net_amt = _safe_num(b.get('net_amount') or b.get('total_amount'))
+                pd = b.get('payment_details') or {}
+                pm = str((pd.get('method') if isinstance(pd, dict) else None) or b.get('payment_mode') or 'Cash').strip() or 'Cash'
+                pm_lower = pm.lower()
+                scheme = str(
+                    b.get('insurance_company')
+                    or b.get('company_name')
+                    or b.get('scheme')
+                    or b.get('credit_type')
+                    or ''
+                ).strip()
+                is_cred = str(b.get('customer_type') or '').upper() == 'INSURANCE'
+                is_cash = (pm_lower == 'cash') and not is_cred and not scheme
+                cash_a = round(net_amt, 2) if is_cash else 0.0
+                cred_a = 0.0 if is_cash else round(net_amt, 2)
+
+                if pm_filter == 'cash' and cash_a <= 0:
+                    continue
+                if pm_filter == 'credit' and cred_a <= 0:
+                    continue
+
+                head = "Cash Bills" if is_cash else "Credit Bills"
+                if is_cash:
+                    sub_head = "Cash Bills"
+                elif scheme:
+                    sub_head = scheme
+                elif any(k in pm_lower for k in ("card", "visa", "rupay", "master")):
+                    sub_head = pm.upper() if "card" in pm_lower else "CARD"
+                elif any(k in pm_lower for k in ("upi", "gpay", "phonepe")):
+                    sub_head = pm.upper()
+                elif pm_lower not in ("credit", "insurance", "scheme", ""):
+                    sub_head = pm.upper()
+                else:
+                    sub_head = "CREDIT"
+
+                gross_amt = _safe_num(b.get('total_amount'))
+                disc_amt = _safe_num(b.get('discount_amount')) or (_safe_num(b.get('overall_discount_amount')) + _safe_num(b.get('total_item_discount')))
+                items = b.get('medicine_particulars') if isinstance(b.get('medicine_particulars'), list) else []
+                tax_amt = sum(_safe_num(it.get('CGST_Amt')) + _safe_num(it.get('SGST_Amt')) for it in items if isinstance(it, dict))
+
+                uhid = b.get('uhid') or '-'
+                pname = b.get('patient_name') or b.get('patientname') or pmap.get(uhid, '') or 'N/A'
+                doc_name = resolve_doc_name(b.get('doctor_name') or b.get('doctor_id') or '-')
+
+                results.append({
+                    "bill_no": b.get('bill_no') or '-',
+                    "bill_date": b.get('bill_date') or b.get('created_date'),
+                    "uhid": uhid,
+                    "ip_no": b.get('inpatient_number') or b.get('ip_no') or '-',
+                    "patient_name": pname,
+                    "doctor_name": doc_name,
+                    "bill_type": b.get('bill_type') or "OP Pharmacy",
+                    "head": head,
+                    "sub_head": sub_head,
+                    "payment_mode": pm,
+                    "cash_amount": cash_a,
+                    "credit_amount": cred_a,
+                    "gross_amount": round(gross_amt, 2),
+                    "discount_amount": round(disc_amt, 2),
+                    "tax_amount": round(tax_amt, 2),
+                    "net_amount": round(net_amt, 2),
+                    "billing_status": b.get('billing_status') or 'Paid',
+                    "cashier": b.get('cashier_id') or b.get('created_by') or '-',
+                })
+
         elif report_type == 'summary':
             # Fast summary KPIs for Front Office Dashboard
             bill_q = {
@@ -511,6 +905,44 @@ def front_office_report_view(request):
             dis_bills = list(db['hospital_dischargebilling'].find(q_dis, {"net_amount": 1, "total_amount": 1}))
             total_ip_rev = sum([_safe_num(b.get("net_amount") or b.get("total_amount") or 0) for b in dis_bills])
 
+            q_inv_sum = {
+                "hospital_code": {"$in": [hospital_code, None, "system"]},
+                "branch_code": branch_code,
+                "is_active": {"$ne": False},
+                "$or": [
+                    {"investBillDate": {"$gte": start_date, "$lte": end_date}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ],
+            }
+            total_investigations = db['hospital_investbilling'].count_documents(q_inv_sum)
+
+            q_ph_sum = {
+                "hospital_code": {"$in": [hospital_code, None, "system"]},
+                "branch_code": branch_code,
+                "outlet_code": "OLET002",
+                "is_deleted": {"$ne": True},
+                "bill_no": {"$nin": [None, ""]},
+                "$or": [
+                    {"bill_date": {"$gte": start_date, "$lte": end_date}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ],
+            }
+            total_op_pharmacy_bills = db['hospital_pharmacybilling'].count_documents(q_ph_sum)
+
+            cash_op = sum(
+                _safe_num(b.get("total_fees"))
+                for b in db['hospital_billing'].find(dict(bill_q, payment_method="Cash"), {"total_fees": 1})
+            )
+            cash_inv = sum(
+                _safe_num(b.get("finalPrice") or b.get("total"))
+                for b in db['hospital_investbilling'].find(dict(q_inv_sum, paymentMethod="Cash"), {"finalPrice": 1, "total": 1})
+            )
+            cash_ph = sum(
+                _safe_num(b.get("net_amount") or b.get("total_amount"))
+                for b in db['hospital_pharmacybilling'].find(dict(q_ph_sum, payment_mode="Cash"), {"net_amount": 1, "total_amount": 1})
+            )
+            total_cash_collection = round(cash_op + cash_inv + cash_ph, 2)
+
             summary_data = {
                 "total_op": total_op_all,
                 "total_new_op": total_new_pt,
@@ -519,7 +951,10 @@ def front_office_report_view(request):
                 "total_newborns": total_nb,
                 "total_admissions": total_adm,
                 "total_discharges": total_dis,
-                "total_ip_collection": round(total_ip_rev, 2)
+                "total_ip_collection": round(total_ip_rev, 2),
+                "total_investigations": total_investigations,
+                "total_op_pharmacy_bills": total_op_pharmacy_bills,
+                "total_cash_collection": total_cash_collection,
             }
             return Response(serialize_doc(summary_data), status=200)
 
