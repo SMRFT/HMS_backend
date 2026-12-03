@@ -1370,12 +1370,18 @@ def room_enquiry_view(request):
             patient_info["high_risk_reason"]  = str(admission.get("high_risk_reason") or "")
             patient_info["high_risk_date"]    = _to_ist_iso(admission.get("high_risk_date")) or ""
 
+            is_discharged_adm = bool(admission.get("is_discharged", False))
+            is_cancelled_adm  = bool(admission.get("is_cancelled", False))
+            is_admitted_adm   = bool(admission.get("is_admitted", False))
+            is_active_adm     = is_admitted_adm and not is_discharged_adm and not is_cancelled_adm
+            patient_info["is_discharged"] = is_discharged_adm
+
             details = _safe_list(admission.get("room_details"))
             shifts  = _safe_list(admission.get("roomShitingDetails"))
             shifts  = [s for s in shifts if isinstance(s, dict)]
             details = [d for d in details if isinstance(d, dict)]
 
-            active_shifts = [s for s in shifts if bool(s.get("is_roomActive", False))]
+            active_shifts = [s for s in shifts if bool(s.get("is_roomActive", False))] if is_active_adm else []
             active_shift  = None
             if active_shifts:
                 try:
@@ -1391,8 +1397,9 @@ def room_enquiry_view(request):
                     continue
 
                 canonical_room = room_resolver(raw_room)
-                is_room_active = bool(shift.get("is_roomActive", False))
+                is_room_active = is_active_adm and bool(shift.get("is_roomActive", False))
                 is_cleaned     = bool(shift.get("is_roomCleaned", False))
+                shift_id_val   = str(shift.get("shifting_id") or "")
 
                 if active_shift and shift == active_shift:
                     status       = "Occupied"
@@ -1416,6 +1423,8 @@ def room_enquiry_view(request):
                             "status":        status,
                             "patient":       patient_data,
                             "ip_number":     ip_number,
+                            "shifting_id":   shift_id_val,
+                            "is_discharged": is_discharged_adm,
                             "is_roomCleaned": is_cleaned,
                         }
 
@@ -1427,8 +1436,9 @@ def room_enquiry_view(request):
                     continue
 
                 canonical_room = room_resolver(raw_room)
-                is_room_active = bool(entry.get("is_roomActive", False))
+                is_room_active = is_active_adm and bool(entry.get("is_roomActive", False))
                 is_cleaned     = bool(entry.get("is_roomCleaned", False))
+                entry_id_val   = str(entry.get("room_entry_id") or "")
 
                 if is_room_active:
                     status       = "Occupied"
@@ -1447,18 +1457,13 @@ def room_enquiry_view(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None:
+                    if existing is None or (existing.get("status") != "Occupied" and status == "Occupied"):
                         admission_map[k] = {
                             "status":        status,
                             "patient":       patient_data,
                             "ip_number":     ip_number,
-                            "is_roomCleaned": is_cleaned,
-                        }
-                    elif existing.get("status") != "Occupied" and status == "Occupied":
-                        admission_map[k] = {
-                            "status":        status,
-                            "patient":       patient_data,
-                            "ip_number":     ip_number,
+                            "shifting_id":   entry_id_val,
+                            "is_discharged": is_discharged_adm,
                             "is_roomCleaned": is_cleaned,
                         }
 
@@ -1505,8 +1510,9 @@ def room_enquiry_view(request):
                 key        = (r_num_str, bed_number)
                 alt_key    = (_clean_room_str(r_num_str), bed_number.upper())
 
-                # 1. Maintenance / blocked
-                if bool(bed.get("blocked", False)) or str(bed.get("bed_status", "")).lower() == "blocked":
+                # 1. Maintenance / blocked (room-level or bed-level)
+                room_is_blocked = str(room_doc.get("room_status", "")).strip().lower() == "blocked"
+                if room_is_blocked or bool(bed.get("blocked", False)) or str(bed.get("bed_status", "")).lower() == "blocked":
                     beds_data.append({
                         "bed_number": bed_number,
                         "status":     "Maintenance",
@@ -1525,6 +1531,8 @@ def room_enquiry_view(request):
                         "patient":        info["patient"],
                         "booking":        None,
                         "ip_number":      info["ip_number"],
+                        "shifting_id":    info.get("shifting_id", ""),
+                        "is_discharged":  info.get("is_discharged", False),
                         "is_roomCleaned": info["is_roomCleaned"],
                     })
                     continue
@@ -1992,7 +2000,7 @@ def get_active_admission(request):
             booking = hms_db["hospital_roombooking"].find_one({
                 "ip_number": adm_ip,
                 "is_booked": True,
-                "room_shifted": False
+                "room_shifted": {"$ne": True}
             })
             if booking:
                 has_reservation = True
@@ -2224,7 +2232,22 @@ def room_shifting_view(request):
             client, hms_db = _get_hms_db()
             _ensure_room_indexes(hms_db)
 
+            hospital_code = (
+                request.data.get("auth-hospital-code") or
+                request.headers.get("auth-hospital-code") or
+                "system"
+            )
+            branch_code = (
+                request.data.get("auth-branch-code") or
+                request.headers.get("Branch-Code") or
+                "system"
+            )
+
             adm_query = {"roomShitingDetails.0": {"$exists": True}}
+            if hospital_code and hospital_code != "system":
+                adm_query["hospital_code"] = hospital_code
+            if branch_code and branch_code != "system":
+                adm_query["branch_code"] = branch_code
             if uhid:
                 adm_query["uhid"] = {"$regex": f"^{re.escape(uhid)}", "$options": "i"} if len(uhid) < 6 else uhid
             if ip_number:
@@ -2296,8 +2319,8 @@ def room_shifting_view(request):
                         "ipserial_number":  str(admission.get("ipserial_number") or ""),
                         "patient_name":     "",
                         "shifting_id":      str(shift.get("shifting_id",      "")),
-                        "oldRoomNo":        str(shift.get("oldRoomNo",        old_room_no)),
-                        "oldBedNo":         str(shift.get("oldBedNo",         old_bed_no)),
+                        "oldRoomNo":        str(shift.get("oldRoomNo") or old_room_no),
+                        "oldBedNo":         str(shift.get("oldBedNo") or old_bed_no),
                         "newRoomNo":        str(shift.get("newRoomNo",        "")),
                         "newBedNo":         str(shift.get("newBedNo",         "")),
                         "shiftingDateTime": _to_ist_iso(shift.get("shiftingDateTime")) or "",
@@ -2356,18 +2379,27 @@ def room_shifting_view(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            # Direct lookup without Djongo boolean negation crash
+            # Direct active-admission lookup (Mongo first so UHID never picks a prior discharged stay)
+            client, hms_db = _get_hms_db()
             admission = None
+            active_doc = None
             if ip_number:
-                admission = Admission.objects.filter(ipNumber=ip_number).first()
-            if not admission and uhid:
-                admission = Admission.objects.filter(uhid=uhid).first()
-
-            if not admission:
-                # Direct Mongo lookup for active admission matching either identifier
-                client, hms_db = _get_hms_db()
+                active_doc = hms_db["hospital_admission"].find_one({
+                    "ipNumber": ip_number,
+                    "is_admitted": True,
+                    "is_discharged": {"$ne": True},
+                    "is_cancelled": {"$ne": True},
+                }, {"ipNumber": 1})
+            if not active_doc and uhid:
+                active_doc = hms_db["hospital_admission"].find_one({
+                    "uhid": uhid,
+                    "is_admitted": True,
+                    "is_discharged": {"$ne": True},
+                    "is_cancelled": {"$ne": True},
+                }, {"ipNumber": 1}, sort=[("admissionDateTime", -1), ("_id", -1)])
+            if not active_doc:
                 search_vals = list({v for v in [ip_number, uhid] if v})
-                m_doc = hms_db["hospital_admission"].find_one({
+                active_doc = hms_db["hospital_admission"].find_one({
                     "$or": [
                         {"ipNumber": {"$in": search_vals}},
                         {"uhid": {"$in": search_vals}},
@@ -2375,11 +2407,31 @@ def room_shifting_view(request):
                     "is_admitted": True,
                     "is_discharged": {"$ne": True},
                     "is_cancelled": {"$ne": True},
-                }, sort=[("admissionDateTime", -1), ("_id", -1)])
-                if m_doc:
-                    admission = Admission.objects.filter(ipNumber=m_doc.get("ipNumber")).first()
+                }, {"ipNumber": 1}, sort=[("admissionDateTime", -1), ("_id", -1)])
+
+            if active_doc and active_doc.get("ipNumber"):
+                admission = Admission.objects.filter(ipNumber=str(active_doc["ipNumber"])).first()
 
             if not admission:
+                # Check if an inactive/discharged admission exists to give a clear error
+                search_vals = list({v for v in [ip_number, uhid] if v})
+                existing_adm = hms_db["hospital_admission"].find_one({
+                    "$or": [
+                        {"ipNumber": {"$in": search_vals}},
+                        {"uhid": {"$in": search_vals}},
+                    ]
+                }, {"ipNumber": 1, "is_discharged": 1, "is_cancelled": 1, "is_admitted": 1},
+                   sort=[("admissionDateTime", -1), ("_id", -1)])
+                if existing_adm:
+                    status_desc = (
+                        "discharged" if existing_adm.get("is_discharged") is True
+                        else "cancelled" if existing_adm.get("is_cancelled") is True
+                        else "not currently admitted"
+                    )
+                    return Response(
+                        {"success": False, "error": f"Patient admission {existing_adm.get('ipNumber') or ip_number or uhid} is not currently active ({status_desc})."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 return Response(
                     {"success": False, "error": "No active admission found for this IP Number / UHID"},
                     status=status.HTTP_404_NOT_FOUND,
@@ -2390,6 +2442,94 @@ def room_shifting_view(request):
                     {"success": False, "error": f"Patient admission {admission.ipNumber} is not currently active (discharged or not admitted)."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+            # ── Validate target room & bed availability ───────────────────────
+            hospital_code = getattr(admission, "hospital_code", None) or request.headers.get("auth-hospital-code")
+            room_filter = {"is_active": True}
+            if hospital_code and hospital_code != "system":
+                room_filter["hospital_code"] = hospital_code
+            all_rooms = list(hms_db["hospital_room"].find(room_filter))
+            room_resolver = _build_room_resolver(all_rooms)
+            target_can_room = room_resolver(new_room)
+            target_clean_room = _clean_room_str(target_can_room)
+            target_bed_upper = new_bed.upper()
+
+            for r_doc in all_rooms:
+                if _clean_room_str(str(r_doc.get("room_number") or "")) == target_clean_room:
+                    if str(r_doc.get("room_status") or "").strip().lower() == "blocked":
+                        return Response(
+                            {"success": False, "error": f"Room {new_room} is under maintenance / blocked."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    for b_doc in _safe_list(r_doc.get("beds")):
+                        if isinstance(b_doc, dict) and str(b_doc.get("bed_number") or "").strip().upper() == target_bed_upper:
+                            if bool(b_doc.get("blocked", False)) or str(b_doc.get("bed_status") or "").strip().lower() == "blocked":
+                                return Response(
+                                    {"success": False, "error": f"Room {new_room} / Bed {new_bed} is under maintenance / blocked."},
+                                    status=status.HTTP_400_BAD_REQUEST,
+                                )
+
+            # Check if target bed is occupied or uncleaned by any active/recent admission
+            recent_dt = datetime.now() - timedelta(days=7)
+            occ_query = {
+                "$or": [
+                    {"is_admitted": True, "is_discharged": False, "is_cancelled": {"$ne": True}},
+                    {"is_discharged": True, "lastmodified_date": {"$gte": recent_dt}, "room_details.is_roomCleaned": False},
+                    {"is_discharged": True, "lastmodified_date": {"$gte": recent_dt}, "roomShitingDetails.is_roomCleaned": False},
+                ]
+            }
+            if hospital_code and hospital_code != "system":
+                occ_query["hospital_code"] = hospital_code
+            for other_adm in hms_db["hospital_admission"].find(
+                occ_query, {"ipNumber": 1, "is_admitted": 1, "is_discharged": 1, "is_cancelled": 1, "room_details": 1, "roomShitingDetails": 1}
+            ):
+                other_ip = str(other_adm.get("ipNumber") or "").strip()
+                other_active = bool(other_adm.get("is_admitted")) and not bool(other_adm.get("is_discharged")) and not bool(other_adm.get("is_cancelled"))
+                for s in _safe_list(other_adm.get("roomShitingDetails")):
+                    if not isinstance(s, dict):
+                        continue
+                    sr = _clean_room_str(room_resolver(str(s.get("newRoomNo") or s.get("roomNo") or "").strip()))
+                    sb = str(s.get("newBedNo") or s.get("bedNo") or "").strip().upper()
+                    if sr == target_clean_room and sb == target_bed_upper:
+                        if other_active and s.get("is_roomActive"):
+                            if other_ip != str(admission.ipNumber).strip():
+                                return Response(
+                                    {"success": False, "error": f"Room {new_room} / Bed {new_bed} is currently occupied by IP {other_ip}."},
+                                    status=status.HTTP_409_CONFLICT,
+                                )
+                        elif not s.get("is_roomCleaned", False):
+                            return Response(
+                                {"success": False, "error": f"Room {new_room} / Bed {new_bed} is not cleaned yet. Please mark it clean in Room Enquiry first."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                for d in _safe_list(other_adm.get("room_details")):
+                    if not isinstance(d, dict):
+                        continue
+                    dr = _clean_room_str(room_resolver(str(d.get("roomNo") or "").strip()))
+                    db = str(d.get("bedNo") or "").strip().upper()
+                    if dr == target_clean_room and db == target_bed_upper:
+                        if other_active and d.get("is_roomActive"):
+                            if other_ip != str(admission.ipNumber).strip():
+                                return Response(
+                                    {"success": False, "error": f"Room {new_room} / Bed {new_bed} is currently occupied by IP {other_ip}."},
+                                    status=status.HTTP_409_CONFLICT,
+                                )
+                        elif not d.get("is_roomCleaned", False):
+                            return Response(
+                                {"success": False, "error": f"Room {new_room} / Bed {new_bed} is not cleaned yet. Please mark it clean in Room Enquiry first."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+
+            # Check if target bed is reserved for a different IP
+            for bk in hms_db["hospital_roombooking"].find({"is_booked": True, "room_shifted": {"$ne": True}}):
+                br = _clean_room_str(room_resolver(str(bk.get("room_number") or "").strip()))
+                bb = str(bk.get("bed_number") or "").strip().upper()
+                bip = str(bk.get("ip_number") or "").strip()
+                if br == target_clean_room and bb == target_bed_upper and bip and bip != str(admission.ipNumber).strip():
+                    return Response(
+                        {"success": False, "error": f"Room {new_room} / Bed {new_bed} is reserved for IP {bip}."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
 
             # ── Multiple Shifting Support: resolve current active room ────────
             existing_shiftings = _safe_list(admission.roomShitingDetails)

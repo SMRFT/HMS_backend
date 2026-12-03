@@ -461,6 +461,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/preliminary-approve-summary(?:/[^/]+)+/$': 'HMS-P-SUMPA',                  
     r'^/_b_a_c_k_e_n_d/HMS/approve-summary(?:/[^/]+)+/$': 'HMS-P-SUMA',                  
     r'^/_b_a_c_k_e_n_d/HMS/delete-summary(?:/[^/]+)+/$': 'HMS-P-SUMD',                  
+    r'^/_b_a_c_k_e_n_d/HMS/revert-summary(?:/[^/]+)+/$': 'HMS-P-SUMD',                  
     r'^/_b_a_c_k_e_n_d/HMS/get-editsummary(?:/[^/]+)+/$': 'HMS-P-SUM',                  
     r'^/_b_a_c_k_e_n_d/HMS/update-summary(?:/[^/]+)+/$': 'HMS-P-SUME',                  
     r'^/_b_a_c_k_e_n_d/HMS/patient-investigations(?:/[^/]+)+/$': 'HMS-P-SUM', 
@@ -562,6 +563,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/velavan/invoices/update(?:/[^/]+)+/$': 'HMS-P-VINE',     
     r'^/_b_a_c_k_e_n_d/HMS/velavan/invoices/approve(?:/[^/]+)+/$': 'HMS-P-VINA',   
     r'^/_b_a_c_k_e_n_d/HMS/implant/requests/report/?(\?.*)?$': 'HMS-P-OTIRV',   
+    r'^/_b_a_c_k_e_n_d/HMS/implant/requests/pending-count/?(\?.*)?$': 'HMS-P-OTIRV',   
     r'^/_b_a_c_k_e_n_d/HMS/velavan/purchase-return/?(\?.*)?$': 'HMS-P-VIN', 
     r'^/_b_a_c_k_e_n_d/HMS/velavan/purchase-return/list/?(\?.*)?$': 'HMS-P-VINR', 
     

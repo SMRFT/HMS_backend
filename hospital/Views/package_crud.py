@@ -8,6 +8,7 @@ from pyauth.auth import HasRoleAndDataPermission
 from datetime import datetime
 from bson import ObjectId
 import os
+import re
 import json
 import logging
 
@@ -68,15 +69,52 @@ def get_packages(request):
         query = {"is_active": True}
 
         outlet = request.query_params.get('outlet', '').strip()
-        if outlet:
-            query['outlet_code'] = {'$regex': outlet, '$options': 'i'}
-
         search = request.query_params.get('search', '').strip()
-        if search:
-            query['$or'] = [
-                {'packageName': {'$regex': search, '$options': 'i'}},
-                {'outlet_code': {'$regex': search, '$options': 'i'}},
+
+        def _matching_outlet_codes(term):
+            pat = re.escape(term)
+            return [
+                o["outlet_code"]
+                for o in db["hospital_outlets"].find(
+                    {
+                        "$or": [
+                            {"outlet_name": {"$regex": pat, "$options": "i"}},
+                            {"outlet_code": {"$regex": pat, "$options": "i"}},
+                        ]
+                    },
+                    {"outlet_code": 1, "_id": 0},
+                )
+                if o.get("outlet_code")
             ]
+
+        and_conditions = []
+        if outlet:
+            outlet_pat = re.escape(outlet)
+            matched_codes = _matching_outlet_codes(outlet)
+            outlet_or = [
+                {'outlet_code': {'$regex': outlet_pat, '$options': 'i'}},
+                {'outlet': {'$regex': outlet_pat, '$options': 'i'}},
+            ]
+            if matched_codes:
+                outlet_or.append({'outlet_code': {'$in': matched_codes}})
+            and_conditions.append({'$or': outlet_or})
+
+        if search:
+            search_pat = re.escape(search)
+            matched_codes = _matching_outlet_codes(search)
+            search_or = [
+                {'packageName': {'$regex': search_pat, '$options': 'i'}},
+                {'outlet_code': {'$regex': search_pat, '$options': 'i'}},
+                {'outlet': {'$regex': search_pat, '$options': 'i'}},
+            ]
+            if matched_codes:
+                search_or.append({'outlet_code': {'$in': matched_codes}})
+            and_conditions.append({'$or': search_or})
+
+        if len(and_conditions) == 1:
+            query.update(and_conditions[0])
+        elif len(and_conditions) > 1:
+            query['$and'] = and_conditions
 
         packages = [serialize_doc(p) for p in collection.find(query, {
             "_id": 1, "packageNo": 1, "packageName": 1,

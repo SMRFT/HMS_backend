@@ -3,7 +3,8 @@ from rest_framework.response import Response
 from rest_framework import status
 from pymongo import MongoClient
 import os
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
 from pyauth.auth import HasRoleAndDataPermission
 from bson import Decimal128, ObjectId
 
@@ -43,6 +44,93 @@ def _safe_num(val):
         return float(val)
     except Exception:
         return 0.0
+
+
+def _to_ist_dt(val):
+    """Parse datetime or ISO/date string to naive IST datetime."""
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        if val.tzinfo is not None:
+            return (val.replace(tzinfo=None) + timedelta(hours=5, minutes=30)) if val.utcoffset().total_seconds() == 0 else val.replace(tzinfo=None)
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    for fmt in (
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+    ):
+        try:
+            dt = datetime.strptime(s[:len(fmt) + (3 if ".%f" in fmt else 0)], fmt)
+            if s.endswith("Z"):
+                dt = dt + timedelta(hours=5, minutes=30)
+            return dt
+        except Exception:
+            pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = (dt.astimezone().replace(tzinfo=None))
+        return dt
+    except Exception:
+        return None
+
+
+def _extract_payment_split(doc, total_amt):
+    """
+    Classify a bill's payment into (payment_mode_label, cash_amount, credit_amount).
+    'Credit' includes Card, UPI, Cheque, NEFT, Insurance, Corporate Credit, etc.
+    """
+    raw_pd = doc.get("payment_details") or doc.get("paymentDetails")
+    if isinstance(raw_pd, str):
+        try:
+            raw_pd = json.loads(raw_pd)
+        except Exception:
+            raw_pd = None
+
+    mode_str = str(
+        doc.get("payment_mode")
+        or doc.get("paymentMode")
+        or (raw_pd.get("method") if isinstance(raw_pd, dict) else "")
+        or (raw_pd.get("paymentMode") if isinstance(raw_pd, dict) else "")
+        or ""
+    ).strip()
+
+    # Check if customer is Insurance / Credit
+    cust_type = str(doc.get("customer_type") or doc.get("customerType") or "").strip().lower()
+    if cust_type in ("insurance", "credit", "corporate", "tpa") and not mode_str:
+        return "Credit / Insurance", 0.0, round(total_amt, 2)
+
+    # Check multiple payment breakdown if dict/list
+    if isinstance(raw_pd, dict):
+        cash_val = _safe_num(raw_pd.get("cash") or raw_pd.get("Cash"))
+        non_cash_val = sum(
+            _safe_num(raw_pd.get(k))
+            for k in ("card", "Card", "upi", "UPI", "cheque", "Cheque", "neft", "NEFT", "online", "Online", "credit", "Credit")
+        )
+        if cash_val > 0 or non_cash_val > 0:
+            label = "Multiple" if (cash_val > 0 and non_cash_val > 0) else ("Cash" if cash_val > 0 else (mode_str or "Credit/Card/UPI"))
+            return label, round(cash_val, 2), round(non_cash_val, 2)
+
+    ml = mode_str.lower()
+    if not ml or ml == "cash":
+        return (mode_str or "Cash"), round(total_amt, 2), 0.0
+    return mode_str, 0.0, round(total_amt, 2)
+
+
+def _date_range_or(field_names, start_date, end_date, start_str, end_str):
+    clauses = []
+    for f in field_names:
+        clauses.append({f: {"$gte": start_date, "$lte": end_date}})
+        clauses.append({f: {"$gte": start_date.isoformat(), "$lte": end_date.isoformat()}})
+        clauses.append({f: {"$gte": start_str, "$lte": end_str + " 23:59:59"}})
+    return {"$or": clauses}
 
 def get_doctor_mapping():
     try:

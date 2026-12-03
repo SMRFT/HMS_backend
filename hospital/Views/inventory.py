@@ -625,8 +625,9 @@ def pharmacy_item_view(request, pk=None):
                     it["category_name"] = str(raw_cat).upper() if raw_cat else ""
 
                     comp_val = str(it.get("chemical_composition") or "").strip()
-                    raw_comp = comp_map.get(comp_val) or comp_map.get(comp_val.lower()) or comp_val
-                    it["chemical_composition_name"] = str(raw_comp).upper() if raw_comp else ""
+                    raw_comp = comp_map.get(comp_val) or comp_map.get(comp_val.lower()) or ("" if comp_val.isdigit() else comp_val)
+                    comp_upper = str(raw_comp).strip().upper() if raw_comp else ""
+                    it["chemical_composition_name"] = "" if comp_upper == "NONE" else comp_upper
 
                 docs.sort(key=lambda x: str(x.get("item_name") or "").upper())
                 return docs
@@ -1229,7 +1230,13 @@ def grn_view(request, pk=None):
 
             if cat_f and cat_f.upper() != "ALL":
                 cat_upper = cat_f.upper()
-                if "IP" in cat_upper or cat_upper == "OLET001":
+                if "OPENING" in cat_upper:
+                    cat_or = [
+                        {"purchase_category": {"$regex": r"OPENING", "$options": "i"}},
+                        {"grn_type": {"$regex": r"OPENING", "$options": "i"}},
+                        {"grn_number": {"$regex": r"OPEN", "$options": "i"}},
+                    ]
+                elif "IP" in cat_upper or cat_upper == "OLET001":
                     cat_or = [
                         {"purchase_category": {"$regex": r"^IP\b|_IP$|IP PHARMACY", "$options": "i"}},
                         {"outlet_code": "OLET001"},
@@ -1240,12 +1247,6 @@ def grn_view(request, pk=None):
                         {"purchase_category": {"$regex": r"^OP\b|^MEDICINE_PURCHASE$|OP PHARMACY", "$options": "i"}},
                         {"outlet_code": "OLET002"},
                         {"grn_number": {"$regex": r"^OP/", "$options": "i"}},
-                    ]
-                elif "OPENING" in cat_upper:
-                    cat_or = [
-                        {"purchase_category": {"$regex": r"OPENING", "$options": "i"}},
-                        {"grn_type": {"$regex": r"OPENING", "$options": "i"}},
-                        {"grn_number": {"$regex": r"OPEN", "$options": "i"}},
                     ]
                 elif "DRUG" in cat_upper or cat_upper == "OLET006":
                     cat_or = [
@@ -1366,6 +1367,27 @@ def grn_view(request, pk=None):
                 created_date=timezone.now(),
                 is_active=True,
             )
+            v_name = payload.get("vendor_name")
+            if not v_name and payload.get("vendor_id"):
+                try:
+                    _, db = get_hms_db()
+                    v_doc = db["hospital_vendor"].find_one(
+                        {"vendor_id": {"$in": [payload.get("vendor_id"), str(payload.get("vendor_id"))]}},
+                        {"name": 1}
+                    )
+                    if v_doc:
+                        v_name = v_doc.get("name")
+                except Exception:
+                    pass
+            if v_name:
+                try:
+                    _, db = get_hms_db()
+                    db["hospital_grn"].update_one(
+                        {"draft_number": saved.draft_number},
+                        {"$set": {"vendor_name": v_name}}
+                    )
+                except Exception:
+                    pass
             return Response({"success": True, "data": _enrich_grn_items([GRNSerializer(saved).data])[0]}, status=201)
  
         logger.error("GRN POST errors: %s", serializer.errors)
@@ -1484,6 +1506,27 @@ def grn_view(request, pk=None):
 
         now_ts = timezone.now()
         client, hms_db = get_hms_db()
+
+        # Ensure vendor_name is persisted on MongoDB document
+        v_name = incoming.get("vendor_name")
+        if not v_name and incoming.get("vendor_id") and hms_db is not None:
+            try:
+                v_doc = hms_db["hospital_vendor"].find_one(
+                    {"vendor_id": {"$in": [incoming.get("vendor_id"), str(incoming.get("vendor_id"))]}},
+                    {"name": 1}
+                )
+                if v_doc:
+                    v_name = v_doc.get("name")
+            except Exception:
+                pass
+        if v_name and hms_db is not None:
+            try:
+                hms_db["hospital_grn"].update_one(
+                    {"draft_number": saved.draft_number},
+                    {"$set": {"vendor_name": v_name}}
+                )
+            except Exception:
+                pass
 
         if going_verified:
             # Stock is NOT added on verification. Only status and verified audit info updated.
@@ -2429,18 +2472,49 @@ def pharmacy_item_purchase_history(request):
         if str(item_id).isdigit():
             id_list.append(int(item_id))
         id_list.append(str(item_id))
+        id_str_set = {str(x) for x in id_list}
 
-        # Query GRNs containing this item (supporting both embedded arrays and serialized JSON strings)
-        query = {
-            "$or": [
-                {"items.item_id": {"$in": id_list}},
-                {"items": {"$regex": f'"item_id":\\s*({item_id}\\b|"{item_id}")'}}
-            ]
-        }
+        # Resolve item_name so legacy GRNs (which may have an older item_id) still match by name
+        item_doc = db["hospital_pharmacyitem"].find_one({"item_id": {"$in": id_list}}, {"item_name": 1, "_id": 0})
+        target_name = str((item_doc or {}).get("item_name") or "").strip().upper()
+        target_name_norm = re.sub(r"\s+", " ", target_name)
+
+        # 1. Indexed lookup on hospital_pharmacystock first (~ms) to collect all GRN numbers for this item
+        stock_cursor = list(db["hospital_pharmacystock"].find({"item_id": {"$in": id_list}}))
+
+        grn_candidates = set()
+        missing_grn_batches = []
+        for s in stock_cursor:
+            gn = str(s.get("grn_number") or "").strip()
+            if not gn or gn == "—":
+                bn = str(s.get("batch_number") or s.get("batch_no") or s.get("batch") or "").strip()
+                if bn and bn != "—" and bn not in missing_grn_batches:
+                    missing_grn_batches.append(bn)
+                continue
+            grn_candidates.add(gn)
+            m = re.search(r'(\d{4})/0*(\d+)', gn)
+            if m:
+                yr, seq = m.groups()
+                for pad in (4, 5, 6):
+                    s_pad = seq.zfill(pad)
+                    grn_candidates.add(f"{yr}/{s_pad}")
+                    grn_candidates.add(f"OP/{yr}/{s_pad}")
+                    grn_candidates.add(f"IP/{yr}/{s_pad}")
+
+        # 2. Indexed lookup on hospital_grn using items.item_id_1 and grn_number_1
+        or_clauses = [{"items.item_id": {"$in": id_list}}]
+        if grn_candidates:
+            or_clauses.append({"grn_number": {"$in": list(grn_candidates)}})
+        if missing_grn_batches:
+            or_clauses.append({"items.batch": {"$in": missing_grn_batches}})
+            batch_pattern = "|".join(re.escape(b) for b in missing_grn_batches[:25])
+            or_clauses.append({"items": {"$regex": batch_pattern}})
+        query = {"$or": or_clauses} if len(or_clauses) > 1 else or_clauses[0]
         grns = list(db["hospital_grn"].find(
             query,
             {
                 "grn_number": 1,
+                "draft_number": 1,
                 "date": 1,
                 "vendor_id": 1,
                 "vendor_name": 1,
@@ -2473,6 +2547,7 @@ def pharmacy_item_purchase_history(request):
         all_records = []
         suppliers_set = {}
         seen_grn_batches = set()
+        seen_batches_from_grn = set()
 
         def _safe_fmt(v, decimals=2, fallback="0.00"):
             if v is None or v == "":
@@ -2483,6 +2558,11 @@ def pharmacy_item_purchase_history(request):
                 return f"{f:.{decimals}f}"
             except (ValueError, TypeError):
                 return str(v)
+
+        def _norm_grn_key(grn_s, batch_s):
+            m = re.search(r'(\d{4})/0*(\d+)', str(grn_s or ''))
+            g_norm = f"{m.group(1)}/{m.group(2)}" if m else str(grn_s or '').strip().upper()
+            return (g_norm, str(batch_s or '').strip().upper())
 
         for g in grns:
             vid = g.get("vendor_id")
@@ -2523,45 +2603,73 @@ def pharmacy_item_purchase_history(request):
                 if not isinstance(itm, dict):
                     continue
                 cur_id = itm.get("item_id")
-                if cur_id in id_list or str(cur_id) in [str(x) for x in id_list]:
+                itm_name_norm = re.sub(
+                    r"\s+", " ",
+                    str(itm.get("item_name") or itm.get("name") or itm.get("medicine_name") or "").strip().upper()
+                )
+                id_matched = cur_id is not None and str(cur_id) in id_str_set
+                name_matched = bool(target_name_norm and itm_name_norm == target_name_norm)
+                if id_matched or name_matched:
                     batch_no = str(itm.get("batch") or itm.get("batch_number") or itm.get("batch_no") or "—").strip()
-                    grn_no = str(g.get("grn_number") or g.get("invoice_no") or "—").strip()
+                    grn_no = str(g.get("grn_number") or g.get("draft_number") or g.get("invoice_no") or "—").strip()
                     seen_grn_batches.add((grn_no, batch_no))
+                    seen_grn_batches.add(_norm_grn_key(grn_no, batch_no))
+                    if batch_no and batch_no != "—":
+                        seen_batches_from_grn.add(batch_no.upper())
 
                     exp = itm.get("expiry")
                     if not exp and (itm.get("expiry_year") or itm.get("expiry_month")):
                         exp = f"{itm.get('expiry_year', '')}/{itm.get('expiry_month', '')}"
 
-                    p_rate = itm.get("packing_price") or itm.get("purchase_cost") or itm.get("unit_price") or itm.get("rate") or "0"
-                    mrp = itm.get("mrp") or itm.get("MRP") or "0"
-                    p_cost = itm.get("purchase_cost") or itm.get("purchase_cost_display") or itm.get("packing_price") or p_rate
+                    # Packing & quantities (read directly from stored GRN fields)
+                    packing_raw = itm.get("packing") or itm.get("pack_size") or "1"
+                    unit_val = str(itm.get("unit") or itm.get("pack_unit") or "")
+                    qty_val = str(itm.get("quantity") or itm.get("qty") or "0")
+                    free_val = str(itm.get("free") if itm.get("free") is not None else (itm.get("free_qty") or "0"))
+
+                    # Stored GRN price fields (no recalculation)
+                    pack_price_raw = itm.get("packing_price") or itm.get("pack_price") or ""
+                    unit_price_raw = itm.get("unit_price") or itm.get("rate") or pack_price_raw or "0"
+                    unit_mrp_raw = itm.get("unit_mrp") or itm.get("mrp") or itm.get("MRP") or itm.get("retail_price") or itm.get("max_retail_price") or "0"
+                    pack_mrp_raw = itm.get("pack_mrp") or itm.get("max_packing_mrp") or itm.get("packing_mrp") or ""
+                    unit_cost_raw = itm.get("purchase_cost_display") or itm.get("unit_cost") or itm.get("purchase_cost") or unit_price_raw
+                    tot_cost_raw = itm.get("purchase_cost") or itm.get("total_purchase_cost") or ""
 
                     cst_val = itm.get("cst_amt") or itm.get("cgst_amt") or itm.get("CGST_Amt") or "0.00"
                     tps_val = itm.get("tps_amt") or itm.get("sgst_amt") or itm.get("SGST_Amt") or "0.00"
                     selling_val = itm.get("selling_price") or itm.get("selling_rate") or itm.get("sellingratrcal") or ""
                     margin_val = itm.get("margin") or ""
 
-                    p_rate_fmt = _safe_fmt(p_rate)
-                    mrp_fmt = _safe_fmt(mrp)
-                    p_cost_fmt = _safe_fmt(p_cost)
+                    p_rate_fmt = _safe_fmt(unit_price_raw)
+                    packing_price_fmt = _safe_fmt(pack_price_raw, fallback="") if pack_price_raw else ""
+                    mrp_fmt = _safe_fmt(unit_mrp_raw)
+                    pack_mrp_fmt = _safe_fmt(pack_mrp_raw, fallback="") if pack_mrp_raw else ""
+                    p_cost_fmt = _safe_fmt(unit_cost_raw)
+                    tot_cost_fmt = _safe_fmt(tot_cost_raw, fallback="") if tot_cost_raw else ""
                     cst_fmt = _safe_fmt(cst_val)
                     tps_fmt = _safe_fmt(tps_val)
                     selling_fmt = _safe_fmt(selling_val, fallback="") if selling_val else ""
                     margin_fmt = _safe_fmt(margin_val, fallback="") if margin_val else ""
 
-                    free_val = str(itm.get("free") if itm.get("free") is not None else "0")
                     p_cst_val = str(itm.get("p_cst") or itm.get("purchase_cst") or itm.get("cgst_percent") or itm.get("CGST_Percentage") or "0")
-                    p_tps_val = str(itm.get("p_tps") or itm.get("purchase_tax_rate") or itm.get("purchase_tps") or itm.get("sgst_percent") or itm.get("SGST_Percentage") or "0")
-                    try:
-                        cgst_f = float(p_cst_val)
-                    except (ValueError, TypeError):
-                        cgst_f = 0.0
-                    try:
-                        sgst_f = float(p_tps_val)
-                    except (ValueError, TypeError):
-                        sgst_f = 0.0
-                    tot_tax = cgst_f + sgst_f
-                    tax_disp = f"{int(tot_tax) if tot_tax.is_integer() else tot_tax:.1f}%" if tot_tax > 0 else "0%"
+                    p_tps_val = str(itm.get("p_tps") or itm.get("purchase_tps") or itm.get("sgst_percent") or itm.get("SGST_Percentage") or "0")
+                    raw_tax_rate = itm.get("purchase_tax_rate")
+                    if raw_tax_rate is not None and str(raw_tax_rate).strip() != "":
+                        try:
+                            tot_tax = float(raw_tax_rate)
+                        except (ValueError, TypeError):
+                            tot_tax = 0.0
+                    else:
+                        try:
+                            cgst_f = float(p_cst_val)
+                        except (ValueError, TypeError):
+                            cgst_f = 0.0
+                        try:
+                            sgst_f = float(p_tps_val)
+                        except (ValueError, TypeError):
+                            sgst_f = 0.0
+                        tot_tax = cgst_f + sgst_f
+                    tax_disp = f"{int(tot_tax) if tot_tax.is_integer() else round(tot_tax, 2)}%" if tot_tax > 0 else "0%"
 
                     type_val = g.get("purchase_category") or g.get("grn_type") or "MEDICINE PURCHASE"
                     if not type_val or type_val.lower() == "grn":
@@ -2572,36 +2680,48 @@ def pharmacy_item_purchase_history(request):
 
                     all_records.append({
                         "ref": grn_no,
+                        "draft_no": g.get("draft_number") or "",
+                        "invoice_no": str(g.get("invoice_no") or "").strip(),
                         "p_date": p_date_str,
                         "p_date_sort": p_date_sort,
                         "supplier_id": str(vid or ""),
                         "supplier": vname,
-                        "unit": str(itm.get("unit") or itm.get("pack_unit") or "1"),
-                        "quantity": str(itm.get("quantity") or itm.get("qty") or "0"),
+                        "unit": unit_val,
+                        "quantity": qty_val,
                         "batch": batch_no,
                         "p_rate": p_rate_fmt,
+                        "packing_price": packing_price_fmt,
                         "mrp": mrp_fmt,
+                        "pack_mrp": pack_mrp_fmt,
+                        "p_cost": p_cost_fmt,
+                        "total_purchase_cost": tot_cost_fmt,
                         "inv_date": inv_date_str,
                         "order_number": g.get("po_number") or g.get("order_number") or "",
                         "type": type_val,
                         "expiry": exp or "—",
-                        "packing": str(itm.get("packing") or itm.get("pack_size") or "1"),
+                        "packing": str(packing_raw),
                         "free": free_val,
                         "p_cst": p_cst_val,
                         "p_tps": p_tps_val,
                         "tax_percent": tax_disp,
                         "total_tax": tax_disp,
-                        "p_cost": p_cost_fmt,
                         "cst": cst_fmt,
                         "tps": tps_fmt,
                         "sellingratrcal": selling_fmt,
                         "margin": margin_fmt,
                     })
 
-        # Also enrich from hospital_pharmacystock if any batch was created outside GRN
-        stock_cursor = list(db["hospital_pharmacystock"].find({"item_id": {"$in": id_list}}))
+        # Build in-memory GRN lookup map from already-fetched GRNs (avoids slow per-row regex DB queries)
+        grn_by_norm = {}
+        for g in grns:
+            gn = str(g.get("grn_number") or "").strip()
+            if gn:
+                grn_by_norm[gn] = g
+                m = re.search(r'(\d{4})/0*(\d+)', gn)
+                if m:
+                    grn_by_norm[f"{m.group(1)}/{m.group(2)}"] = g
 
-        # Collect any additional vendor_ids from stock
+        # Collect any additional vendor_ids from stock (already fetched above)
         stk_vids = [s.get("vendor_id") for s in stock_cursor if s.get("vendor_id") is not None]
         new_vids = []
         for vid in stk_vids:
@@ -2619,32 +2739,27 @@ def pharmacy_item_purchase_history(request):
         for stk in stock_cursor:
             stk_grn = str(stk.get("grn_number") or stk.get("invoice_no") or stk.get("reference_number") or stk.get("ref_no") or "—").strip()
             stk_batch = str(stk.get("batch_number") or stk.get("batch_no") or stk.get("batch") or "—").strip()
-            if (stk_grn, stk_batch) not in seen_grn_batches and (stk_grn != "—" or stk_batch != "—"):
+            if (not stk_grn or stk_grn == "—") and stk_batch.upper() in seen_batches_from_grn:
+                continue
+            if (stk_grn, stk_batch) not in seen_grn_batches and _norm_grn_key(stk_grn, stk_batch) not in seen_grn_batches and (stk_grn != "—" or stk_batch != "—"):
                 seen_grn_batches.add((stk_grn, stk_batch))
+                seen_grn_batches.add(_norm_grn_key(stk_grn, stk_batch))
                 vid = stk.get("vendor_id") or stk.get("supplier_id")
                 vname = vendor_map.get(vid) or vendor_map.get(str(vid)) or stk.get("vendor_name") or stk.get("supplier_name") or stk.get("supplier")
 
-                # Resolve vendor & GRN reference from hospital_grn if missing (common in hospital_pharmacystock)
+                # Resolve vendor & GRN reference from already-fetched GRNs in memory
                 grn_match = None
-                if not vname or vname == "—" or not vid:
-                    if stk_batch and stk_batch != "—":
-                        grn_match = db["hospital_grn"].find_one(
-                            {"items": {"$regex": f'"batch":\\s*"{re.escape(str(stk_batch))}"'}},
-                            {"vendor_id": 1, "vendor_name": 1, "grn_number": 1, "date": 1, "purchase_category": 1, "grn_type": 1, "_id": 0}
-                        )
-                    if not grn_match and stk_grn and stk_grn != "—":
+                if stk_grn and stk_grn != "—":
+                    grn_match = grn_by_norm.get(stk_grn)
+                    if not grn_match:
                         m = re.search(r'(\d{4})/0*(\d+)', str(stk_grn))
                         if m:
-                            yr, seq = m.groups()
-                            grn_match = db["hospital_grn"].find_one(
-                                {"grn_number": {"$regex": f'/{yr}/0*{seq}$'}},
-                                {"vendor_id": 1, "vendor_name": 1, "grn_number": 1, "date": 1, "purchase_category": 1, "grn_type": 1, "_id": 0}
-                            )
-                    if grn_match:
-                        vid = vid or grn_match.get("vendor_id")
-                        vname = grn_match.get("vendor_name") or vendor_map.get(vid) or vendor_map.get(str(vid)) or vname
-                        if grn_match.get("grn_number"):
-                            stk_grn = grn_match.get("grn_number")
+                            grn_match = grn_by_norm.get(f"{m.group(1)}/{m.group(2)}")
+                if grn_match:
+                    vid = vid or grn_match.get("vendor_id")
+                    vname = grn_match.get("vendor_name") or vendor_map.get(vid) or vendor_map.get(str(vid)) or vname
+                    if grn_match.get("grn_number"):
+                        stk_grn = grn_match.get("grn_number")
 
                 vname = vname or str(vid or "—")
                 if vid and vname and vname != "—":
@@ -2672,18 +2787,29 @@ def pharmacy_item_purchase_history(request):
                     else:
                         exp_str = str(exp_date)[:7]
 
-                p_rate = stk.get("packing_price") or stk.get("purchase_cost") or stk.get("purchase_price") or stk.get("purchase_rate") or stk.get("rate") or stk.get("cost_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
-                mrp = stk.get("mrp") or stk.get("MRP") or stk.get("max_retail_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
-                p_cost = stk.get("purchase_cost") or stk.get("p_cost") or stk.get("purchase_price") or stk.get("packing_price") or stk.get("cost_price") or p_rate
+                packing_raw = stk.get("packing") or stk.get("pack_size") or "1"
+                unit_val = str(stk.get("unit") or stk.get("pack_unit") or "")
+                qty_val = str(stk.get("total_stock") or stk.get("quantity") or stk.get("stock") or "0")
+                free_val = str(stk.get("free") or stk.get("free_quantity") or "0")
+
+                pack_price_raw = stk.get("packing_price") or stk.get("pack_price") or ""
+                unit_price_raw = stk.get("unit_price") or stk.get("rate") or stk.get("purchase_price") or stk.get("purchase_rate") or stk.get("cost_price") or stk.get("Selling_Price") or stk.get("selling_price") or pack_price_raw or "0"
+                unit_mrp_raw = stk.get("unit_mrp") or stk.get("mrp") or stk.get("MRP") or stk.get("max_retail_price") or stk.get("Selling_Price") or stk.get("selling_price") or "0"
+                pack_mrp_raw = stk.get("pack_mrp") or stk.get("max_packing_mrp") or ""
+                unit_cost_raw = stk.get("purchase_cost_display") or stk.get("p_cost") or stk.get("purchase_cost") or unit_price_raw
+                tot_cost_raw = stk.get("total_purchase_cost") or stk.get("purchase_cost") or ""
 
                 cst_val = stk.get("CGST_Amt") or stk.get("cgst_amt") or stk.get("cgst_amount") or "0.00"
                 tps_val = stk.get("SGST_Amt") or stk.get("sgst_amt") or stk.get("sgst_amount") or "0.00"
                 selling_val = stk.get("Selling_Price") or stk.get("selling_price") or stk.get("selling_rate") or stk.get("sellingratrcal") or ""
                 margin_val = stk.get("margin") or ""
 
-                p_rate_fmt = _safe_fmt(p_rate)
-                mrp_fmt = _safe_fmt(mrp)
-                p_cost_fmt = _safe_fmt(p_cost)
+                p_rate_fmt = _safe_fmt(unit_price_raw)
+                packing_price_fmt = _safe_fmt(pack_price_raw, fallback="") if pack_price_raw else ""
+                mrp_fmt = _safe_fmt(unit_mrp_raw)
+                pack_mrp_fmt = _safe_fmt(pack_mrp_raw, fallback="") if pack_mrp_raw else ""
+                p_cost_fmt = _safe_fmt(unit_cost_raw)
+                tot_cost_fmt = _safe_fmt(tot_cost_raw, fallback="") if tot_cost_raw else ""
                 cst_fmt = _safe_fmt(cst_val)
                 tps_fmt = _safe_fmt(tps_val)
                 selling_fmt = _safe_fmt(selling_val, fallback="") if selling_val else ""
@@ -2713,26 +2839,31 @@ def pharmacy_item_purchase_history(request):
 
                 all_records.append({
                     "ref": stk_grn,
+                    "draft_no": (grn_match.get("draft_number") if grn_match else "") or "",
+                    "invoice_no": str(stk.get("invoice_no") or (grn_match.get("invoice_no") if grn_match else "") or "").strip(),
                     "p_date": p_date_str,
                     "p_date_sort": p_date_sort,
                     "supplier_id": str(vid or ""),
                     "supplier": vname,
-                    "unit": str(stk.get("unit") or stk.get("pack_unit") or "1"),
-                    "quantity": str(stk.get("total_stock") or stk.get("quantity") or stk.get("stock") or "0"),
+                    "unit": unit_val,
+                    "quantity": qty_val,
                     "batch": stk_batch,
                     "p_rate": p_rate_fmt,
+                    "packing_price": packing_price_fmt,
                     "mrp": mrp_fmt,
+                    "pack_mrp": pack_mrp_fmt,
+                    "p_cost": p_cost_fmt,
+                    "total_purchase_cost": tot_cost_fmt,
                     "inv_date": str(stk.get("invoice_date") or stk.get("inv_date") or ""),
                     "order_number": str(stk.get("po_number") or stk.get("order_number") or ""),
                     "type": type_val,
                     "expiry": exp_str,
-                    "packing": str(stk.get("packing") or stk.get("pack_size") or "1"),
-                    "free": str(stk.get("free") or stk.get("free_quantity") or "0"),
+                    "packing": str(packing_raw),
+                    "free": free_val,
                     "p_cst": p_cst_val,
                     "p_tps": p_tps_val,
                     "tax_percent": tax_disp,
                     "total_tax": tax_disp,
-                    "p_cost": p_cost_fmt,
                     "cst": cst_fmt,
                     "tps": tps_fmt,
                     "sellingratrcal": selling_fmt,
