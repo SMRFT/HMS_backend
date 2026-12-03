@@ -56,15 +56,75 @@ def get_bill_types(request):
         if branch_code and branch_code != 'system':
             query["branch_code"] = branch_code
 
-        # 🔍 Search filter
+        # 🔍 Search & Outlet filters
         search = request.query_params.get('search', '').strip()
+        outlet = request.query_params.get('outlet', '').strip()
+
+        def _matching_outlet_codes(term):
+            pat_str = re.escape(term)
+            return [
+                o['outlet_code']
+                for o in db['hospital_outlets'].find(
+                    {
+                        '$or': [
+                            {'outlet_name': {'$regex': pat_str, '$options': 'i'}},
+                            {'outlet_code': {'$regex': pat_str, '$options': 'i'}},
+                        ]
+                    },
+                    {'outlet_code': 1, '_id': 0}
+                )
+                if o.get('outlet_code')
+            ]
+
+        and_conditions = []
+
         if search:
             escaped_search = re.escape(search)
             pat = re.compile(escaped_search, re.IGNORECASE)
-            query['$or'] = [
-                {'bill_name':  pat},
-                {'billTypeNo': pat},
+            or_conditions = [
+                {'bill_name':   pat},
+                {'billTypeNo':  pat},
+                {'outlet_code': pat},
             ]
+
+            matched_outlet_codes = _matching_outlet_codes(search)
+            if matched_outlet_codes:
+                or_conditions.append({'outlet_code': {'$in': matched_outlet_codes}})
+
+            # Also match bill types whose linked investigation items match the search term
+            matched_inv_nos = set()
+            matched_bill_type_ids = set()
+            for inv_doc in db['hospital_investigationprice'].find(
+                {'Items.itemName': {'$regex': escaped_search, '$options': 'i'}},
+                {'billTypeNo': 1, 'Items': 1, '_id': 0}
+            ):
+                if inv_doc.get('billTypeNo'):
+                    matched_inv_nos.add(inv_doc['billTypeNo'])
+                for item in inv_doc.get('Items', []):
+                    if isinstance(item, dict) and pat.search(str(item.get('itemName', ''))):
+                        for k in item.keys():
+                            if str(k).isdigit():
+                                matched_bill_type_ids.add(int(k))
+
+            if matched_inv_nos:
+                or_conditions.append({'billTypeNo': {'$in': list(matched_inv_nos)}})
+            if matched_bill_type_ids:
+                or_conditions.append({'bill_type': {'$in': list(matched_bill_type_ids)}})
+
+            and_conditions.append({'$or': or_conditions})
+
+        if outlet:
+            outlet_pat = re.escape(outlet)
+            outlet_or = [{'outlet_code': {'$regex': outlet_pat, '$options': 'i'}}]
+            matched_outlet_codes = _matching_outlet_codes(outlet)
+            if matched_outlet_codes:
+                outlet_or.append({'outlet_code': {'$in': matched_outlet_codes}})
+            and_conditions.append({'$or': outlet_or})
+
+        if len(and_conditions) == 1:
+            query.update(and_conditions[0])
+        elif len(and_conditions) > 1:
+            query['$and'] = and_conditions
 
         records = [
             serialize_doc(r)
