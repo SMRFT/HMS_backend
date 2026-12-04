@@ -94,6 +94,16 @@ def _get_providers_map(db):
     _providers_cache_time = now
     return providers
 
+def _get_global_db_names() -> list:
+    env_name = (os.getenv('GLOBAL_DB_NAME') or '').strip()
+    names = []
+    if env_name:
+        names.append(env_name)
+    if 'Global' not in names:
+        names.append('Global')
+    return names
+
+
 def _bulk_get_employee_names(emp_ids: set) -> dict:
     """
     Single pymongo query to global DB to fetch employee names by employeeId.
@@ -103,17 +113,24 @@ def _bulk_get_employee_names(emp_ids: set) -> dict:
     clean_ids = [str(e).strip() for e in emp_ids if e and str(e).strip()]
     if not clean_ids:
         return {}
+    res = {}
     try:
-        global_db_name = os.getenv('GLOBAL_DB_NAME') or 'Global'
-        global_db = get_mongo_client()[global_db_name]
-        cursor = global_db['backend_diagnostics_profile'].find(
-            {"employeeId": {"$in": clean_ids}},
-            {"employeeId": 1, "employeeName": 1, "_id": 0}
-        )
-        return {doc["employeeId"]: doc.get("employeeName", "") for doc in cursor if doc.get("employeeId")}
+        client = get_mongo_client()
+        for db_name in _get_global_db_names():
+            cursor = client[db_name]['backend_diagnostics_profile'].find(
+                {"employeeId": {"$in": clean_ids}},
+                {"employeeId": 1, "employeeName": 1, "_id": 0}
+            )
+            for doc in cursor:
+                eid = str(doc.get("employeeId") or "").strip()
+                if eid and eid not in res:
+                    res[eid] = doc.get("employeeName", "")
+            if len(res) >= len(clean_ids):
+                break
+        return res
     except Exception as e:
         print(f"[ERROR] _bulk_get_employee_names failed: {e}")
-        return {}
+        return res
 
 
 def _bulk_get_employee_profiles(emp_ids: set) -> dict:
@@ -126,24 +143,26 @@ def _bulk_get_employee_profiles(emp_ids: set) -> dict:
     clean_ids = [str(e).strip() for e in emp_ids if e and str(e).strip()]
     if not clean_ids:
         return {}
+    res = {}
     try:
-        global_db_name = os.getenv('GLOBAL_DB_NAME') or 'Global'
-        global_db = get_mongo_client()[global_db_name]
-        cursor = global_db['backend_diagnostics_profile'].find(
-            {"employeeId": {"$in": clean_ids}},
-            {"employeeId": 1, "employeeName": 1, "email": 1, "officialEmail": 1, "personalEmail": 1, "_id": 0}
-        )
-        res = {}
-        for doc in cursor:
-            e_id = doc.get("employeeId")
-            if e_id:
-                name = doc.get("employeeName", "")
-                email = doc.get("email") or doc.get("officialEmail") or doc.get("personalEmail") or ""
-                res[e_id] = {"name": name, "email": email}
+        client = get_mongo_client()
+        for db_name in _get_global_db_names():
+            cursor = client[db_name]['backend_diagnostics_profile'].find(
+                {"employeeId": {"$in": clean_ids}},
+                {"employeeId": 1, "employeeName": 1, "email": 1, "officialEmail": 1, "personalEmail": 1, "_id": 0}
+            )
+            for doc in cursor:
+                e_id = str(doc.get("employeeId") or "").strip()
+                if e_id and e_id not in res:
+                    name = doc.get("employeeName", "")
+                    email = doc.get("email") or doc.get("officialEmail") or doc.get("personalEmail") or ""
+                    res[e_id] = {"name": name, "email": email}
+            if len(res) >= len(clean_ids):
+                break
         return res
     except Exception as e:
         print(f"[ERROR] _bulk_get_employee_profiles failed: {e}")
-        return {}
+        return res
 
 
 def _parse_schedule_doctor_ids(raw_val) -> list:
@@ -217,31 +236,143 @@ def _extract_doctors_from_surgery_schedules(schedules: list) -> list:
     return doctors
 
 
+_emp_lookup_cache = None
+_emp_lookup_cache_time = 0
+
+
+_DEGREE_TOKENS = {
+    'MS', 'MD', 'MBBS', 'DNB', 'MCH', 'DM', 'FAIGES', 'FIAGES', 'FRCS', 'MRCS',
+    'FACS', 'FMAS', 'DGO', 'DLO', 'DO', 'DA', 'DDVL', 'DCH', 'DMRD', 'MDS', 'BDS',
+    'BHMS', 'BAMS', 'PHD', 'FICS', 'MNAMS', 'FCPS', 'MCPS', 'PGD', 'MHA', 'MRCPS',
+    'DPM', 'DTCD', 'DVD', 'MRCP', 'FRCP', 'DORTHO', 'ORTHO', 'FICO', 'FVRS', 'DMRE',
+    'DR', 'PROF', 'CONSULTANT'
+}
+
+
+def _normalize_doc_name_variants(name: str) -> tuple:
+    upper = str(name or "").strip().upper()
+    stripped = re.sub(r'^(dr[.\s]*)+', '', upper, flags=re.IGNORECASE).strip()
+    compact = re.sub(r'[^A-Z0-9]+', '', stripped)
+    base_part = stripped.split(',')[0].strip()
+    base_compact = re.sub(r'[^A-Z0-9]+', '', base_part)
+
+    # Remove dots/commas so M.S / M.D become MS / MD, then strip medical degree tokens
+    no_punct = re.sub(r'[.,]+', ' ', stripped)
+    no_punct = re.sub(r'\bM\s+S\b', 'MS', no_punct)
+    no_punct = re.sub(r'\bM\s+D\b', 'MD', no_punct)
+    no_punct = re.sub(r'\bM\s+CH\b', 'MCH', no_punct)
+    no_punct = re.sub(r'\bD\s+M\b', 'DM', no_punct)
+    raw_words = re.findall(r'[A-Z0-9]+', no_punct)
+    name_words = [w for w in raw_words if w not in _DEGREE_TOKENS]
+    if not name_words:
+        name_words = raw_words
+
+    tokens_key = "".join(sorted(name_words))
+    # Core words (>1 char) to match even if an initial is omitted or added, only if unambiguous
+    long_words = [w for w in name_words if len(w) > 1]
+    core_key = "".join(sorted(long_words)) if long_words else ""
+    return upper, stripped, compact, base_compact, tokens_key, core_key
+
+
 def _get_employee_name_to_id_map() -> dict:
     """
-    Build uppercase employeeName -> employeeId lookup (both full name and without 'Dr.' prefix)
-    to resolve item-level billing doctor names to employeeIds.
+    Build normalized employeeName -> employeeId lookup (cached 5 min) so any doctor
+    name (with or without Dr., punctuation, spacing, or degree suffix) resolves to employeeId.
     """
-    name_to_id = {}
+    global _emp_lookup_cache, _emp_lookup_cache_time
+    now = time.time()
+    if _emp_lookup_cache is not None and (now - _emp_lookup_cache_time < 300):
+        return _emp_lookup_cache
+
+    known_ids = set()
+    exact_map = {}
+    compact_map = {}
+    base_map = {}
+    tokens_map = {}
+    core_map = {}
+
+    def _set_unambiguous(target_map, key, eid):
+        if not key:
+            return
+        if key not in target_map:
+            target_map[key] = eid
+        elif target_map[key] != eid:
+            target_map[key] = None
+
     try:
-        global_db_name = os.getenv('GLOBAL_DB_NAME') or 'Global'
-        global_db = get_mongo_client()[global_db_name]
-        cursor = global_db['backend_diagnostics_profile'].find(
-            {},
-            {"employeeId": 1, "employeeName": 1, "_id": 0}
-        )
-        for doc in cursor:
-            eid = str(doc.get("employeeId") or "").strip()
-            ename = str(doc.get("employeeName") or "").strip()
-            if eid and ename:
-                upper_name = ename.upper()
-                name_to_id[upper_name] = eid
-                stripped = re.sub(r'^(dr[.\s]*)+', '', upper_name, flags=re.IGNORECASE).strip()
-                if stripped and stripped not in name_to_id:
-                    name_to_id[stripped] = eid
+        client = get_mongo_client()
+        for db_name in _get_global_db_names():
+            cursor = client[db_name]['backend_diagnostics_profile'].find(
+                {},
+                {"employeeId": 1, "employeeName": 1, "_id": 0}
+            )
+            for doc in cursor:
+                eid = str(doc.get("employeeId") or "").strip()
+                ename = str(doc.get("employeeName") or "").strip()
+                if not eid:
+                    continue
+                known_ids.add(eid)
+                if not ename:
+                    continue
+                upper, stripped, compact, base_compact, tokens_key, core_key = _normalize_doc_name_variants(ename)
+                exact_map.setdefault(upper, eid)
+                if stripped:
+                    exact_map.setdefault(stripped, eid)
+                _set_unambiguous(compact_map, compact, eid)
+                _set_unambiguous(base_map, base_compact, eid)
+                _set_unambiguous(tokens_map, tokens_key, eid)
+                _set_unambiguous(core_map, core_key, eid)
     except Exception as e:
         print(f"[ERROR] _get_employee_name_to_id_map failed: {e}")
-    return name_to_id
+
+    lookup = {
+        "__structured__": True,
+        "known_ids": known_ids,
+        "exact": exact_map,
+        "compact": compact_map,
+        "base": base_map,
+        "tokens": tokens_map,
+        "core": core_map,
+    }
+    if known_ids:
+        _emp_lookup_cache = lookup
+        _emp_lookup_cache_time = now
+    return lookup
+
+
+def _resolve_doctor_id(raw_val, name_to_id_map=None) -> str:
+    """
+    Resolve a doctor identifier (employeeId or name string) to its canonical employeeId.
+    """
+    val = str(raw_val or "").strip()
+    if not val or not name_to_id_map:
+        return val
+
+    if isinstance(name_to_id_map, dict) and name_to_id_map.get("__structured__"):
+        if val in name_to_id_map["known_ids"]:
+            return val
+        upper, stripped, compact, base_compact, tokens_key, core_key = _normalize_doc_name_variants(val)
+        resolved = (
+            name_to_id_map["exact"].get(upper)
+            or name_to_id_map["exact"].get(stripped)
+            or name_to_id_map["compact"].get(compact)
+            or name_to_id_map["base"].get(base_compact)
+            or name_to_id_map["tokens"].get(tokens_key)
+            or name_to_id_map["core"].get(core_key)
+        )
+        return resolved or val
+
+    # Plain dict fallback (e.g. direct test dicts)
+    upper, stripped, compact, base_compact, tokens_key, _ = _normalize_doc_name_variants(val)
+    return (
+        name_to_id_map.get(val)
+        or name_to_id_map.get(upper)
+        or name_to_id_map.get(stripped)
+        or name_to_id_map.get(compact)
+        or name_to_id_map.get(base_compact)
+        or name_to_id_map.get(tokens_key)
+        or val
+    )
 
 
 def _extract_raw_doctors_from_billing(bill, name_to_id_map=None):
@@ -268,27 +399,29 @@ def _extract_raw_doctors_from_billing(bill, name_to_id_map=None):
                 if fee > 0:
                     item_has_nested_fee = True
                 if doc.get('surgeon_id'):
-                    did = str(doc['surgeon_id']).strip()
+                    did = _resolve_doctor_id(doc['surgeon_id'], name_to_id_map)
                     item_role_by_id[did] = "Surgeon"
                     raw_doctors.append({"id": did, "role": "Surgeon", "fee": fee})
                 if doc.get('anaesthetist_id'):
-                    did = str(doc['anaesthetist_id']).strip()
+                    did = _resolve_doctor_id(doc['anaesthetist_id'], name_to_id_map)
                     item_role_by_id[did] = "Anaesthetist"
                     raw_doctors.append({"id": did, "role": "Anaesthetist", "fee": fee})
                 if doc.get('additional_anaesthetists'):
-                    for did in _parse_schedule_doctor_ids(doc.get('additional_anaesthetists')):
+                    for raw_did in _parse_schedule_doctor_ids(doc.get('additional_anaesthetists')):
+                        did = _resolve_doctor_id(raw_did, name_to_id_map)
                         item_role_by_id[did] = "Additional Anaesthetist"
                         raw_doctors.append({"id": did, "role": "Additional Anaesthetist", "fee": fee})
                 if doc.get('additional_doctors'):
-                    for did in _parse_schedule_doctor_ids(doc.get('additional_doctors')):
+                    for raw_did in _parse_schedule_doctor_ids(doc.get('additional_doctors')):
+                        did = _resolve_doctor_id(raw_did, name_to_id_map)
                         item_role_by_id[did] = "Additional Doctor"
                         raw_doctors.append({"id": did, "role": "Additional Doctor", "fee": fee})
                 if doc.get('doctor_id'):
-                    did = str(doc['doctor_id']).strip()
+                    did = _resolve_doctor_id(doc['doctor_id'], name_to_id_map)
                     item_role_by_id[did] = "Doctor"
                     raw_doctors.append({"id": did, "role": "Doctor", "fee": fee})
                 if doc.get('employee_id'):
-                    did = str(doc['employee_id']).strip()
+                    did = _resolve_doctor_id(doc['employee_id'], name_to_id_map)
                     item_role_by_id[did] = "Doctor"
                     raw_doctors.append({"id": did, "role": "Doctor", "fee": fee})
 
@@ -296,14 +429,10 @@ def _extract_raw_doctors_from_billing(bill, name_to_id_map=None):
         item_fee = to_float(item.get('doctor_fee') or 0.0)
         item_doc_raw = str(item.get('doctor') or "").strip()
         if not item_has_nested_fee and item_fee > 0 and item_doc_raw:
-            resolved_id = item_doc_raw
-            if name_to_id_map:
-                upper_doc = item_doc_raw.upper()
-                stripped_doc = re.sub(r'^(dr[.\s]*)+', '', upper_doc, flags=re.IGNORECASE).strip()
-                resolved_id = name_to_id_map.get(upper_doc) or name_to_id_map.get(stripped_doc) or item_doc_raw
+            resolved_id = _resolve_doctor_id(item_doc_raw, name_to_id_map)
             role = item_role_by_id.get(resolved_id)
             if not role:
-                surg_id = str(item.get('surgeon_id') or "").strip()
+                surg_id = _resolve_doctor_id(item.get('surgeon_id'), name_to_id_map) if item.get('surgeon_id') else ""
                 role = "Surgeon" if (surg_id and resolved_id == surg_id) else "Doctor"
             raw_doctors.append({
                 "id": resolved_id,
@@ -417,7 +546,8 @@ def get_admitted_doctor_fee_patients(request):
             "ip_number": 1, "ipNumber": 1, "uhid": 1, "patient_name": 1, "customer_type": 1,
             "company_code": 1, "insurance_company": 1, "total_amount": 1, "discount_amount": 1,
             "total_disc": 1, "net_amount": 1, "medicines_amount": 1, "implant_amount": 1,
-            "bill_date": 1, "created_date": 1, "items": 1, "discharge_id": 1
+            "bill_date": 1, "created_date": 1, "items": 1, "discharge_id": 1,
+            "status": 1, "is_discharged": 1
         }
 
         candidate_ips = set()
@@ -462,6 +592,7 @@ def get_admitted_doctor_fee_patients(request):
                 {
                     "is_active": {"$ne": False},
                     "is_cancelled": {"$ne": True},
+                    "status": {"$ne": "Estimate"},
                     "$or": [
                         {"ip_number": {"$regex": regex_pat, "$options": "i"}},
                         {"ipNumber": {"$regex": regex_pat, "$options": "i"}},
@@ -506,10 +637,10 @@ def get_admitted_doctor_fee_patients(request):
                 if ip:
                     candidate_ips.add(ip)
 
-            # Also include SUR01 IPs whose discharge bill or doctor fee claim falls in range
+            # Also include SUR01 IPs whose discharge bill or non-approved doctor fee claim falls in range
             extra_date_ips = set()
             for b in db['hospital_dischargebilling'].find(
-                {"is_active": {"$ne": False}, "is_cancelled": {"$ne": True}, "bill_date": date_cond},
+                {"is_active": {"$ne": False}, "is_cancelled": {"$ne": True}, "status": {"$ne": "Estimate"}, "bill_date": date_cond},
                 bill_fields
             ).sort([("discharge_id", -1), ("_id", -1)]).limit(1500):
                 ip = (b.get('ip_number') or b.get('ipNumber') or '').strip()
@@ -519,7 +650,7 @@ def get_admitted_doctor_fee_patients(request):
                         bills_by_ip[ip] = b
 
             for c in db['hospital_doctorfeecuts'].find(
-                {"is_active": {"$ne": False}, "date": date_cond},
+                {"is_active": {"$ne": False}, "status": {"$ne": "Approved"}, "date": date_cond},
                 {"ip_number": 1}
             ):
                 ip = (c.get('ip_number') or '').strip()
@@ -573,14 +704,15 @@ def get_admitted_doctor_fee_patients(request):
         if not candidate_ips:
             return Response({"success": True, "data": []})
 
-        # 4. Batch fetch discharge bills for candidate IPs (optional; patients without bills are retained)
+        # 4. Batch fetch discharge bills for candidate IPs
         missing_bill_ips = [ip for ip in candidate_ips if ip not in bills_by_ip]
         if missing_bill_ips:
             for b in db['hospital_dischargebilling'].find(
                 {
                     "$or": [{"ip_number": {"$in": missing_bill_ips}}, {"ipNumber": {"$in": missing_bill_ips}}],
                     "is_active": {"$ne": False},
-                    "is_cancelled": {"$ne": True}
+                    "is_cancelled": {"$ne": True},
+                    "status": {"$ne": "Estimate"}
                 },
                 bill_fields
             ).sort([("discharge_id", -1), ("_id", -1)]):
@@ -594,7 +726,7 @@ def get_admitted_doctor_fee_patients(request):
             {
                 "ipNumber": 1, "uhid": 1, "patient_name": 1, "patientName": 1, "customer_type": 1,
                 "company_code": 1, "insurance_company": 1, "admissionDateTime": 1,
-                "created_at": 1, "admittingDoctor": 1
+                "created_at": 1, "admittingDoctor": 1, "is_discharged": 1
             }
         ))
         adm_by_ip = {a.get('ipNumber'): a for a in admissions if a.get('ipNumber')}
@@ -638,26 +770,27 @@ def get_admitted_doctor_fee_patients(request):
             if sip and disease and sip not in summary_diag_by_ip:
                 summary_diag_by_ip[sip] = disease
 
-        # Lazily build name->id map only if any bill has item-level doctor_fee > 0
-        needs_name_to_id = False
-        for ip in candidate_ips:
-            b = bills_by_ip.get(ip)
-            if b and isinstance(b.get('items'), list):
-                for it in b['items']:
-                    if isinstance(it, dict) and it.get('doctor') and to_float(it.get('doctor_fee')) > 0:
-                        needs_name_to_id = True
-                        break
-            if needs_name_to_id:
-                break
-        name_to_id_map = _get_employee_name_to_id_map() if needs_name_to_id else None
+        name_to_id_map = _get_employee_name_to_id_map()
 
         # 8. Process items & collect doctor IDs
         parsed_items = []
         all_doctor_ids = set()
 
         for ip in candidate_ips:
-            bill = bills_by_ip.get(ip) or {}
+            bill = bills_by_ip.get(ip)
             adm = adm_by_ip.get(ip, {})
+
+            # Fetch amount details only if discharge billing exists and is_discharged is True; otherwise exclude
+            if not bill:
+                continue
+            bill_is_discharged = bill.get('is_discharged')
+            if bill_is_discharged is not None:
+                is_discharged = (bill_is_discharged is True)
+            else:
+                is_discharged = (adm.get('is_discharged') is True)
+            if not is_discharged:
+                continue
+
             ip_schedules = schedules_by_ip.get(ip, [])
             primary_sched = ip_schedules[0] if ip_schedules else {}
             uhid = adm.get('uhid') or bill.get('uhid') or ''
@@ -730,8 +863,15 @@ def get_admitted_doctor_fee_patients(request):
                 ):
                     continue
 
-            # Status filter
+            # Exclude approved records (approved data is displayed only in Doctor Fee Cut Reports)
             status = claim.get('status', 'Pending') if claim else 'Pending'
+            is_approved = (
+                str(status).strip().lower() == 'approved'
+                or (claim is not None and claim.get('is_approved') is True)
+            )
+            if is_approved:
+                continue
+
             if status_filter and status_filter.upper() != 'ALL':
                 if status.lower() != status_filter.lower():
                     continue
@@ -801,7 +941,7 @@ def get_admitted_doctor_fee_patients(request):
             stored_by_doc_id = {}
             if isinstance(stored_bd, list):
                 for s in stored_bd:
-                    did = str(s.get('doctor_id', '')).strip()
+                    did = _resolve_doctor_id(s.get('doctor_id', ''), name_to_id_map)
                     srole = str(s.get('role', '')).strip()
                     stored_map[(did, srole)] = s
                     if did and did not in stored_by_doc_id:
@@ -860,15 +1000,8 @@ def get_admitted_doctor_fee_patients(request):
                     "doctor_fee": fee_val
                 })
 
-            # Resolve Surgery Name & Diagnosis for this IP
+            # Resolve Surgery Name from SUR01 Surgery Schedule only
             surg_list = list(surg_by_ip.get(ip_number, []))
-            for it in (item.get('bill', {}).get('items') or []):
-                if isinstance(it, dict):
-                    btype = str(it.get('billTypeNo') or it.get('bill_type') or '')
-                    iname = str(it.get('itemName') or it.get('name') or it.get('package_name') or '').strip()
-                    if (btype.upper().startswith('SUR') or 'surgery' in iname.lower() or 'operation' in iname.lower()) and iname:
-                        if iname not in surg_list:
-                            surg_list.append(iname)
             surgery_name = " / ".join(dict.fromkeys(surg_list)) if surg_list else ""
 
             diag_list = []
@@ -966,14 +1099,23 @@ def save_doctor_fee_claim(request):
         sum_app = 0.0
 
         if isinstance(doctor_breakdown_in, list) and len(doctor_breakdown_in) > 0:
+            name_to_id_map = _get_employee_name_to_id_map()
             for d in doctor_breakdown_in:
                 req_v = to_float(d.get('requested_amount', d.get('doctor_fee', 0.0)))
                 app_v = to_float(d.get('approved_amount', 0.0))
                 sum_req += req_v
                 sum_app += app_v
+                raw_doc_id = str(d.get('doctor_id', '') or '').strip()
+                raw_doc_name = str(d.get('doctor_name', '') or '').strip()
+                resolved_doc_id = _resolve_doctor_id(raw_doc_id, name_to_id_map)
+                known_ids = name_to_id_map.get("known_ids", set()) if isinstance(name_to_id_map, dict) else set()
+                if resolved_doc_id not in known_ids and raw_doc_name:
+                    candidate_from_name = _resolve_doctor_id(raw_doc_name, name_to_id_map)
+                    if candidate_from_name in known_ids:
+                        resolved_doc_id = candidate_from_name
                 # Store ONLY doctor_id, role, requested_amount, approved_amount
                 cleaned_breakdown.append({
-                    "doctor_id": str(d.get('doctor_id', '')),
+                    "doctor_id": resolved_doc_id,
                     "role": str(d.get('role', '')),
                     "requested_amount": req_v,
                     "approved_amount": app_v
@@ -1229,51 +1371,70 @@ def get_doctor_fee_cuts_report(request):
         if to_dt:
             date_cond["$lte"] = to_dt
 
-        # 2. Get billing records (filtered by bill_date if date given)
-        bill_query = {"is_cancelled": {"$ne": True}}
+        # 2. Get ONLY Approved doctor fee cut records from hospital_doctorfeecuts
+        fee_cut_query = {"is_active": {"$ne": False}, "status": "Approved"}
+        if status_filter and status_filter.upper() not in ('ALL', 'APPROVED'):
+            return Response({
+                "success": True,
+                "data": {
+                    "available_doctors": [],
+                    "doctorwise_reports": [],
+                    "grand_totals": {
+                        "total_billed": 0.0,
+                        "total_requested": 0.0,
+                        "total_approved": 0.0,
+                        "total_patients": 0,
+                        "total_doctors": 0
+                    }
+                }
+            })
         if date_cond:
-            bill_query["bill_date"] = date_cond
-
-        billing_docs = list(db['hospital_dischargebilling'].find(bill_query).limit(1000 if date_cond else 300))
-        billing_by_ip = {b.get('ip_number'): b for b in billing_docs if b.get('ip_number')}
-
-        # 3. Get doctor fee cut records from hospital_doctorfeecuts
-        fee_cut_query = {"is_active": {"$ne": False}}
-        if status_filter and status_filter.upper() != 'ALL':
-            fee_cut_query["status"] = status_filter
-        if date_cond:
-            fee_cut_query["date"] = date_cond
+            fee_cut_query["$or"] = [
+                {"date": date_cond},
+                {"date": {"$exists": False}, "approved_date": date_cond},
+                {"date": None, "approved_date": date_cond},
+            ]
 
         fee_cuts = list(db['hospital_doctorfeecuts'].find(fee_cut_query))
-        fee_cuts_by_ip = {f.get('ip_number'): f for f in fee_cuts if f.get('ip_number')}
+        fee_cuts_by_ip = {}
+        for f in fee_cuts:
+            ip = (f.get('ip_number') or '').strip()
+            if ip and ip not in fee_cuts_by_ip:
+                fee_cuts_by_ip[ip] = f
 
-        # Also load bills for any fee cuts IPs that weren't in billing_by_ip
-        extra_cut_ips = [ip for ip in fee_cuts_by_ip.keys() if ip not in billing_by_ip]
-        if extra_cut_ips:
-            for b in db['hospital_dischargebilling'].find({"ip_number": {"$in": extra_cut_ips}, "is_cancelled": {"$ne": True}}):
-                ip = b.get('ip_number')
+        all_ip_numbers = set(fee_cuts_by_ip.keys())
+
+        # 3. Load discharge billing records for ONLY approved fee cut IPs
+        billing_by_ip = {}
+        if all_ip_numbers:
+            for b in db['hospital_dischargebilling'].find(
+                {
+                    "$or": [{"ip_number": {"$in": list(all_ip_numbers)}}, {"ipNumber": {"$in": list(all_ip_numbers)}}],
+                    "is_active": {"$ne": False},
+                    "is_cancelled": {"$ne": True},
+                    "status": {"$ne": "Estimate"}
+                }
+            ).sort([("discharge_id", -1), ("_id", -1)]):
+                ip = (b.get('ip_number') or b.get('ipNumber') or '').strip()
                 if ip and ip not in billing_by_ip:
                     billing_by_ip[ip] = b
-
-        all_ip_numbers = set(list(billing_by_ip.keys()))
 
         # 4. Get admissions for ONLY these IP numbers in ONE batch query
         admissions = list(db['hospital_admission'].find({"ipNumber": {"$in": list(all_ip_numbers)}, "is_cancelled": {"$ne": True}})) if all_ip_numbers else []
         adm_by_ip = {a.get('ipNumber'): a for a in admissions if a.get('ipNumber')}
 
         # 5. Collect all doctor IDs for employee name bulk resolution
+        name_to_id_map = _get_employee_name_to_id_map()
         emp_ids = set()
         for b in billing_by_ip.values():
-            for item in b.get('items', []):
-                for doc in item.get('doctors', []):
-                    for k, v in doc.items():
-                        if k.endswith('_id') and v:
-                            emp_ids.add(str(v).strip())
+            for d in _extract_raw_doctors_from_billing(b, name_to_id_map=name_to_id_map):
+                if d.get('id'):
+                    emp_ids.add(str(d['id']).strip())
 
         for f in fee_cuts:
             for bd in f.get('doctor_breakdown', []):
                 if bd.get('doctor_id'):
-                    emp_ids.add(str(bd.get('doctor_id')).strip())
+                    emp_ids.add(_resolve_doctor_id(bd.get('doctor_id'), name_to_id_map))
 
         emp_profile_map = _bulk_get_employee_profiles(emp_ids)
 
@@ -1281,16 +1442,14 @@ def get_doctor_fee_cuts_report(request):
         doctors_data = {}  # doctor_id -> { doctor_id, doctor_name, email, patients: [], total_billed, total_requested, total_approved }
         available_doctors_map = {}
 
-        all_ip_numbers = set(list(billing_by_ip.keys()))
-
         for ip in all_ip_numbers:
-            if ip not in billing_by_ip:
+            claim = fee_cuts_by_ip.get(ip)
+            if not claim or str(claim.get('status') or '').strip().lower() != 'approved':
                 continue
             adm = adm_by_ip.get(ip, {})
             bill = billing_by_ip.get(ip, {})
-            claim = fee_cuts_by_ip.get(ip, {})
 
-            status = claim.get('status', 'Pending') if claim else 'Pending'
+            status = claim.get('status', 'Approved')
 
             # Date check (DischargeBilling date)
             record_date_raw = claim.get('date') if claim else None
@@ -1325,13 +1484,13 @@ def get_doctor_fee_cuts_report(request):
             customer_type = adm.get('customerType') or adm.get('customer_type') or bill.get('customer_type') or 'General'
             company_name = bill.get('company_name') or adm.get('insurance_company') or adm.get('company_name') or 'N/A'
 
-            raw_doctors = _extract_raw_doctors_from_billing(bill)
+            raw_doctors = [d for d in _extract_raw_doctors_from_billing(bill, name_to_id_map=name_to_id_map) if d['fee'] > 0]
             stored_bd = claim.get('doctor_breakdown', []) if claim else []
 
             stored_map = {}
             if isinstance(stored_bd, list):
                 for s in stored_bd:
-                    d_id = str(s.get('doctor_id', '')).strip()
+                    d_id = _resolve_doctor_id(s.get('doctor_id', ''), name_to_id_map)
                     r_role = str(s.get('role', '')).strip()
                     if d_id:
                         stored_map[(d_id, r_role)] = s
@@ -1357,7 +1516,7 @@ def get_doctor_fee_cuts_report(request):
 
             if isinstance(stored_bd, list):
                 for s in stored_bd:
-                    d_id = str(s.get('doctor_id', '')).strip()
+                    d_id = _resolve_doctor_id(s.get('doctor_id', ''), name_to_id_map)
                     r_role = str(s.get('role', '')).strip()
                     if d_id and (d_id, r_role) not in processed_roles:
                         req_fee = to_float(s.get('requested_amount'))

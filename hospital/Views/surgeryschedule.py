@@ -332,11 +332,6 @@ def create_surgery_schedule(request):
             created_by    = user_id,
         )
 
-        try:
-            send_ot_schedule_whatsapp_to_doctors(schedule)
-        except Exception as wa_err:
-            print(f"[WhatsApp OT] Failed to send doctor notifications on create: {wa_err}")
-
         raw      = SurgeryScheduleSerializer(schedule).data
         enriched = _enrich(dict(raw))
 
@@ -558,15 +553,9 @@ def update_schedule_status(request):
                 status=400,
             )
 
-        is_reschedule_action = (
-            new_status == "Rescheduled"
-            or bool(request.data.get("is_rescheduled"))
-            or bool(request.data.get("rescheduled_date"))
-        )
+        schedule.status = new_status
 
-        schedule.status = "Confirmed" if is_reschedule_action else new_status
-
-        if new_status == "Postponed" and not is_reschedule_action:
+        if new_status == "Postponed":
             schedule.is_postponed = True
             if request.data.get("postponed_date"):
                 schedule.postponed_date = request.data["postponed_date"]
@@ -579,7 +568,7 @@ def update_schedule_status(request):
             if p_remarks:
                 schedule.postponed_remarks = str(p_remarks or "").strip()
 
-        if is_reschedule_action:
+        if new_status == "Rescheduled":
             schedule.is_rescheduled = True
             r_date = request.data.get("rescheduled_date") or request.data.get("postponed_date")
             r_start = request.data.get("rescheduled_startTime") or request.data.get("post_startTime")
@@ -621,7 +610,7 @@ def update_schedule_status(request):
                     if eid and title:
                         staff_val.append({"title": title, "employee_id": eid})
 
-        if schedule.status == "Confirmed" and not is_reschedule_action:
+        if new_status == "Confirmed":
             eff_staff = staff_val if "assigned_staff" in request.data else (schedule.assigned_staff or [])
             titles = {s.get("title") for s in eff_staff if isinstance(s, dict)}
             missing = []
@@ -651,7 +640,7 @@ def update_schedule_status(request):
             except Exception as pe:
                 print(f"[ERROR] PyMongo assigned_staff update failed: {pe}")
 
-        if schedule.status in ["Confirmed", "Postponed", "Rescheduled"]:
+        if new_status == "Confirmed":
             try:
                 send_ot_schedule_whatsapp_to_doctors(schedule)
             except Exception as wa_err:
@@ -662,7 +651,7 @@ def update_schedule_status(request):
         enriched = _enrich(dict(raw))
 
         return Response(
-            {"success": True, "message": f"Status updated to '{schedule.status}'", "data": enriched}
+            {"success": True, "message": f"Status updated to '{new_status}'", "data": enriched}
         )
 
     except Exception as e:
@@ -1184,7 +1173,8 @@ def save_ot_medicine_ward_request(request):
         current_user = data.get("auth-user-id", "system")
         branch_code = data.get("auth-branch-code", "system")
         hospital_code = data.get("auth-hospital-code", "system")
-        outlet_code = data.get("outlet_code") or data.get("auth-outlet-code") or "OLET001"
+        raw_outlet = str(data.get("outlet_code") or "").strip()
+        outlet_code = raw_outlet if raw_outlet and raw_outlet.lower() != "system" else "OLET001"
 
         medicine_particulars = data.get("medicine_particulars", [])
 
@@ -1233,7 +1223,14 @@ def save_ot_medicine_ward_request(request):
                 "requested_qty": orig_q,
                 "dispatch_status": "pending",
                 "dispatched_qty": None,
+                "substituted_qty": 0.0,
                 "pharmacy_bills": [],
+                "deleted_qty": 0.0,
+                "deleted_remarks": None,
+                "deleted_by": None,
+                "deleted_date": None,
+                "transferred_to": None,
+                "transferred_qty": 0.0,
                 "dosage": item.get("dosage", ""),
                 "noOfDays": item.get("noOfDays", ""),
                 "remark": item.get("remark", ""),
