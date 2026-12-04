@@ -697,13 +697,13 @@ def apply_date_filter(filter_q, request, date_field="created_date"):
     return filter_q
 
 
-def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, search_query=None, vendor_map=None, department=None):
+def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, search_query=None, vendor_map=None, department=None, purchase_category=None):
     """
     Fetch and unify purchase returns from BOTH:
     1. hospital_storespurchasereturn (StoresPurchaseReturn)
     2. hospital_purchasereturn (Pharmacy/General PurchaseReturn)
     Matches debit notes, resolves vendor details, computes accurate item-level or bill-level return values,
-    and applies date/vendor/department/search filtering.
+    and applies date/vendor/department/purchase_category/search filtering.
     """
     from hospital.Views.dbcollection import hms_db
     if vendor_map is None:
@@ -723,17 +723,43 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
 
     dept_cands_lower = set()
     grn_dept_map = {}
-    if department and str(department).strip().upper() != 'ALL':
+    grn_cat_map = {}
+    need_dept = bool(department and str(department).strip().upper() != 'ALL')
+    pc_filter = str(purchase_category or '').strip().lower()
+    need_pc = bool(pc_filter and pc_filter != 'all')
+
+    if need_dept:
         from hospital.Views.Stores.serializer import get_department_candidates
         dept_cands_lower = {str(c).strip().lower() for c in get_department_candidates(str(department).strip()) if c}
+
+    if need_dept or need_pc:
         all_grn_nos = list({
             str(doc.get('grn_number') or '').strip()
             for doc in (spr_docs + pr_docs)
             if doc.get('grn_number') and str(doc.get('grn_number')).strip() != '-'
         })
         if all_grn_nos:
-            for g in hms_db['hospital_storesgrn'].find({'grn_number': {'$in': all_grn_nos}}, {'grn_number': 1, 'department': 1}):
-                grn_dept_map[str(g.get('grn_number')).strip()] = str(g.get('department') or '').strip()
+            for g in hms_db['hospital_storesgrn'].find({'grn_number': {'$in': all_grn_nos}}, {'grn_number': 1, 'department': 1, 'purchase_category': 1, 'payment_mode': 1}):
+                gno_k = str(g.get('grn_number')).strip()
+                grn_dept_map[gno_k] = str(g.get('department') or '').strip()
+                grn_cat_map[gno_k] = (
+                    str(g.get('purchase_category') or '').strip().lower(),
+                    str(g.get('payment_mode') or '').strip().lower()
+                )
+
+    def _matches_purchase_category(grn_no, doc_pc='', doc_pm=''):
+        if not need_pc:
+            return True
+        g_pc, g_pm = grn_cat_map.get(str(grn_no or '').strip(), ('', ''))
+        eff_pc = g_pc or str(doc_pc or '').strip().lower()
+        eff_pm = g_pm or str(doc_pm or '').strip().lower()
+        if eff_pc:
+            return eff_pc == pc_filter
+        if pc_filter == 'cash':
+            return eff_pm == 'cash'
+        if pc_filter == 'credit':
+            return eff_pm != 'cash'
+        return False
 
     def _matches_dept(d_code, d_name, grn_no):
         if not dept_cands_lower:
@@ -807,6 +833,8 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
         ret_dept_name = (spr_match.get('department_name') if spr_match else None) or pr.get('department_name') or ''
         if not _matches_dept(ret_dept, ret_dept_name, grn_no):
             continue
+        if not _matches_purchase_category(grn_no, (spr_match.get('purchase_category') if spr_match else None) or pr.get('purchase_category'), (spr_match.get('payment_mode') if spr_match else None) or pr.get('payment_mode')):
+            continue
         if search_query:
             sq = search_query.lower()
             if sq not in str(vname).lower() and sq not in str(vid).lower() and sq not in str(b_no).lower() and sq not in str(debit_no).lower() and sq not in str(grn_no).lower():
@@ -816,12 +844,15 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             'return_id': b_no or debit_no,
             'debit_note_no': debit_no,
             'date': d_str,
+            'return_date': d_str,
             'vendor_id': vid,
             'vendor_name': vname,
             'grn_number': grn_no,
             'department': ret_dept,
             'department_name': ret_dept_name,
             'reason': reason,
+            'reason_for_return': reason,
+            'status': (spr_match.get('status') if spr_match else None) or pr.get('status') or 'Approved',
             'total_amount': round(amt, 2),
             'items_count': len(items) if isinstance(items, list) else 0,
             'items': items if isinstance(items, list) else []
@@ -850,19 +881,28 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             continue
         if not _matches_dept(spr.get('department'), spr.get('department_name'), spr.get('grn_number')):
             continue
+        if not _matches_purchase_category(spr.get('grn_number'), spr.get('purchase_category'), spr.get('payment_mode')):
+            continue
         if search_query:
             sq = search_query.lower()
             if sq not in str(vname).lower() and sq not in str(vid).lower() and sq not in str(d_no).lower():
                 continue
 
+        spr_reason = spr.get('return_reason') or 'Purchase Return'
+        spr_status = spr.get('status') or ('APPROVED' if spr.get('is_approved') else 'PENDING')
         unified.append({
             'return_id': spr.get('return_id') or d_no,
             'debit_note_no': d_no,
             'date': d_str,
+            'return_date': d_str,
             'vendor_id': vid,
             'vendor_name': vname,
             'grn_number': spr.get('grn_number') or '-',
-            'reason': spr.get('return_reason') or 'Purchase Return',
+            'department': spr.get('department') or '',
+            'department_name': spr.get('department_name') or '',
+            'reason': spr_reason,
+            'reason_for_return': spr_reason,
+            'status': spr_status,
             'total_amount': round(amt, 2),
             'items_count': len(items) if isinstance(items, list) else 0,
             'items': items if isinstance(items, list) else []

@@ -1068,6 +1068,21 @@ def shelf_master_detail(request, pk):
         return Response({"message": "Shelf soft deleted successfully"}, status=status.HTTP_204_NO_CONTENT)
 
 
+def _grn_matches_purchase_category(grn, purchase_category):
+    pc_filter = str(purchase_category or '').strip().lower()
+    if not pc_filter or pc_filter == 'all':
+        return True
+    grn_pc = str(getattr(grn, 'purchase_category', '') or '').strip().lower()
+    grn_pm = str(getattr(grn, 'payment_mode', '') or '').strip().lower()
+    if grn_pc:
+        return grn_pc == pc_filter
+    if pc_filter == 'cash':
+        return grn_pm == 'cash'
+    if pc_filter == 'credit':
+        return grn_pm != 'cash'
+    return False
+
+
 # --- Stores GRN Views ---
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
@@ -1109,8 +1124,8 @@ def stores_grn_list_create(request):
             queryset = queryset.filter(department__in=list(dept_cands))
 
         category = request.query_params.get('category') or request.GET.get('category') or request.query_params.get('purchase_category') or request.GET.get('purchase_category')
-        if category and category != 'ALL':
-            queryset = queryset.filter(purchase_category__iexact=category)
+        if category and str(category).strip().upper() != 'ALL':
+            queryset = [g for g in queryset if _grn_matches_purchase_category(g, category)]
 
         # Single GRN details lookup by GRN number (fast targeted fetch)
         grn_number = request.query_params.get('grn_number') or request.GET.get('grn_number')
@@ -1209,8 +1224,8 @@ def stores_grn_list_create(request):
                 queryset = queryset.filter(department__in=list(dept_cands))
 
             category = data.get('category') or data.get('purchase_category')
-            if category and category != 'ALL':
-                queryset = queryset.filter(purchase_category__iexact=category)
+            if category and str(category).strip().upper() != 'ALL':
+                queryset = [g for g in queryset if _grn_matches_purchase_category(g, category)]
             
             emp_map = get_employee_map_for_grns(queryset)
             dept_map = get_department_map_for_grns(queryset)
@@ -2934,6 +2949,7 @@ def stores_grn_supplier_report(request):
     vendor_id = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
     search_query = request.query_params.get('search') or request.GET.get('search') or ''
     department_filter = request.query_params.get('department') or request.GET.get('department')
+    purchase_category = (request.query_params.get('purchase_category') or request.GET.get('purchase_category') or request.query_params.get('category') or request.GET.get('category') or '').strip()
 
     # Get all active vendors
     vendors_qs = GeneralStoreVendor.objects.filter(is_active__in=[True])
@@ -2941,8 +2957,8 @@ def stores_grn_supplier_report(request):
     all_vendors = [{'vendor_id': str(v.vendor_id), 'name': v.name} for v in vendors_qs if v.vendor_id and v.name]
     all_vendors.sort(key=lambda x: str(x['name']).lower())
 
-    # Fetch GRNs - filter strictly on invoice_date (falling back to date if invoice_date is null)
-    grn_qs = storesGRN.objects.filter(is_active__in=[True])
+    # Fetch GRNs - only approved active GRNs, filter strictly on invoice_date (falling back to date if invoice_date is null)
+    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
             Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
@@ -2977,6 +2993,8 @@ def stores_grn_supplier_report(request):
     grand_tax_amount = 0.0
 
     for grn in grn_qs:
+        if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
+            continue
         v_id = str(grn.vendor_id or 'UNKNOWN')
         v_name = vendor_map.get(v_id) or v_id
 
@@ -3025,11 +3043,12 @@ def stores_grn_supplier_report(request):
                 f = _safe_num(it.get('free'))
                 item_qty += int(q + f)
         
-        tot_amt = _safe_num(grn.total_amount or grn.net_invoice_amount)
+        round_amt = _safe_num(getattr(grn, 'round_amount', 0))
+        tot_amt = _safe_num(grn.net_invoice_amount) or (_safe_num(grn.total_amount) + round_amt)
         tot_paid = _safe_num(grn.total_amount_paid)
         pend_amt = max(0.0, tot_amt - tot_paid)
         tax_amt = _safe_num(grn.cgst) + _safe_num(grn.sgst) + _safe_num(grn.igst) + _safe_num(grn.local_tax)
-        taxable_amt = _safe_num(grn.taxable_amount) or max(0.0, tot_amt - tax_amt)
+        taxable_amt = _safe_num(grn.taxable_amount) or max(0.0, tot_amt - tax_amt - round_amt)
 
         group = supplier_groups[v_id]
         group['total_grns'] += 1
@@ -3045,6 +3064,7 @@ def stores_grn_supplier_report(request):
             'date': grn.date,
             'invoice_no': grn.invoice_no,
             'invoice_date': grn.invoice_date,
+            'round_amount': round(round_amt, 2),
             'total_amount': round(tot_amt, 2),
             'total_paid': round(tot_paid, 2),
             'pending_amount': round(pend_amt, 2),
@@ -3067,7 +3087,8 @@ def stores_grn_supplier_report(request):
         vendor_id=vendor_id,
         search_query=search_query,
         vendor_map=vendor_map,
-        department=department_filter
+        department=department_filter,
+        purchase_category=purchase_category
     )
 
     total_returns_count = 0
@@ -3160,13 +3181,14 @@ def stores_grn_date_report(request):
     vendor_id = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
     search_query = request.query_params.get('search') or request.GET.get('search') or ''
     department_filter = request.query_params.get('department') or request.GET.get('department')
+    purchase_category = (request.query_params.get('purchase_category') or request.GET.get('purchase_category') or request.query_params.get('category') or request.GET.get('category') or '').strip()
 
     vendors_qs = GeneralStoreVendor.objects.filter(is_active__in=[True])
     vendor_map = {str(v.vendor_id): v.name for v in vendors_qs}
     all_vendors = [{'vendor_id': str(v.vendor_id), 'name': v.name} for v in vendors_qs if v.vendor_id and v.name]
     all_vendors.sort(key=lambda x: str(x['name']).lower())
 
-    grn_qs = storesGRN.objects.filter(is_active__in=[True])
+    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
             Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
@@ -3215,6 +3237,8 @@ def stores_grn_date_report(request):
     grand_tax_amount = 0.0
 
     for grn in grn_qs:
+        if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
+            continue
         d_str = _format_date(grn.date)
         if not d_str:
             d_str = _format_date(grn.created_date)
@@ -3241,11 +3265,12 @@ def stores_grn_date_report(request):
                 f = _safe_num(it.get('free'))
                 item_qty += int(q + f)
 
-        tot_amt = _safe_num(grn.total_amount or grn.net_invoice_amount)
+        round_amt = _safe_num(getattr(grn, 'round_amount', 0))
+        tot_amt = _safe_num(grn.net_invoice_amount) or (_safe_num(grn.total_amount) + round_amt)
         tot_paid = _safe_num(grn.total_amount_paid)
         pend_amt = max(0.0, tot_amt - tot_paid)
         tax_amt = _safe_num(grn.cgst) + _safe_num(grn.sgst) + _safe_num(grn.igst) + _safe_num(grn.local_tax)
-        taxable_amt = _safe_num(grn.taxable_amount) or max(0.0, tot_amt - tax_amt)
+        taxable_amt = _safe_num(grn.taxable_amount) or max(0.0, tot_amt - tax_amt - round_amt)
 
         if d_str not in date_groups:
             dow = ""
@@ -3289,6 +3314,7 @@ def stores_grn_date_report(request):
             'vendor_id': v_id,
             'vendor_name': v_name,
             'department': grn.department or '',
+            'round_amount': round(round_amt, 2),
             'tax_amount': round(tax_amt, 2),
             'total_amount': round(tot_amt, 2),
             'total_paid': round(tot_paid, 2),
@@ -3312,7 +3338,8 @@ def stores_grn_date_report(request):
         vendor_id=vendor_id,
         search_query=search_query,
         vendor_map=vendor_map,
-        department=department_filter
+        department=department_filter,
+        purchase_category=purchase_category
     )
 
     total_returns_count = 0
@@ -3762,6 +3789,7 @@ def stores_purchase_return_list_create(request):
         to_date = request.query_params.get('to_date') or request.GET.get('to_date')
         vendor_id = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
         department_filter = (request.query_params.get('department') or request.GET.get('department') or '').strip()
+        purchase_category = (request.query_params.get('purchase_category') or request.GET.get('purchase_category') or request.query_params.get('category') or request.GET.get('category') or '').strip()
         status_filter = (request.query_params.get('status') or request.GET.get('status') or '').strip().upper()
         search_query = request.query_params.get('search') or request.GET.get('search') or ''
 
@@ -3788,12 +3816,18 @@ def stores_purchase_return_list_create(request):
         serializer = StoresPurchaseReturnSerializer(qs, many=True)
         return_list = list(serializer.data)
 
-        # Enrich department / department_name from matching GRN and Department master
+        # Enrich department / department_name / purchase_category from matching GRN and Department master
         grn_nos = list({str(r.get('grn_number')).strip() for r in return_list if r.get('grn_number')})
         grn_dept_map = {}
+        grn_cat_map = {}
         if grn_nos:
             for g in storesGRN.objects.filter(grn_number__in=grn_nos):
-                grn_dept_map[str(g.grn_number)] = str(getattr(g, 'department', '') or '').strip()
+                g_key = str(g.grn_number)
+                grn_dept_map[g_key] = str(getattr(g, 'department', '') or '').strip()
+                grn_cat_map[g_key] = (
+                    str(getattr(g, 'purchase_category', '') or '').strip(),
+                    str(getattr(g, 'payment_mode', '') or '').strip()
+                )
 
         dept_name_map = {}
         for d in Department.objects.all():
@@ -3806,19 +3840,35 @@ def stores_purchase_return_list_create(request):
         if department_filter and department_filter.upper() != 'ALL':
             dept_cands_lower = {str(c).strip().lower() for c in get_department_candidates(department_filter) if c}
 
+        pc_filter = purchase_category.lower() if purchase_category and purchase_category.upper() != 'ALL' else ''
+
         enriched_list = []
         for r in return_list:
+            gno = str(r.get('grn_number') or '').strip()
             dept_code = str(r.get('department') or '').strip()
-            if not dept_code and r.get('grn_number'):
-                dept_code = grn_dept_map.get(str(r.get('grn_number')).strip(), '')
-            if not dept_code and r.get('grn_number') and '/' in str(r.get('grn_number')):
-                dept_code = str(r.get('grn_number')).split('/')[0].strip()
+            if not dept_code and gno:
+                dept_code = grn_dept_map.get(gno, '')
+            if not dept_code and gno and '/' in gno:
+                dept_code = gno.split('/')[0].strip()
             dept_name = str(r.get('department_name') or '').strip() or dept_name_map.get(dept_code.lower(), '')
             r['department'] = dept_code
             r['department_name'] = dept_name
 
+            g_pc, g_pm = grn_cat_map.get(gno, ('', ''))
+            r['purchase_category'] = g_pc or ('Cash' if g_pm.lower() == 'cash' else ('Credit' if g_pm else ''))
+
             if dept_cands_lower:
                 if dept_code.lower() not in dept_cands_lower and dept_name.lower() not in dept_cands_lower:
+                    continue
+            if pc_filter:
+                eff_pc = g_pc.lower()
+                eff_pm = g_pm.lower()
+                if eff_pc:
+                    if eff_pc != pc_filter:
+                        continue
+                elif pc_filter == 'cash' and eff_pm != 'cash':
+                    continue
+                elif pc_filter == 'credit' and eff_pm == 'cash':
                     continue
             enriched_list.append(r)
 
@@ -3931,10 +3981,11 @@ def stores_purchase_analysis_report(request):
     to_date = request.query_params.get('to_date') or request.GET.get('to_date')
     vendor_filter = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
     department_filter = request.query_params.get('department') or request.GET.get('department')
+    purchase_category = (request.query_params.get('purchase_category') or request.GET.get('purchase_category') or request.query_params.get('category') or request.GET.get('category') or '').strip()
 
     vendor_map = {v.vendor_id: v.name for v in GeneralStoreVendor.objects.filter(is_active__in=[True]) if v.vendor_id}
 
-    grn_qs = storesGRN.objects.filter(is_active__in=[True])
+    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
             Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
@@ -3969,7 +4020,9 @@ def stores_purchase_analysis_report(request):
     total_grns = 0
 
     for grn in grn_qs:
-        tot_amt = safe_float(grn.total_amount or grn.net_invoice_amount)
+        if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
+            continue
+        tot_amt = safe_float(grn.net_invoice_amount) or (safe_float(grn.total_amount) + safe_float(getattr(grn, 'round_amount', 0)))
         tax = safe_float(grn.cgst) + safe_float(grn.sgst) + safe_float(grn.igst) + safe_float(grn.local_tax)
         disc = safe_float(grn.total_discount)
         v_id = str(grn.vendor_id or 'UNKNOWN')
@@ -4107,7 +4160,7 @@ def stores_previous_day_stock_report(request):
 
     # Inward for target date from GRN
     inward_map = {}
-    grns_on_date = storesGRN.objects.filter(is_active__in=[True], date=target_date)
+    grns_on_date = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True], date=target_date)
     for grn in grns_on_date:
         items = grn.items
         if isinstance(items, str):
@@ -4418,6 +4471,8 @@ def stores_supplier_wise_list_report(request):
     search_query = request.query_params.get('search') or request.GET.get('search') or ''
     city_filter = request.query_params.get('city') or request.GET.get('city')
     state_filter = request.query_params.get('state') or request.GET.get('state')
+    department_filter = request.query_params.get('department') or request.GET.get('department')
+    purchase_category = (request.query_params.get('purchase_category') or request.GET.get('purchase_category') or request.query_params.get('category') or request.GET.get('category') or '').strip()
 
     vendors = GeneralStoreVendor.objects.filter(is_active__in=[True]).order_by('name')
     if city_filter:
@@ -4425,13 +4480,25 @@ def stores_supplier_wise_list_report(request):
     if state_filter:
         vendors = vendors.filter(state__iexact=state_filter)
 
+    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True])
+    has_dept_filter = bool(department_filter and str(department_filter).strip().upper() != 'ALL')
+    if has_dept_filter:
+        dept_candidates = get_department_candidates(str(department_filter).strip())
+        q_dept = Q()
+        for cand in dept_candidates:
+            q_dept |= Q(department=cand) | Q(department__iexact=cand)
+        grn_qs = grn_qs.filter(q_dept)
+    has_cat_filter = bool(purchase_category and purchase_category.upper() != 'ALL')
+
     # Pre-aggregate GRN data per vendor
     grn_stats = {}
-    for grn in storesGRN.objects.filter(is_active__in=[True]):
+    for grn in grn_qs:
+        if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
+            continue
         v_id = str(grn.vendor_id or '')
         if not v_id:
             continue
-        tot = safe_float(grn.total_amount or grn.net_invoice_amount)
+        tot = safe_float(grn.net_invoice_amount) or (safe_float(grn.total_amount) + safe_float(getattr(grn, 'round_amount', 0)))
         paid = safe_float(grn.total_amount_paid)
         pend = max(0.0, tot - paid)
 
@@ -4489,6 +4556,9 @@ def stores_supplier_wise_list_report(request):
             'last_purchase_date': None,
             'items_supplied': set()
         })
+
+        if (has_dept_filter or has_cat_filter) and stats['total_grns'] == 0:
+            continue
 
         tot_p = stats['total_purchase_amount']
         tot_pd = stats['total_paid']
@@ -4580,7 +4650,7 @@ def stores_non_moving_items_report(request):
 
     # Find last inward date for all items
     last_inward_map = {}
-    for grn in storesGRN.objects.filter(is_active__in=[True]).order_by('-date'):
+    for grn in storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True]).order_by('-date'):
         items = grn.items
         if isinstance(items, str):
             try:
@@ -4687,6 +4757,7 @@ def stores_short_expiry_report(request):
     search_query = request.query_params.get('search') or request.GET.get('search') or ''
     vendor_filter = request.query_params.get('vendor_id') or request.GET.get('vendor_id')
     department_filter = request.query_params.get('department') or request.GET.get('department')
+    purchase_category = (request.query_params.get('purchase_category') or request.GET.get('purchase_category') or request.query_params.get('category') or request.GET.get('category') or '').strip()
 
     today = datetime.now().date()
     expiry_limit = today + timedelta(days=days_threshold)
@@ -4699,7 +4770,7 @@ def stores_short_expiry_report(request):
     critical_count = 0
     expired_count = 0
 
-    grn_qs = storesGRN.objects.filter(is_active__in=[True]).order_by('-date')
+    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True]).order_by('-date')
     if vendor_filter:
         grn_qs = grn_qs.filter(vendor_id=vendor_filter)
     if department_filter and department_filter != 'ALL':
@@ -4711,6 +4782,8 @@ def stores_short_expiry_report(request):
         grn_qs = grn_qs.filter(q_dept)
 
     for grn in grn_qs:
+        if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
+            continue
         v_id = str(grn.vendor_id or '')
         v_name = vendor_map.get(v_id) or v_id
         items = grn.items
