@@ -4630,7 +4630,13 @@ def discharge_billing_list_create(request):
         if status_f and str(status_f).lower() != "all":
             sf = str(status_f).strip().lower()
             if sf == "billed":
-                and_conditions.append({"$or": [{"status": {"$in": ["Billed", "billed"]}}, {"is_billed": True}]})
+                and_conditions.append({
+                    "is_cancelled": {"$ne": True},
+                    "$or": [
+                        {"status": {"$in": ["Billed", "billed", "Paid", "paid"]}},
+                        {"is_billed": True},
+                    ],
+                })
             elif sf == "estimate":
                 and_conditions.append({"status": "Estimate", "is_cancelled": {"$ne": True}})
             elif sf == "cancelled":
@@ -4719,18 +4725,16 @@ def discharge_billing_list_create(request):
                     "firstName": {"$regex": re.escape(parts[-1]), "$options": "i"},
                     "lastName": {"$regex": re.escape(parts[0]), "$options": "i"}
                 })
-            p_matches = list(db["hospital_patient"].find({"$or": p_conds}, {"uhid": 1}).limit(200))
+            p_matches = list(db["hospital_patient"].find({"$or": p_conds}, {"uhid": 1}).sort("_id", -1).limit(500))
             matched_uhids = [str(p["uhid"]).strip() for p in p_matches if p.get("uhid")]
 
-            # Search in hospital_admission by patient name, IP, doctor, mobile
+            # Search in hospital_admission by patient name, UHID, IP, mobile
             a_conds = [
                 {"patientName": s_rgx},
                 {"firstName": s_rgx},
                 {"lastName": s_rgx},
                 {"uhid": s_rgx},
                 {"ipNumber": s_rgx},
-                {"admittingDoctorName": s_rgx},
-                {"consultingDoctorName": s_rgx},
                 {"mobilePhone": s_rgx},
             ]
             if len(parts) > 1:
@@ -4738,7 +4742,7 @@ def discharge_billing_list_create(request):
                     "firstName": {"$regex": re.escape(parts[0]), "$options": "i"},
                     "lastName": {"$regex": re.escape(parts[-1]), "$options": "i"}
                 })
-            a_matches = list(db["hospital_admission"].find({"$or": a_conds}, {"uhid": 1, "ipNumber": 1}).limit(200))
+            a_matches = list(db["hospital_admission"].find({"$or": a_conds}, {"uhid": 1, "ipNumber": 1}).sort("_id", -1).limit(500))
             for a in a_matches:
                 if a.get("uhid"):
                     matched_uhids.append(str(a["uhid"]).strip())
@@ -4754,8 +4758,6 @@ def discharge_billing_list_create(request):
                 {"insurance_bill_number": s_rgx},
                 {"uhid": s_rgx},
                 {"ip_number": s_rgx},
-                {"doctor": s_rgx},
-                {"company_name": s_rgx},
             ]
             if s.isdigit() and 1990 <= int(s) <= 2100:
                 yr = int(s)
