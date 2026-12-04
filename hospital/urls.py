@@ -676,7 +676,7 @@ urlpatterns = [
 
     # Stores Purchase Returns & Debit Notes
     path('stores-purchase-returns/', stores.stores_purchase_return_list_create, name='stores_purchase_return_list_create'),
-    path('stores-purchase-returns/<str:pk>/', stores.stores_purchase_return_detail, name='stores_purchase_return_detail'),
+    path('stores-purchase-returns/<path:pk>/', stores.stores_purchase_return_detail, name='stores_purchase_return_detail'),
 
     # Stores Advanced Reports
     path('stores-purchase-analysis-report/', stores.stores_purchase_analysis_report, name='stores_purchase_analysis_report'),

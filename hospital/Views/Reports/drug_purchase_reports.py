@@ -1201,6 +1201,8 @@ def get_drug_grn_general_report_data(hms_db, params):
     records = []
     sno = 1
     tot_item_val = 0.0
+    tot_taxable_val = 0.0
+    tot_tax_val = 0.0
 
     for g in grns:
         if not filter_grn_by_scope(g, scope):
@@ -1209,20 +1211,44 @@ def get_drug_grn_general_report_data(hms_db, params):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
-        v_name = v_map.get(vid, {}).get('name') or f"Vendor #{vid}"
+        v_name = v_map.get(vid, {}).get('name') or g.get('vendor_name') or f"Vendor #{vid}"
         grn_no = g.get('grn_number') or g.get('draft_number')
         inv_no = g.get('invoice_no') or '-'
         inv_dt = str(g.get('invoice_date') or g.get('date') or '')[:10]
 
         items = parse_items_json(g.get('items'))
         for it in items:
+            if not isinstance(it, dict):
+                continue
             iname = it.get('name') or 'Pharmaceutical Medicine'
             bno = it.get('batch', '-')
             exp = it.get('expiry', '-')
-            qty = clean_num(it.get('quantity', 0))
-            free = clean_num(it.get('free', 0))
-            price = clean_num(it.get('packing_price') or it.get('unit_price') or 0)
-            cost = clean_num(it.get('purchase_cost') or (qty * price))
+            qty = clean_num(it.get('quantity') or it.get('qty') or 0)
+            free = clean_num(it.get('free') or it.get('free_qty') or 0)
+            price = clean_num(it.get('unit_price') or it.get('packing_price') or it.get('item_value') or 0)
+            mrp = clean_num(it.get('mrp') or it.get('max_packing_mrp') or 0)
+
+            gross = qty * price
+            disc_amt = clean_num(it.get('purchase_discount_amt') or 0)
+            if disc_amt == 0 and clean_num(it.get('purchase_discount') or 0) > 0:
+                disc_amt = gross * clean_num(it.get('purchase_discount')) / 100.0
+
+            deduct_disc = it.get('deduct_discount_for_tax', True)
+            explicit_taxable = clean_num(it.get('taxable_amount') or 0)
+            if explicit_taxable > 0:
+                taxable = explicit_taxable
+            else:
+                taxable = max(0.0, gross - disc_amt) if deduct_disc else gross
+
+            cgst_a = clean_num(it.get('cgst_amt') or 0)
+            sgst_a = clean_num(it.get('sgst_amt') or 0)
+            igst_a = clean_num(it.get('igst_amt') or 0)
+            tax_amt = cgst_a + sgst_a + igst_a
+            tax_rate = clean_num(it.get('purchase_tax_rate') or 0)
+            if tax_amt == 0 and tax_rate > 0:
+                tax_amt = taxable * tax_rate / 100.0
+
+            cost = (taxable + tax_amt) if deduct_disc else (max(0.0, gross - disc_amt) + tax_amt)
 
             row = {
                 "sno": sno,
@@ -1235,13 +1261,19 @@ def get_drug_grn_general_report_data(hms_db, params):
                 "expiry": exp,
                 "quantity": qty,
                 "free_qty": free,
-                "unit_rate": price,
+                "unit_rate": round(price, 2),
+                "mrp": round(mrp, 2),
+                "discount_amount": round(disc_amt, 2),
+                "taxable_amount": round(taxable, 2),
+                "tax_amount": round(tax_amt, 2),
                 "total_cost": round(cost, 2)
             }
 
             if search_q and search_q not in f"{grn_no} {inv_no} {v_name} {iname} {bno}".lower():
                 continue
 
+            tot_taxable_val += taxable
+            tot_tax_val += tax_amt
             tot_item_val += cost
             records.append(row)
             sno += 1
@@ -1258,12 +1290,17 @@ def get_drug_grn_general_report_data(hms_db, params):
         {"key": "quantity", "label": "Billed Qty", "width": "90px", "align": "right"},
         {"key": "free_qty", "label": "Free", "width": "70px", "align": "right"},
         {"key": "unit_rate", "label": "Unit Rate", "width": "100px", "align": "right"},
+        {"key": "mrp", "label": "MRP", "width": "95px", "align": "right"},
+        {"key": "taxable_amount", "label": "Taxable Amt", "width": "115px", "align": "right"},
+        {"key": "tax_amount", "label": "Tax Amt", "width": "95px", "align": "right"},
         {"key": "total_cost", "label": "Line Total", "width": "120px", "align": "right"}
     ]
 
     summary = {
         "total_line_items": len(records),
         "total_received_qty": sum(r["quantity"] + r["free_qty"] for r in records),
+        "total_taxable_amount": round(tot_taxable_val, 2),
+        "total_tax_amount": round(tot_tax_val, 2),
         "total_grn_value": round(tot_item_val, 2)
     }
 
