@@ -3181,6 +3181,8 @@ def apply_ward_request_dispatch_update(
     items=None,
     ward_request_status="",
     changed_by="system",
+    is_transfer_dispatch=False,
+    transfer_id=None,
 ):
     """
     Reusable Python helper for updating hospital_wardrequest.
@@ -3296,11 +3298,16 @@ def apply_ward_request_dispatch_update(
     for itm in particulars:
         if not isinstance(itm, dict) or itm.get("is_deleted") or itm.get("deleted_is"):
             continue
+        if itm.get("substitute_for") not in (None, ""):
+            continue
         iid_key = str(itm.get("item_id") or "").strip()
         add_qty = billed_qty_map.get(iid_key, 0.0)
         if add_qty > 0:
             prev_disp = float(itm.get("dispatched_qty") or 0)
             itm["dispatched_qty"] = round(prev_disp + add_qty, 3)
+            if is_transfer_dispatch:
+                prev_trans = float(itm.get("transferred_qty") or 0)
+                itm["transferred_qty"] = max(0.0, round(prev_trans - add_qty, 3))
             bills_list = list(itm.get("pharmacy_bills") or [])
             if clean_bill_no and clean_bill_no not in bills_list:
                 bills_list.append(clean_bill_no)
@@ -3326,9 +3333,6 @@ def apply_ward_request_dispatch_update(
                 "error": f"Original item {sub['substitute_for']} not found for substitute {sub['item_id']}",
             }, 400
 
-        prev_sub = float(orig_item.get("substituted_qty") or 0)
-        orig_item["substituted_qty"] = round(prev_sub + sub["requested_qty"], 3)
-
         sub_key = str(sub["item_id"]).strip()
         existing_sub = next(
             (
@@ -3336,13 +3340,11 @@ def apply_ward_request_dispatch_update(
                 if isinstance(p, dict)
                 and str(p.get("item_id") or "").strip() == sub_key
                 and str(p.get("substitute_for") or "").strip() == orig_key
+                and not p.get("is_deleted")
             ),
             None,
         )
         if existing_sub:
-            existing_sub["requested_qty"] = round(
-                float(existing_sub.get("requested_qty") or 0) + sub["requested_qty"], 3
-            )
             if sub["billed_qty"] > 0:
                 existing_sub["dispatched_qty"] = round(
                     float(existing_sub.get("dispatched_qty") or 0) + sub["billed_qty"], 3
@@ -3351,7 +3353,10 @@ def apply_ward_request_dispatch_update(
                 if clean_bill_no and clean_bill_no not in bills_list:
                     bills_list.append(clean_bill_no)
                 existing_sub["pharmacy_bills"] = bills_list
+            # Prevent duplicate substitute mapping when clicked again with billed_qty <= 0
         else:
+            prev_sub = float(orig_item.get("substituted_qty") or 0)
+            orig_item["substituted_qty"] = round(prev_sub + sub["requested_qty"], 3)
             new_sub_item = {
                 "item_id": sub["item_id"],
                 "substitute_for": sub["substitute_for"],
@@ -3366,6 +3371,12 @@ def apply_ward_request_dispatch_update(
                 "deleted_date": None,
                 "transferred_to": None,
                 "transferred_qty": 0.0,
+                "dosage": orig_item.get("dosage", ""),
+                "noOfDays": orig_item.get("noOfDays", ""),
+                "remark": orig_item.get("remark", ""),
+                "dose": orig_item.get("dose", ""),
+                "doseUnit": orig_item.get("doseUnit", ""),
+                "route": orig_item.get("route", ""),
             }
             particulars.append(new_sub_item)
 
@@ -3395,16 +3406,61 @@ def apply_ward_request_dispatch_update(
                     "ward_request_status": new_wr_status,
                     "dispatch_status": new_dispatch_status,
                     "items": [
-                        {"item_id": k, "billed_qty": v}
+                        {"item_id": k, "dispatched_qty": v}
                         for k, v in billed_qty_map.items()
                     ],
-                    "substitutes": substitute_entries,
+                    "substitutes": [
+                        {
+                            "item_id": s["item_id"],
+                            "substitute_for": s["substitute_for"],
+                            "requested_qty": s["requested_qty"],
+                            "dispatched_qty": s["billed_qty"],
+                        }
+                        for s in substitute_entries
+                    ],
                     "changed_by": changed_by,
                     "changed_at": now_dt,
                 }
             },
         },
     )
+
+    if is_transfer_dispatch or transfer_id:
+        transfer_col = collection.database["hospital_wardrequest_transfer"]
+        t_query = {"transfer_id": str(transfer_id)} if transfer_id else {
+            "ward_request_id": wr_doc.get("ward_request_id"),
+            "status": {"$in": ["Pending", "Processing"]},
+        }
+        t_doc = transfer_col.find_one(t_query)
+        if t_doc:
+            t_items = list(t_doc.get("items") or [])
+            for ti in t_items:
+                tk = str(ti.get("item_id") or "").strip()
+                add_t_qty = billed_qty_map.get(tk, 0.0)
+                if add_t_qty > 0:
+                    prev_t_disp = float(ti.get("dispatched_qty") or 0)
+                    ti["dispatched_qty"] = round(prev_t_disp + add_t_qty, 3)
+                    t_bills = list(ti.get("pharmacy_bills") or [])
+                    if clean_bill_no and clean_bill_no not in t_bills:
+                        t_bills.append(clean_bill_no)
+                    ti["pharmacy_bills"] = t_bills
+            all_done = all(
+                float(ti.get("dispatched_qty") or 0) >= float(ti.get("transferred_qty") or 0)
+                for ti in t_items
+            ) if t_items else True
+            any_done = any(float(ti.get("dispatched_qty") or 0) > 0 for ti in t_items)
+            new_t_status = "Completed" if all_done else ("Processing" if any_done else "Pending")
+            transfer_col.update_one(
+                {"_id": t_doc["_id"]},
+                {
+                    "$set": {
+                        "items": t_items,
+                        "status": new_t_status,
+                        "lastmodified_by": changed_by,
+                        "lastmodified_date": now_dt,
+                    }
+                },
+            )
 
     updated_doc = serialize_doc(collection.find_one({"_id": wr_doc["_id"]}))
     return {
@@ -3479,6 +3535,22 @@ def apply_ward_request_item_delete(
         return {"success": False, "error": "Cannot delete items on a cancelled ward request"}, 400
 
     now_dt = timezone.now()
+
+    # Enforce 48-hour delete lock from ward request creation/request time
+    req_dt = wr_doc.get("ward_request_date") or wr_doc.get("created_date")
+    if isinstance(req_dt, datetime):
+        if req_dt.tzinfo is None:
+            req_dt = req_dt.replace(tzinfo=timezone.utc)
+        elapsed_hours = (now_dt - req_dt).total_seconds() / 3600.0
+        if elapsed_hours < 48.0:
+            rem_hours = round(max(0.1, 48.0 - elapsed_hours), 1)
+            return {
+                "success": False,
+                "locked": True,
+                "remaining_hours": rem_hours,
+                "error": f"Delete is locked for 48 hours from request time ({rem_hours}h remaining). Please use Substitute instead.",
+            }, 400
+
     particulars = _parse_ward_particulars(wr_doc.get("medicine_particulars"))
     deleted_audit = []
 
@@ -3490,6 +3562,9 @@ def apply_ward_request_item_delete(
             continue
         iid_key = str(iid).strip()
         sub_for = inc.get("substitute_for")
+        item_remarks = str(inc.get("deleted_remarks") or deleted_remarks or "").strip()
+        if not item_remarks:
+            return {"success": False, "error": "Reason for delete (deleted_remarks) is required"}, 400
 
         target_item = next(
             (
@@ -3617,25 +3692,22 @@ def delete_ward_request_item(request):
 def apply_ward_request_transfer(
     ward_request_id,
     *,
-    transferred_to,
+    transferred_to=None,
     items=None,
     transferred_by="system",
 ):
     """
-    Transfers pending item quantities from the source `hospital_wardrequest`
-    to `transferred_to` outlet:
-      1) Updates source item `transferred_to`, `transferred_qty`, and `dispatch_status`.
-      2) Creates a new linked child `HospitalWardRequest` in `transferred_to` outlet.
-      3) Appends child `ward_request_id` to source `linked_Hospital_wardRequest_ids`.
-      4) Recomputes source status and records `"outlet_transferred"` in `history`.
+    Transfers pending consumable item quantities from the source `hospital_wardrequest`
+    to `transferred_to` outlet using a link record in `hospital_wardrequest_transfer`:
+      1) Auto-resolves `transferred_to` if omitted (OLET001 <-> OLET002 or other active outlet).
+      2) Validates that transferred items are consumables and within remaining pending qty.
+      3) Updates source item `transferred_to` and `transferred_qty` on `hospital_wardrequest`.
+      4) Inserts a link document in `hospital_wardrequest_transfer` (no duplicate ward request).
+      5) Recomputes source status and records `"outlet_transferred"` in `history`.
     Returns (payload_dict, http_status_code).
     """
     if not ward_request_id:
         return {"success": False, "error": "ward_request_id or request_no is required"}, 400
-
-    target_outlet = str(transferred_to or "").strip()
-    if not target_outlet:
-        return {"success": False, "error": "transferred_to outlet_code is required"}, 400
 
     incoming_items = items or []
     if not incoming_items:
@@ -3650,12 +3722,48 @@ def apply_ward_request_transfer(
         return {"success": False, "error": "Cannot transfer items on a cancelled ward request"}, 400
 
     source_outlet = str(wr_doc.get("outlet_code") or "").strip()
+    target_outlet = str(transferred_to or "").strip()
+    if not target_outlet:
+        if source_outlet.upper() == "OLET001":
+            target_outlet = "OLET002"
+        elif source_outlet.upper() == "OLET002":
+            target_outlet = "OLET001"
+        else:
+            other_outlet = collection.database["hospital_outlet"].find_one(
+                {"outlet_code": {"$ne": source_outlet}, "is_active": True},
+                {"outlet_code": 1},
+            )
+            if other_outlet and other_outlet.get("outlet_code"):
+                target_outlet = str(other_outlet["outlet_code"]).strip()
+
+    if not target_outlet:
+        return {"success": False, "error": "transferred_to outlet_code could not be resolved"}, 400
+
     if source_outlet and target_outlet.upper() == source_outlet.upper():
         return {"success": False, "error": "transferred_to must be different from current outlet_code"}, 400
 
     now_dt = timezone.now()
     particulars = _parse_ward_particulars(wr_doc.get("medicine_particulars"))
-    child_particulars = []
+
+    # Lookup item master to verify consumable status
+    item_ids_for_lookup = []
+    for inc in incoming_items:
+        if isinstance(inc, dict) and inc.get("item_id") not in (None, ""):
+            raw_id = inc.get("item_id")
+            item_ids_for_lookup.append(raw_id)
+            try:
+                item_ids_for_lookup.append(int(raw_id))
+            except (ValueError, TypeError):
+                pass
+    item_master_map = {}
+    if item_ids_for_lookup:
+        for im in collection.database["hospital_pharmacyitem"].find(
+            {"item_id": {"$in": item_ids_for_lookup}},
+            {"item_id": 1, "item_name": 1, "is_consumable_items": 1},
+        ):
+            item_master_map[str(im.get("item_id"))] = im
+
+    transfer_items = []
     transfer_audit = []
 
     for inc in incoming_items:
@@ -3678,6 +3786,19 @@ def apply_ward_request_transfer(
         )
         if not target_item:
             return {"success": False, "error": f"Item {iid} not found in ward request"}, 404
+
+        im_doc = item_master_map.get(iid_key, {})
+        is_consumable = bool(
+            im_doc.get("is_consumable_items")
+            or target_item.get("is_consumable_items")
+            or target_item.get("is_consumable")
+        )
+        if not is_consumable:
+            item_label = im_doc.get("item_name") or target_item.get("item_name") or iid
+            return {
+                "success": False,
+                "error": f"Only consumable items can be transferred between outlets ({item_label} is not a consumable)",
+            }, 400
 
         req_qty = float(
             target_item.get("requested_qty")
@@ -3709,31 +3830,20 @@ def apply_ward_request_transfer(
         target_item["transferred_to"] = target_outlet
         target_item["transferred_qty"] = round(prev_trans + add_trans, 3)
 
-        child_particulars.append({
+        transfer_items.append({
             "item_id": target_item.get("item_id"),
-            "requested_qty": round(add_trans, 3),
-            "dispatch_status": "pending",
-            "dispatched_qty": None,
-            "substituted_qty": 0.0,
+            "transferred_qty": round(add_trans, 3),
+            "dispatched_qty": 0.0,
             "pharmacy_bills": [],
-            "deleted_qty": 0.0,
-            "deleted_remarks": None,
-            "deleted_by": None,
-            "deleted_date": None,
-            "transferred_to": None,
-            "transferred_qty": 0.0,
-            "dosage": target_item.get("dosage", ""),
-            "noOfDays": target_item.get("noOfDays", ""),
-            "remark": target_item.get("remark", ""),
-            "dose": target_item.get("dose", ""),
-            "doseUnit": target_item.get("doseUnit", ""),
-            "route": target_item.get("route", ""),
         })
         transfer_audit.append({
             "item_id": iid,
             "transferred_qty": add_trans,
             "transferred_to": target_outlet,
         })
+
+    if not transfer_items:
+        return {"success": False, "error": "No valid consumable items to transfer"}, 400
 
     try:
         new_wr_status, new_is_dispatched, new_dispatch_status, new_is_active = (
@@ -3742,59 +3852,27 @@ def apply_ward_request_transfer(
     except ValueError as ve:
         return {"success": False, "error": str(ve)}, 400
 
-    # Create child ward request in target outlet
-    raw_ip = str(wr_doc.get("inpatient_number") or "").strip()
-    is_ip = bool(raw_ip and raw_ip not in ["-", "null", "undefined", "None", ""])
-    child_req_no = get_next_medicine_ward_request_no(is_ip=is_ip, prefix="WR-")
-    child_history = [{
-        "action": "transferred_from",
-        "from_ward_request_id": wr_doc.get("ward_request_id"),
-        "from_outlet": source_outlet,
-        "changed_by": transferred_by,
-        "changed_at": now_dt,
-    }]
-    child_wr = HospitalWardRequest(
-        branch_code=wr_doc.get("branch_code"),
-        outlet_code=target_outlet,
-        hospital_code=wr_doc.get("hospital_code"),
-        is_active=True,
-        request_no=child_req_no,
-        ward_request_date=now_dt,
-        uhid=wr_doc.get("uhid"),
-        inpatient_number=wr_doc.get("inpatient_number"),
-        patientname=wr_doc.get("patientname"),
-        age=wr_doc.get("age"),
-        doctor_id=wr_doc.get("doctor_id"),
-        room_no=wr_doc.get("room_no"),
-        billing_mode=wr_doc.get("billing_mode") or "WARD REQUEST",
-        bill_type=wr_doc.get("bill_type"),
-        is_ward_request=True,
-        Package_id=wr_doc.get("Package_id") or "",
-        medicine_particulars=child_particulars,
-        ward_request_status="Pending",
-        is_dispatched=False,
-        dispatch_status="pending",
-        is_received=False,
-        pending_returns=[],
-        linked_Hospital_wardRequest_ids=[],
-        history=[],
-        created_by=transferred_by,
-    )
-    child_wr.save()
-    collection.update_one(
-        {"ward_request_id": child_wr.ward_request_id},
-        {"$set": {
-            "medicine_particulars": child_particulars,
-            "pending_returns": [],
-            "linked_Hospital_wardRequest_ids": [],
-            "history": child_history,
-            "parent_ward_request_id": wr_doc.get("ward_request_id"),
-        }},
-    )
-
-    linked_ids = list(wr_doc.get("linked_Hospital_wardRequest_ids") or [])
-    if child_wr.ward_request_id not in linked_ids:
-        linked_ids.append(child_wr.ward_request_id)
+    transfer_id = f"TRF-{wr_doc.get('ward_request_id')}-{int(now_dt.timestamp() * 1000)}"
+    transfer_col = collection.database["hospital_wardrequest_transfer"]
+    transfer_doc = {
+        "transfer_id": transfer_id,
+        "ward_request_id": wr_doc.get("ward_request_id"),
+        "request_no": wr_doc.get("request_no"),
+        "source_outlet": source_outlet,
+        "transferred_to": target_outlet,
+        "branch_code": wr_doc.get("branch_code"),
+        "hospital_code": wr_doc.get("hospital_code"),
+        "uhid": wr_doc.get("uhid"),
+        "inpatient_number": wr_doc.get("inpatient_number"),
+        "patientname": wr_doc.get("patientname"),
+        "status": "Pending",
+        "items": transfer_items,
+        "transferred_by": transferred_by,
+        "transferred_date": now_dt,
+        "lastmodified_by": transferred_by,
+        "lastmodified_date": now_dt,
+    }
+    transfer_col.insert_one(transfer_doc)
 
     collection.update_one(
         {"_id": wr_doc["_id"]},
@@ -3805,7 +3883,6 @@ def apply_ward_request_transfer(
                 "is_dispatched": new_is_dispatched,
                 "dispatch_status": new_dispatch_status,
                 "is_active": new_is_active,
-                "linked_Hospital_wardRequest_ids": linked_ids,
                 "lastmodified_by": transferred_by,
                 "lastmodified_date": now_dt,
             },
@@ -3813,8 +3890,7 @@ def apply_ward_request_transfer(
                 "history": {
                     "action": "outlet_transferred",
                     "transferred_to": target_outlet,
-                    "child_ward_request_id": child_wr.ward_request_id,
-                    "child_request_no": child_req_no,
+                    "transfer_id": transfer_id,
                     "items": transfer_audit,
                     "changed_by": transferred_by,
                     "changed_at": now_dt,
@@ -3824,12 +3900,13 @@ def apply_ward_request_transfer(
     )
 
     updated_doc = serialize_doc(collection.find_one({"_id": wr_doc["_id"]}))
-    child_doc = serialize_doc(collection.find_one({"ward_request_id": child_wr.ward_request_id}))
+    saved_transfer = serialize_doc(transfer_col.find_one({"transfer_id": transfer_id}))
     return {
         "success": True,
-        "message": f"Transferred to {target_outlet} (child WR: {child_req_no})",
+        "message": f"Transferred to {target_outlet} (Transfer ID: {transfer_id})",
         "data": updated_doc,
-        "child_ward_request": child_doc,
+        "transfer": saved_transfer,
+        "transferred_to": target_outlet,
     }, 200
 
 

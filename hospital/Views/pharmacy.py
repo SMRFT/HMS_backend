@@ -1003,6 +1003,9 @@ def sanitize_medicines(medicines, outlet_code=None):
                 clean_item["billed_qty"] = float(med.get("billed_qty"))
             except Exception:
                 clean_item["billed_qty"] = med.get("billed_qty")
+        if med.get("substitute_for") not in (None, ""):
+            clean_item["substitute_for"] = med.get("substitute_for")
+            clean_item["is_substitute"] = True
         clean_item["edit_history"] = med.get("edit_history") or []
 
         clean.append(clean_item)
@@ -5664,9 +5667,30 @@ def finalize_bill(request):
                 status=400
             )
 
-        bill_outlet = bill.get("outlet_code") or (
-            outlet_code[0] if isinstance(outlet_code, (list, tuple)) and outlet_code else (outlet_code or "OLET001")
+        active_transfer = None
+        req_transfer_id = str(data.get("transfer_id") or "").strip()
+        req_outlet_str = (
+            outlet_code[0] if isinstance(outlet_code, (list, tuple)) and outlet_code else (outlet_code or "")
         )
+        if is_from_ward_col:
+            transfer_col = mongo_db["hospital_wardrequest_transfer"]
+            if req_transfer_id:
+                active_transfer = transfer_col.find_one(
+                    {"transfer_id": req_transfer_id, "status": {"$in": ["Pending", "Processing"]}}
+                )
+            elif req_outlet_str and str(bill.get("outlet_code") or "").strip().upper() != str(req_outlet_str).strip().upper():
+                active_transfer = transfer_col.find_one(
+                    {
+                        "ward_request_id": bill.get("ward_request_id"),
+                        "transferred_to": req_outlet_str,
+                        "status": {"$in": ["Pending", "Processing"]},
+                    }
+                )
+
+        if active_transfer:
+            bill_outlet = str(active_transfer.get("transferred_to") or req_outlet_str or "OLET001").strip()
+        else:
+            bill_outlet = bill.get("outlet_code") or (req_outlet_str or "OLET001")
 
         # =====================================================
         # ✅ RESOLVE MEDICINES & TOTAL
@@ -6704,12 +6728,14 @@ def finalize_bill(request):
                     items=[
                         {
                             "item_id": m.get("item_id"),
-                            "billed_qty": m.get("dispatched_qty") if m.get("dispatched_qty") is not None else m.get("qty"),
+                            "dispatched_qty": m.get("dispatched_qty") if m.get("dispatched_qty") is not None else m.get("qty"),
                             **({"substitute_for": m.get("substitute_for")} if m.get("substitute_for") not in (None, "") else {}),
                         }
                         for m in dispatch_bill_meds
                     ],
                     changed_by=employee_id or "system",
+                    is_transfer_dispatch=bool(active_transfer),
+                    transfer_id=active_transfer.get("transfer_id") if active_transfer else None,
                 )
                 if wr_res_status >= 400:
                     return Response(wr_res_payload, status=wr_res_status)
@@ -9917,18 +9943,23 @@ def get_medicine_chart(request):
                         item_ids.add(m["item_id"])
 
         item_name_map = {}
+        item_consumable_map = {}
         if item_ids:
             search_ids = list(item_ids) + [str(i) for i in item_ids]
             for it in db["hospital_pharmacyitem"].find(
                 {"item_id": {"$in": search_ids}},
-                {"item_id": 1, "item_name": 1}
+                {"item_id": 1, "item_name": 1, "is_consumable_items": 1}
             ):
                 raw_id = it.get("item_id")
                 name   = it.get("item_name", "")
+                is_cons = bool(it.get("is_consumable_items"))
                 item_name_map[raw_id]       = name
                 item_name_map[str(raw_id)]  = name
+                item_consumable_map[raw_id] = is_cons
+                item_consumable_map[str(raw_id)] = is_cons
                 try:
                     item_name_map[int(raw_id)] = name
+                    item_consumable_map[int(raw_id)] = is_cons
                 except Exception:
                     pass
 
@@ -9980,19 +10011,134 @@ def get_medicine_chart(request):
                 if not m.get("item_name") or str(m.get("item_name", "")).startswith("Item #"):
                     m["item_name"]     = item_name_map.get(iid, "")
                     m["medicine_name"] = m["item_name"]
+                m["is_consumable_items"] = bool(m.get("is_consumable_items") or item_consumable_map.get(iid, False))
                 orig_q = _to_float(
                     m.get("requested_qty") if m.get("requested_qty") is not None else (m.get("qty") if m.get("qty") is not None else m.get("quantity")),
                     0.0,
                 )
                 disp_q = _to_float(m.get("dispatched_qty"), 0.0)
+                sub_q = _to_float(m.get("substituted_qty"), 0.0)
+                del_q = _to_float(m.get("deleted_qty"), 0.0)
+                trans_q = _to_float(m.get("transferred_qty"), 0.0)
                 m["qty"] = orig_q
                 m["dispatched_qty"] = disp_q
-                m["pending_qty"] = max(0.0, round(orig_q - disp_q, 4))
+                m["pending_qty"] = max(0.0, round(orig_q - disp_q - sub_q - del_q - trans_q, 4))
                 enriched_meds.append(m)
             s["medicine_particulars"] = enriched_meds
             s["medicine_items"]       = enriched_meds   # alias used by frontend
 
             result.append(s)
+
+        # ── Append incoming transferred consumables for this outlet ──────────
+        if outlet_code:
+            tr_outlet_clause = {"$in": list(outlet_code)} if isinstance(outlet_code, (list, tuple)) else outlet_code
+            transfer_docs = list(
+                db["hospital_wardrequest_transfer"].find(
+                    {
+                        "transferred_to": tr_outlet_clause,
+                        "hospital_code": hospital_code,
+                        "branch_code": branch_code,
+                        "status": {"$in": ["Pending", "Processing"]},
+                    },
+                    sort=[("transferred_date", -1)],
+                )
+            )
+            for tr in transfer_docs:
+                wr_id = tr.get("ward_request_id")
+                orig_wr = hospital_wardrequest.find_one({"ward_request_id": wr_id})
+                if not orig_wr or orig_wr.get("is_active") is False:
+                    continue
+                s_tr = _serialize_bill(orig_wr, strip_batch=True)
+                s_tr["is_transferred"] = True
+                s_tr["transfer_id"] = tr.get("transfer_id")
+                s_tr["source_outlet"] = tr.get("source_outlet")
+                s_tr["transferred_to"] = tr.get("transferred_to")
+                s_tr["outlet_code"] = tr.get("transferred_to")
+                s_tr["billing_status"] = tr.get("status") or "Pending"
+                s_tr["ward_request_status"] = tr.get("status") or "Pending"
+                if s_tr.get("Bill_id") is None and s_tr.get("ward_request_id") is not None:
+                    s_tr["Bill_id"] = s_tr.get("ward_request_id")
+
+                cb_id = str(orig_wr.get("created_by") or "").strip()
+                if cb_id:
+                    if cb_id not in emp_name_cache:
+                        emp_name_cache[cb_id] = resolve_created_by_name(cb_id)
+                    s_tr["created_by_name"] = emp_name_cache[cb_id] or cb_id
+
+                doc_id = str(orig_wr.get("doctor_id") or "").strip()
+                if doc_id and not s_tr.get("doctor_name"):
+                    if doc_id not in doc_name_cache:
+                        doc_name_cache[doc_id] = get_doctor_name_by_id(doc_id)
+                    if doc_name_cache[doc_id]:
+                        s_tr["doctor_name"] = doc_name_cache[doc_id]
+
+                u = str(orig_wr.get("uhid") or "").strip()
+                if u and u not in patient_map:
+                    p_doc = db["hospital_patient"].find_one(
+                        {"uhid": u},
+                        {"uhid": 1, "salutation": 1, "firstName": 1, "lastName": 1, "mobilePhone": 1, "customer_type": 1},
+                    )
+                    if p_doc:
+                        fn = (p_doc.get("firstName") or "").strip()
+                        ln = (p_doc.get("lastName") or "").strip()
+                        p_name = f"{p_doc.get('salutation') or ''} {fn} {ln}".strip()
+                        patient_map[u] = {
+                            "patient_name": p_name,
+                            "mobile": p_doc.get("mobilePhone") or "",
+                            "customer_type": p_doc.get("customer_type") or "General",
+                        }
+                pd = patient_map.get(u, {})
+                resolved_p_name = pd.get("patient_name") or orig_wr.get("patientname") or ""
+                s_tr["patient_name"] = s_tr.get("patient_name") or resolved_p_name
+                s_tr.setdefault("patient_details", {
+                    "patient_name": resolved_p_name,
+                    "mobile": pd.get("mobile", ""),
+                    "customer_type": pd.get("customer_type", "General"),
+                })
+
+                orig_item_map = {
+                    str(m.get("item_id") or "").strip(): m
+                    for m in (s_tr.get("medicine_particulars") or [])
+                    if isinstance(m, dict)
+                }
+                tr_meds = []
+                for ti in (tr.get("items") or []):
+                    if not isinstance(ti, dict):
+                        continue
+                    iid = ti.get("item_id")
+                    iid_k = str(iid or "").strip()
+                    t_qty = _to_float(ti.get("transferred_qty"), 0.0)
+                    d_qty = _to_float(ti.get("dispatched_qty"), 0.0)
+                    pend_t = max(0.0, round(t_qty - d_qty, 4))
+                    if pend_t <= 0:
+                        continue
+                    base_m = dict(orig_item_map.get(iid_k, {}))
+                    if iid_k not in item_name_map:
+                        im_doc = db["hospital_pharmacyitem"].find_one({"item_id": iid}, {"item_id": 1, "item_name": 1, "is_consumable_items": 1})
+                        if im_doc:
+                            item_name_map[iid] = im_doc.get("item_name", "")
+                            item_name_map[iid_k] = im_doc.get("item_name", "")
+                            item_consumable_map[iid] = bool(im_doc.get("is_consumable_items"))
+                            item_consumable_map[iid_k] = bool(im_doc.get("is_consumable_items"))
+                    base_m["item_id"] = iid
+                    if not base_m.get("item_name") or str(base_m.get("item_name", "")).startswith("Item #"):
+                        base_m["item_name"] = item_name_map.get(iid, "") or item_name_map.get(iid_k, "")
+                        base_m["medicine_name"] = base_m["item_name"]
+                    base_m["is_consumable_items"] = bool(base_m.get("is_consumable_items") or item_consumable_map.get(iid, True))
+                    base_m["qty"] = t_qty
+                    base_m["requested_qty"] = t_qty
+                    base_m["dispatched_qty"] = d_qty
+                    base_m["pending_qty"] = pend_t
+                    base_m["transferred_qty"] = t_qty
+                    base_m["transferred_to"] = tr.get("transferred_to")
+                    base_m["is_transferred"] = True
+                    base_m["pharmacy_bills"] = list(ti.get("pharmacy_bills") or [])
+                    tr_meds.append(base_m)
+
+                if tr_meds:
+                    s_tr["medicine_particulars"] = tr_meds
+                    s_tr["medicine_items"] = tr_meds
+                    result.append(s_tr)
 
         client.close()
         return Response(
@@ -10112,33 +10258,69 @@ def convert_ward_to_bill(request):
             client.close()
             return Response({"success": False, "error": "Cannot convert a cancelled / deleted record"}, status=400)
 
-        curr_status = str(bill.get(status_field) or "Pending").strip()
-        if curr_status in ("Billed", "Paid", "Completed"):
-            client.close()
-            return Response(
-                {"success": False, "error": "This medicine chart has already been billed"},
-                status=400,
+        transfer_col = db["hospital_wardrequest_transfer"]
+        req_transfer_id = str(data.get("transfer_id") or "").strip()
+        active_transfer = None
+        if req_transfer_id:
+            active_transfer = transfer_col.find_one(
+                {"transfer_id": req_transfer_id, "status": {"$in": ["Pending", "Processing"]}}
+            )
+        elif bill and target_col == ward_col and outlet_code:
+            active_transfer = transfer_col.find_one(
+                {
+                    "ward_request_id": bill.get("ward_request_id"),
+                    "transferred_to": outlet_code.strip() if isinstance(outlet_code, str) else outlet_code,
+                    "status": {"$in": ["Pending", "Processing"]},
+                }
             )
 
-        # Atomically claim the record to prevent duplicate billing / concurrent stock deduction
-        orig_status = curr_status
-        claimed = target_col.find_one_and_update(
-            {
-                "_id": bill["_id"],
-                status_field: {"$in": ["Pending", "Processing"]},
-                "is_cancelled": {"$ne": True},
-                "is_deleted": {"$ne": True},
-            },
-            {"$set": {status_field: "Processing", "lastmodified_date": datetime.utcnow()}},
-        )
-        if not claimed:
-            client.close()
-            return Response(
-                {"success": False, "error": "This medicine chart is already being processed or has been billed"},
-                status=409,
+        if active_transfer:
+            claimed_tr = transfer_col.find_one_and_update(
+                {"_id": active_transfer["_id"], "status": {"$in": ["Pending", "Processing"]}},
+                {"$set": {"status": "Processing", "lastmodified_date": datetime.utcnow()}},
             )
+            if not claimed_tr:
+                client.close()
+                return Response(
+                    {"success": False, "error": "This transferred request is already being processed or completed"},
+                    status=409,
+                )
+        else:
+            curr_status = str(bill.get(status_field) or "Pending").strip()
+            if curr_status in ("Billed", "Paid", "Completed"):
+                client.close()
+                return Response(
+                    {"success": False, "error": "This medicine chart has already been billed"},
+                    status=400,
+                )
+
+            # Atomically claim the record to prevent duplicate billing / concurrent stock deduction
+            orig_status = curr_status
+            claimed = target_col.find_one_and_update(
+                {
+                    "_id": bill["_id"],
+                    status_field: {"$in": ["Pending", "Processing"]},
+                    "is_cancelled": {"$ne": True},
+                    "is_deleted": {"$ne": True},
+                },
+                {"$set": {status_field: "Processing", "lastmodified_date": datetime.utcnow()}},
+            )
+            if not claimed:
+                client.close()
+                return Response(
+                    {"success": False, "error": "This medicine chart is already being processed or has been billed"},
+                    status=409,
+                )
 
         bill_outlet = outlet_code.strip() if isinstance(outlet_code, str) else outlet_code
+
+        transfer_qty_map = {}
+        if active_transfer:
+            for ti in (active_transfer.get("items") or []):
+                if isinstance(ti, dict) and ti.get("item_id") is not None:
+                    pend_t = max(0.0, round(_to_float(ti.get("transferred_qty")) - _to_float(ti.get("dispatched_qty")), 3))
+                    if pend_t > 0:
+                        transfer_qty_map[str(ti.get("item_id")).strip()] = pend_t
 
         # ── 2. FEFO batch allocation ────────────────────────────────────────
         raw_meds = [m for m in (bill.get("medicine_particulars") or []) if isinstance(m, dict)]
@@ -10156,15 +10338,28 @@ def convert_ward_to_bill(request):
                 continue
 
             item_id    = med.get("item_id")
-            needed_qty = _to_float(med.get("requested_qty") or med.get("qty") or med.get("quantity") or 0)
-            if needed_qty <= 0:
-                continue
+            already_dispatched = 0.0
+            if active_transfer:
+                tr_needed = transfer_qty_map.get(str(item_id).strip(), 0.0)
+                if tr_needed <= 0:
+                    continue
+                needed_qty = tr_needed
+            else:
+                needed_qty = _to_float(med.get("requested_qty") or med.get("qty") or med.get("quantity") or 0)
+                if needed_qty <= 0:
+                    continue
 
-            # Deduct already dispatched qty
-            already_dispatched = _to_float(med.get("dispatched_qty") or 0)
-            needed_qty = max(0.0, needed_qty - already_dispatched)
-            if needed_qty <= 0:
-                continue   # fully dispatched already, skip
+                # Deduct already dispatched, substituted, deleted, and transferred qty
+                already_dispatched = _to_float(med.get("dispatched_qty") or 0)
+                already_substituted = _to_float(med.get("substituted_qty") or 0)
+                already_deleted = _to_float(med.get("deleted_qty") or 0)
+                already_transferred = _to_float(med.get("transferred_qty") or 0)
+                needed_qty = max(
+                    0.0,
+                    round(needed_qty - already_dispatched - already_substituted - already_deleted - already_transferred, 3),
+                )
+                if needed_qty <= 0:
+                    continue
 
             # Fetch available stock batches for this item + outlet, sorted by expiry (FEFO)
             try:
@@ -10307,6 +10502,7 @@ def convert_ward_to_bill(request):
                     "unit_sgst_amt":    unit_sgst,
                     "total":            calc_price,
                     "is_consumable_items": bool(med.get("is_consumable_items") or item_master.get("is_consumable_items")),
+                    **({"substitute_for": med.get("substitute_for"), "is_substitute": True} if med.get("substitute_for") not in (None, "") else {}),
                     "is_out_of_stock":  False,
                     "save_later":       False,
                     "is_deleted":       False,
@@ -10340,17 +10536,29 @@ def convert_ward_to_bill(request):
         # ── 4. Return FEFO-allocated items to Billing screen (no bill/deduct yet) ──
         # Stock deduction and bill_no generation happen only when user verifies & saves on Billing page.
         now_ts = datetime.utcnow()
-        target_col.update_one(
-            {"_id": bill["_id"]},
-            {
-                "$set": {
-                    status_field:        "Processing",
-                    "is_active":         True,
-                    "lastmodified_date": now_ts,
-                    "lastmodified_by":   employee_id,
+        if active_transfer:
+            transfer_col.update_one(
+                {"_id": active_transfer["_id"]},
+                {
+                    "$set": {
+                        "status":            "Processing",
+                        "lastmodified_date": now_ts,
+                        "lastmodified_by":   employee_id,
+                    }
                 }
-            }
-        )
+            )
+        else:
+            target_col.update_one(
+                {"_id": bill["_id"]},
+                {
+                    "$set": {
+                        status_field:        "Processing",
+                        "is_active":         True,
+                        "lastmodified_date": now_ts,
+                        "lastmodified_by":   employee_id,
+                    }
+                }
+            )
 
         client.close()
         return Response(
@@ -10361,6 +10569,7 @@ def convert_ward_to_bill(request):
                 "medicine_particulars": allocated_meds,
                 "partial_stock":        bool(issues),
                 "issues":               issues,
+                **({"transfer_id": active_transfer.get("transfer_id"), "is_transferred": True} if active_transfer else {}),
             },
             status=200,
         )
