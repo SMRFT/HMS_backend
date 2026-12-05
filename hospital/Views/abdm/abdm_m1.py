@@ -1,12 +1,16 @@
+import os
 import requests
 import uuid
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from .abdm_auth import IsHMSAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
-from .abdm_integration import get_session_token, BASE_URL
-from ..models import ABHAProfile
-from ..serializers import ABHAProfileSerializer
+from .abdm_integration import get_session_token, BASE_URL, DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET
+from ...models import ABHAProfile
+from ...serializers import ABHAProfileSerializer
+
+ABHA_BASE_URL = os.getenv("ABDM_ABHA_BASE_URL", "https://abhasbx.abdm.gov.in/abha/api/v3")
 
 import base64
 import uuid
@@ -18,7 +22,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 def encrypt_with_abdm_public_key(text, token):
     try:
-        cert_url = "https://abhasbx.abdm.gov.in/abha/api/v3/profile/public/certificate"
+        cert_url = f"{ABHA_BASE_URL}/profile/public/certificate"
         headers = {
             "Authorization": f"Bearer {token}",
             "REQUEST-ID": str(uuid.uuid4()),
@@ -47,12 +51,12 @@ def encrypt_with_abdm_public_key(text, token):
     return text
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
+@permission_classes([IsHMSAuthenticated])
 def generate_otp_api(request):
     try:
         data = request.data
-        client_id = data.get('clientId', 'SBXID_057691')
-        client_secret = data.get('clientSecret', 'b195cb4f-4f69-4355-b60e-d0de26ad5008')
+        client_id = data.get('clientId') or DEFAULT_CLIENT_ID
+        client_secret = data.get('clientSecret') or DEFAULT_CLIENT_SECRET
         aadhaar = data.get('aadhaar')
         
         if not aadhaar:
@@ -62,7 +66,7 @@ def generate_otp_api(request):
         if not success:
             return Response({"error": "Failed to get session token", "details": err}, status=status.HTTP_401_UNAUTHORIZED)
             
-        url = "https://abhasbx.abdm.gov.in/abha/api/v3/enrollment/request/otp"
+        url = f"{ABHA_BASE_URL}/enrollment/request/otp"
         payload = {
             "scope": ["abha-enrol"],
             "loginHint": "aadhaar",
@@ -90,12 +94,12 @@ def generate_otp_api(request):
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
+@permission_classes([IsHMSAuthenticated])
 def verify_otp_api(request):
     try:
         data = request.data
-        client_id = data.get('clientId', 'SBXID_057691')
-        client_secret = data.get('clientSecret', 'b195cb4f-4f69-4355-b60e-d0de26ad5008')
+        client_id = data.get('clientId') or DEFAULT_CLIENT_ID
+        client_secret = data.get('clientSecret') or DEFAULT_CLIENT_SECRET
         otp = data.get('otp')
         txn_id = data.get('txnId')
         mobile = data.get('mobile')
@@ -107,7 +111,7 @@ def verify_otp_api(request):
         if not success:
             return Response({"error": "Failed to get session token", "details": err}, status=status.HTTP_401_UNAUTHORIZED)
             
-        url = "https://abhasbx.abdm.gov.in/abha/api/v3/enrollment/enrol/byAadhaar"
+        url = f"{ABHA_BASE_URL}/enrollment/enrol/byAadhaar"
         payload = {
             "authData": {
                 "authMethods": ["otp"],
@@ -166,7 +170,7 @@ def verify_otp_api(request):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
+@permission_classes([IsHMSAuthenticated])
 def abha_profile_list_api(request):
     try:
         profiles = ABHAProfile.objects.all().order_by('-id')

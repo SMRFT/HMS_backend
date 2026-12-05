@@ -11,7 +11,7 @@ import os
 
 from pymongo import MongoClient
 import pytz
-from ..models import PharmacyBilling
+from ..models import PharmacyBilling, HospitalWardRequest
 from ..models import ImplantRequest, VelavanItems 
 from bson.decimal128 import Decimal128
 from django.http import JsonResponse
@@ -332,11 +332,6 @@ def create_surgery_schedule(request):
             created_by    = user_id,
         )
 
-        try:
-            send_ot_schedule_whatsapp_to_doctors(schedule)
-        except Exception as wa_err:
-            print(f"[WhatsApp OT] Failed to send doctor notifications on create: {wa_err}")
-
         raw      = SurgeryScheduleSerializer(schedule).data
         enriched = _enrich(dict(raw))
 
@@ -645,7 +640,7 @@ def update_schedule_status(request):
             except Exception as pe:
                 print(f"[ERROR] PyMongo assigned_staff update failed: {pe}")
 
-        if new_status in ["Confirmed", "Postponed", "Rescheduled"]:
+        if new_status == "Confirmed":
             try:
                 send_ot_schedule_whatsapp_to_doctors(schedule)
             except Exception as wa_err:
@@ -1134,186 +1129,259 @@ def generate_ot_request_no():
     )
     return f"OT{counter['seq']}"
 
+
+def generate_cath_request_no():
+    """
+    Atomic, concurrency-safe counter in HMS.counters.
+    Document: { _id: "CATH_MEDICINE_REQUEST", seq: <int> }
+    Returns "CATH01", "CATH02", ...
+    """
+    counter = hms_db["counters"].find_one_and_update(
+        {"_id": "CATH_MEDICINE_REQUEST"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return f"CATH{int(counter['seq']):02d}"
+
+def _resolve_doctor_employee_id(raw_doctor):
+    """Resolves a doctor name or employeeId using the module-level profile_collection."""
+    doctor_id = str(raw_doctor or "").strip()
+    if not doctor_id or doctor_id.isdigit():
+        return doctor_id
+    try:
+        doc_profile = profile_collection.find_one(
+            {"$or": [{"employeeName": doctor_id}, {"employeeId": doctor_id}]},
+            {"employeeId": 1},
+        )
+        if doc_profile and doc_profile.get("employeeId"):
+            return str(doc_profile.get("employeeId")).strip()
+    except Exception as e:
+        print("Doctor lookup error:", e)
+    return doctor_id
+
+
 @api_view(["POST"])
 @permission_classes([HasRoleAndDataPermission])
 def save_ot_medicine_ward_request(request):
-    """
-    Save OT medicine ward request using PharmacyBilling model.
-    Bill_id is auto-generated in PharmacyBilling.save()
-
-    Supports Package_id: when the request was created by selecting a medicine
-    package on the frontend, medPackage_id is sent as "Package_id" and stored
-    on the bill. Defaults to "" when no package was used.
-    """
-
+    lock_key = None
+    mongo_db = hms_db
     try:
         data = request.data
+        print(data)
 
         current_user = data.get("auth-user-id", "system")
         branch_code = data.get("auth-branch-code", "system")
         hospital_code = data.get("auth-hospital-code", "system")
-        # outlet_code = data.get("auth-outlet-code", "OLET001")
+        raw_outlet = str(data.get("outlet_code") or "").strip()
+        outlet_code = raw_outlet if raw_outlet and raw_outlet.lower() != "system" else "OLET001"
 
         medicine_particulars = data.get("medicine_particulars", [])
-        total_amount = round(float(data.get("total_amount", 0)), 2)
 
-        # Package_id — sent by frontend when a package was selected,
-        # empty string otherwise.
-        package_id = data.get("Package_id", "") or ""
+        client_request_id = data.get("client_request_id") or ""
+        force_duplicate = bool(data.get("force_duplicate", False))
 
-        # Remove fields that should not be stored in medicine_particulars.
-        # itemName is intentionally stripped: item_id is the source of truth,
-        # and the display name is resolved on read via hospital_pharmacyitem
-        # (see get_ot_medicine_ward_requests). Storing it here would just be
-        # a stale, duplicated copy.
-        STRIP_FIELDS = {
-            "edit_history",
-            "billType",
-            "billTypeNo",
-            "billTypeName",
-            "total_stock",
-            "price",
-            "expiry_date",
-            "itemName",
-            "item_name",
-            "name",
-            "quantity",
-            "pending_qty",
-        }
+        # --- Doctor & Patient Settings ---
+        doctor_id = _resolve_doctor_employee_id(
+            data.get("doctor_id") or data.get("doctorId") or data.get("doctor") or ""
+        )
 
-        cleaned_medicines = []
+        # Resolve Room No
+        raw_r = str(data.get("roomNo") or data.get("room_no") or "").strip()
+        if raw_r in ["", "-", "None", "null"]:
+            raw_r = str(data.get("wardName") or data.get("ward_name") or "").strip()
+        if raw_r in ["-", "None", "null"]:
+            raw_r = ""
+        room_no = raw_r
 
-        for med in medicine_particulars:
-            cleaned = {
-                key: value
-                for key, value in med.items()
-                if key not in STRIP_FIELDS
+        if not room_no:
+            adm_doc = mongo_db["hospital_admission"].find_one({
+                "$or": [{"uhid": data.get("uhid")}, {"ipNumber": data.get("ipNumber")}],
+                "is_admitted": True,
+                "is_cancelled": {"$ne": True},
+                "is_discharged": {"$ne": True}
+            })
+            if adm_doc:
+                for field in ["roomShiftingDetails", "roomShitingDetails", "room_details"]:
+                    shifting = adm_doc.get(field, [])
+                    if shifting and isinstance(shifting, list):
+                        active_shift = next((s for s in shifting if s.get("is_roomActive")), None)
+                        if not active_shift and shifting:
+                            active_shift = shifting[-1]
+                        if active_shift and isinstance(active_shift, dict):
+                            found_room = active_shift.get("newRoomNo") or active_shift.get("roomNo") or active_shift.get("roomNumber") or active_shift.get("room_number")
+                            if found_room:
+                                room_no = str(found_room).strip()
+                                break
+
+        # Strip item names from particulars before saving
+        cleaned_particulars = []
+        for item in (medicine_particulars or []):
+            orig_q = float(item.get("requested_qty", item.get("qty", item.get("quantity", 0))) or 0)
+            cleaned_item = {
+                "item_id": item.get("item_id"),
+                "requested_qty": orig_q,
+                "dispatch_status": "pending",
+                "dispatched_qty": None,
+                "substituted_qty": 0.0,
+                "pharmacy_bills": [],
+                "deleted_qty": 0.0,
+                "deleted_remarks": None,
+                "deleted_by": None,
+                "deleted_date": None,
+                "transferred_to": None,
+                "transferred_qty": 0.0,
+                "dosage": item.get("dosage", ""),
+                "noOfDays": item.get("noOfDays", ""),
+                "remark": item.get("remark", ""),
+                "dose": item.get("dose", ""),
+                "doseUnit": item.get("doseUnit") or item.get("doseunit") or "",
+                "route": item.get("route", "")
             }
+            cleaned_particulars.append(cleaned_item)
 
-            # Ensure required/default fields exist
-            cleaned.setdefault("dispatched_qty", med.get("dispatched_qty", None))
-            cleaned.setdefault("remark", "")
-            cleaned.setdefault("dose", "")
-            cleaned.setdefault("doseUnit", "")
-            cleaned.setdefault("route", "")
-            cleaned.setdefault("dosage", "")
-            cleaned.setdefault("noOfDays", "")
-            cleaned["qty"] = float(med.get("qty", med.get("quantity", 0)) or 0)
-            cleaned.pop("quantity", None)
-            cleaned.pop("pending_qty", None)
+        raw_ip = str(data.get("ipNumber") or data.get("inpatient_number") or "").strip()
 
-            cleaned_medicines.append(cleaned)
+        # --- Idempotency & Duplicate Prevention Guard (atomic client_request_id + 15s window) ---
+        med_signature = canonical_item_signature(
+            cleaned_particulars, id_keys=("item_id",), name_key="", qty_keys=("requested_qty", "qty", "quantity")
+        )
+        proceed, early_resp, lock_key = acquire_ward_request_guard(
+            mongo_db,
+            req_type="MEDICINE",
+            client_request_id=client_request_id,
+            uhid=str(data.get("uhid") or "").strip(),
+            ip_number=raw_ip,
+            signature=med_signature,
+            force_duplicate=force_duplicate,
+            auto_suppress_seconds=15,
+            check_same_day_warning=False,
+            collection_specs=[{
+                "collection": "hospital_wardrequest",
+                "items_field": "medicine_particulars",
+                "date_field": "ward_request_date",
+                "ip_field": "inpatient_number",
+                "pk_field": "ward_request_id",
+                "bill_fields": ("request_no",),
+                "id_keys": ("item_id",),
+                "qty_keys": ("requested_qty", "qty", "quantity"),
+                "extra_query": {"is_ward_request": True, "ward_request_status": "Pending"},
+                "build_suppressed_payload": lambda cand, bill_val, bill_id: {
+                    "success": True,
+                    "message": "Medicine ward request already received",
+                    "id": cand.get("ward_request_id"),
+                    "ward_request_id": cand.get("ward_request_id"),
+                    "request_no": cand.get("request_no"),
+                    "bill_no": None,
+                },
+            }],
+        )
+        if not proceed:
+            return early_resp
 
-        # Resolve OT Room / Theater name
-        resolved_room = (
-            data.get("wardName")
-            or data.get("room_no")
-            or data.get("roomNo")
-            or data.get("ot_name")
-            or data.get("otName")
-            or data.get("theater")
+        raw_surgery_type = str(
+            data.get("billTypeNo")
+            or data.get("surgeryCategory")
+            or data.get("surgery_category")
             or ""
         ).strip()
-        if not resolved_room or resolved_room in ["-", "—", "None"]:
-            ip_val = str(data.get("ipNumber") or "").strip()
-            uhid_val = str(data.get("uhid") or "").strip()
-            try:
-                if ip_val or uhid_val:
-                    q = {"inpatient_number": ip_val} if ip_val else {"uhid": uhid_val}
-                    sched_doc = hms_db["hospital_surgeryschedule"].find_one(q, sort=[("created_date", -1)])
-                    if sched_doc:
-                        resolved_room = sched_doc.get("ot_name") or sched_doc.get("theater") or sched_doc.get("ot_id") or ""
-                if not resolved_room and (ip_val or uhid_val):
-                    adm_q = {"ipNumber": ip_val} if ip_val else {"uhid": uhid_val}
-                    adm_doc = hms_db["hospital_admission"].find_one(adm_q, sort=[("admissionDateTime", -1)])
-                    if adm_doc:
-                        r_list = adm_doc.get("room_details") or []
-                        act_r = next((r for r in r_list if isinstance(r, dict) and r.get("is_roomActive")), None)
-                        if act_r:
-                            resolved_room = act_r.get("roomNo") or ""
-            except Exception:
-                pass
-        if not resolved_room:
-            resolved_room = "-"
+        if not raw_surgery_type and data.get("surgeryRef"):
+            sched_doc = mongo_db["hospital_surgeryschedule"].find_one(
+                {"reference_no": str(data.get("surgeryRef")).strip()},
+                {"billTypeNo": 1, "surgery_category": 1, "_id": 0},
+            )
+            if sched_doc:
+                raw_surgery_type = str(
+                    sched_doc.get("billTypeNo") or sched_doc.get("surgery_category") or ""
+                ).strip()
 
-        # Save through model instead of direct mongo insert
-        bill = PharmacyBilling.objects.create(
+        is_cath_lab = raw_surgery_type.upper() == "CAT01" or "CATH" in raw_surgery_type.upper()
+        req_no = generate_cath_request_no() if is_cath_lab else generate_ot_request_no()
+        default_billing_mode = "CATH REQUEST" if is_cath_lab else "OT REQUEST"
+
+        # Create Ward Request in hospital_wardrequest
+        wr = HospitalWardRequest(
             branch_code=branch_code,
+            outlet_code=outlet_code,
             hospital_code=hospital_code,
-            outlet_code="OLET001",
-
-            created_by=current_user,
-            created_date=timezone.now(),
-
-            ward_request_date=timezone.now(),
+            is_active=True,
+            request_no=req_no,
+            ward_request_date=timezone.now() if "timezone" in globals() else datetime.now(),
+            uhid=data.get("uhid"),
+            inpatient_number=data.get("ipNumber") or data.get("inpatient_number"),
+            patientname=None,
+            age=data.get("age") if data.get("age") not in ("", None) else None,
+            doctor_id=doctor_id,
+            room_no=room_no,
+            billing_mode=data.get("billing_mode") or ("DISCHARGE MEDICINE" if data.get("is_discharge") else default_billing_mode),
+            bill_type=data.get("bill_type") or 18,
             is_ward_request=True,
-            bill_date=None,
-            bill_no="",
-            estimate_no="",
+            Package_id=str(data.get("Package_id") or data.get("package_id") or ""),
+            medicine_particulars=cleaned_particulars,
+            ward_request_status="Pending",
+            is_dispatched=False,
+            dispatch_status="pending",
+            is_received=False,
+            pending_returns=[],
+            history=[],
+            created_by=current_user,
+        )
+        wr.save()
 
-            uhid=data.get("uhid", ""),
-            inpatient_number=data.get("ipNumber", ""),
-
-            bill_type=18,
-            doctor_id=data.get("doctor_id", ""),
-            room_no=resolved_room,
-
-            medicine_particulars=cleaned_medicines,
-
-            total_amount=total_amount,
-
-            overall_discount_type="percent",
-            overall_discount_value=0.0,
-            overall_discount_amount=0.0,
-
-            net_amount=total_amount,
-
-            billing_mode="OT REQUEST",
-            billing_status="Pending",
-            payment_mode="Credit",
-
-            payment_details={},
-
-            is_deleted=False,
-            delete_reason="",
-            deleted_by="",
-
-            round_off=0,
-
-            cashier_id="",
-
-            Package_id=package_id,
+        # Ensure native BSON list storage in MongoDB (Djongo JSONField may serialize lists as JSON strings)
+        mongo_db["hospital_wardrequest"].update_one(
+            {"ward_request_id": wr.ward_request_id},
+            {"$set": {
+                "medicine_particulars": cleaned_particulars,
+                "pending_returns": [],
+                "history": [],
+            }},
         )
 
-                # Generate OT request no from counters and store it on the bill.
-        # Raw pymongo write so no model migration is needed.
-        request_no = generate_ot_request_no()
-        hms_db["hospital_pharmacybilling"].update_one(
-            {"Bill_id": bill.Bill_id},
-            {"$set": {"request_no": request_no}},
-        )
-
-        return Response(
-            {
-                "success": True,
-                "message": "OT medicine ward request saved successfully",
-                "bill_id": bill.Bill_id,
-                "request_no": request_no,          # ← new
-                "billing_status": bill.billing_status,
-                "package_id": bill.Package_id,
-            },
-            status=200,
-        )
+        response_payload = {
+            "success": True,
+            "message": "OT medicine ward request saved successfully",
+            "id": wr.ward_request_id,
+            "ward_request_id": wr.ward_request_id,
+            "bill_id": wr.ward_request_id,
+            "request_no": req_no,
+            "bill_no": None,
+        }
+        complete_ward_request_guard(mongo_db, lock_key, response_payload)
+        return Response(response_payload)
 
     except Exception as e:
-        return Response(
-            {
-                "success": False,
-                "error": str(e),
-                "traceback": traceback.format_exc(),
-            },
-            status=500,
-        )
+        fail_ward_request_guard(mongo_db, lock_key)
+        print(traceback.format_exc())
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+def _append_ward_request_history(existing_doc, entry):
+    """Safely append an audit entry to a ward request's history list."""
+    raw_hist = existing_doc.get("history")
+    if isinstance(raw_hist, str):
+        try:
+            raw_hist = json.loads(raw_hist)
+        except Exception:
+            raw_hist = []
+    hist = list(raw_hist) if isinstance(raw_hist, list) else []
+    hist.append(entry)
+    return hist
+
+
+def _find_ot_ward_request(db, record_id):
+    """Locate an OT medicine ward request in hospital_wardrequest first, then legacy hospital_pharmacybilling."""
+    wr_col = db["hospital_wardrequest"]
+    doc = wr_col.find_one({"ward_request_id": record_id, "is_ward_request": True})
+    if doc:
+        return wr_col, "ward_request_id", doc, True
+
+    pb_col = db["hospital_pharmacybilling"]
+    doc = pb_col.find_one({"Bill_id": record_id, "is_ward_request": True})
+    if doc:
+        return pb_col, "Bill_id", doc, False
+
+    return None, None, None, False
     
 
 
@@ -1328,18 +1396,29 @@ def get_ot_medicine_ward_requests(request):
         pending_only = (request.query_params.get("pending_only") == "true" or
                         request.query_params.get("pendingOnly") == "true")
 
-        query_params = {
+        wr_query = {
             "is_ward_request": True,
-            "billing_mode": "OT REQUEST",
+            "is_active": {"$ne": False},
+            "ward_request_status": {"$ne": "Cancelled"},
+            "$or": [
+                {"billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]}},
+                {"request_no": {"$regex": "^(OT|CATH)"}},
+            ],
+        }
+        pb_query = {
+            "is_ward_request": True,
+            "billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]},
             "is_cancelled": {"$ne": True},
             "is_deleted": {"$ne": True},
         }
 
         if uhid:
-            query_params["uhid"] = uhid
+            wr_query["uhid"] = uhid
+            pb_query["uhid"] = uhid
 
         if ip_number:
-            query_params["inpatient_number"] = ip_number
+            wr_query["inpatient_number"] = ip_number
+            pb_query["inpatient_number"] = ip_number
 
         if from_date_str or to_date_str:
             date_cond = {}
@@ -1356,10 +1435,12 @@ def get_ot_medicine_ward_requests(request):
                 except Exception:
                     pass
             if date_cond:
-                query_params["$or"] = [
+                date_or = [
                     {"ward_request_date": date_cond},
                     {"created_date": date_cond}
                 ]
+                wr_query["$and"] = [{"$or": wr_query.pop("$or")}, {"$or": date_or}]
+                pb_query["$or"] = date_or
 
         # ✅ Two DB connections
         hms_client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
@@ -1368,11 +1449,18 @@ def get_ot_medicine_ward_requests(request):
         global_client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
         global_db = global_client[os.getenv("GLOBAL_DB_NAME", "Global")]
 
-        ward_req_collection = hms_db["hospital_pharmacybilling"]
+        wr_docs = list(hms_db["hospital_wardrequest"].find(wr_query).sort("ward_request_date", -1))
+        pb_docs = list(hms_db["hospital_pharmacybilling"].find(pb_query).sort("ward_request_date", -1))
 
-        requests_data = list(
-            ward_req_collection.find(query_params).sort("ward_request_date", -1)
-        )
+        def _sort_key(d):
+            dt = d.get("ward_request_date") or d.get("created_date")
+            if not dt or not isinstance(dt, datetime):
+                return datetime.min
+            if dt.tzinfo is not None:
+                return dt.astimezone(pytz.utc).replace(tzinfo=None)
+            return dt
+
+        requests_data = sorted(wr_docs + pb_docs, key=_sort_key, reverse=True)
 
         # ✅ -------------------------------
         # STEP 1: Collect all item_ids
@@ -1545,7 +1633,7 @@ def get_ot_medicine_ward_requests(request):
 
                 item_id = itm.get("item_id")
                 try:
-                    q_val = float(itm.get("qty", itm.get("quantity", 0)) or 0)
+                    q_val = float(itm.get("requested_qty", itm.get("qty", itm.get("quantity", 0))) or 0)
                 except (ValueError, TypeError):
                     q_val = 0.0
                 try:
@@ -1583,7 +1671,7 @@ def get_ot_medicine_ward_requests(request):
                 })
 
             # If pending_only filter is active, skip requests with 0 pending items or cancelled
-            b_status = str(doc.get("billing_status", "")).strip()
+            b_status = str(doc.get("ward_request_status") or doc.get("billing_status") or "").strip()
             if pending_only:
                 if b_status.lower() == "cancelled" or not has_pending_items:
                     continue
@@ -1609,11 +1697,13 @@ def get_ot_medicine_ward_requests(request):
                 req_date = ward_request_date.strftime("%d-%m-%Y")
                 req_time = ward_request_date.strftime("%I:%M %p")
 
-            p_name = doc.get("patient_name") or patient_map.get(doc.get("uhid"), "") or "N/A"
+            p_name = doc.get("patient_name") or doc.get("patientname") or patient_map.get(doc.get("uhid"), "") or "N/A"
+            record_pk = doc.get("ward_request_id") if doc.get("ward_request_id") is not None else doc.get("Bill_id", "")
 
             formatted_doc = {
                 "id": str(doc.get("_id")),
-                "bill_id": doc.get("Bill_id", ""),
+                "bill_id": record_pk,
+                "ward_request_id": record_pk,
                 "uhid": doc.get("uhid", ""),
                 "ipNumber": doc.get("inpatient_number", ""),
                 "patientName": p_name,
@@ -1628,7 +1718,7 @@ def get_ot_medicine_ward_requests(request):
                 "doctorName": doctor_name,          # ✅ Resolved from Global DB
                 "doctor_id": doctor_id,
                 "wardName": doc.get("room_no", ""),
-                "billingStatus": doc.get("billing_status", ""),
+                "billingStatus": b_status,
                 "is_dispatched": doc.get("is_dispatched", False),   # ← ADD
                 "is_received":   doc.get("is_received",   False),   # ← ADD
                 "billingMode": doc.get("billing_mode", ""),
@@ -1683,8 +1773,8 @@ def update_ot_medicine_ward_request(request):
         data = request.data
         current_user = data.get("auth-user-id", "system")
 
-        # ✅ GET bill_id instead of record_id
-        bill_id = data.get("bill_id")
+        # ✅ GET ward_request_id / bill_id instead of record_id
+        bill_id = data.get("ward_request_id") if data.get("ward_request_id") is not None else data.get("bill_id")
 
         if bill_id is None:
             return Response(
@@ -1700,10 +1790,7 @@ def update_ot_medicine_ward_request(request):
                 status=400
             )
 
-        collection = hms_db["hospital_pharmacybilling"]
-
-        # ✅ Fetch using Bill_id
-        existing = collection.find_one({"Bill_id": bill_id})
+        collection, pk_field, existing, is_ward_req_coll = _find_ot_ward_request(hms_db, bill_id)
 
         if not existing:
             return Response(
@@ -1712,11 +1799,12 @@ def update_ot_medicine_ward_request(request):
             )
 
         # ✅ Check status
-        if existing.get("billing_status", "Pending") != "Pending":
+        current_status = existing.get("ward_request_status") or existing.get("billing_status") or "Pending"
+        if current_status != "Pending":
             return Response(
                 {
                     "success": False,
-                    "message": f"Cannot edit a record with status '{existing.get('billing_status')}'"
+                    "message": f"Cannot edit a record with status '{current_status}'"
                 },
                 status=400
             )
@@ -1737,20 +1825,39 @@ def update_ot_medicine_ward_request(request):
         for med in medicine_particulars:
             cleaned = {k: v for k, v in med.items() if k not in STRIP_FIELDS}
             cleaned.setdefault("remark", "")
+            if is_ward_req_coll:
+                orig_q = float(med.get("requested_qty", med.get("qty", med.get("quantity", 0))) or 0)
+                cleaned["requested_qty"] = orig_q
+                cleaned.pop("qty", None)
+                cleaned.pop("quantity", None)
+                cleaned.pop("pending_qty", None)
+                cleaned.setdefault("dispatch_status", "pending")
+                cleaned.setdefault("dispatched_qty", None)
+                cleaned.setdefault("pharmacy_bills", [])
             cleaned_medicines.append(cleaned)
 
+        now = timezone.now()
+        history_entry = {
+            "action": "edit",
+            "edited_by": current_user,
+            "edited_date": now,
+        }
+        if data.get("edit_reason") or data.get("reason"):
+            history_entry["edit_reason"] = str(data.get("edit_reason") or data.get("reason")).strip()
 
         update_fields = {
             "medicine_particulars": cleaned_medicines,
-            "total_amount": total_amount,
-            "net_amount": total_amount,
             "lastmodified_by": current_user,
-            "lastmodified_date": timezone.now(),
+            "lastmodified_date": now,
+            "history": _append_ward_request_history(existing, history_entry),
         }
+        if not is_ward_req_coll:
+            update_fields["total_amount"] = total_amount
+            update_fields["net_amount"] = total_amount
 
         # ✅ Update doctor if present
         if data.get("doctor_id"):
-            update_fields["doctor_id"] = data["doctor_id"]
+            update_fields["doctor_id"] = _resolve_doctor_employee_id(data["doctor_id"])
 
         # ✅ Update Package_id whenever the key is present in the payload
         # (covers both setting and clearing it — frontend always sends the key,
@@ -1758,9 +1865,8 @@ def update_ot_medicine_ward_request(request):
         if "Package_id" in data:
             update_fields["Package_id"] = data.get("Package_id") or ""
 
-        # ✅ Update using Bill_id
         collection.update_one(
-            {"Bill_id": bill_id},
+            {pk_field: bill_id},
             {"$set": update_fields}
         )
 
@@ -1795,7 +1901,7 @@ def delete_ot_medicine_ward_request(request):
         data = request.data
         current_user = data.get("auth-user-id", "system")
 
-        bill_id = data.get("bill_id")
+        bill_id = data.get("ward_request_id") if data.get("ward_request_id") is not None else data.get("bill_id")
         if bill_id is None:
             return Response({"success": False, "message": "bill_id is required"}, status=400)
 
@@ -1804,25 +1910,39 @@ def delete_ot_medicine_ward_request(request):
         except:
             return Response({"success": False, "message": "bill_id must be a number"}, status=400)
 
-        collection = hms_db["hospital_pharmacybilling"]
-        existing = collection.find_one({"Bill_id": bill_id})
+        collection, pk_field, existing, is_ward_req_coll = _find_ot_ward_request(hms_db, bill_id)
 
         if not existing:
             return Response({"success": False, "message": "Record not found"}, status=404)
 
-        if existing.get("billing_status", "Pending") != "Pending":
+        current_status = existing.get("ward_request_status") or existing.get("billing_status") or "Pending"
+        if current_status != "Pending":
             return Response(
-                {"success": False, "message": f"Cannot delete a record with status '{existing.get('billing_status')}'"},
+                {"success": False, "message": f"Cannot delete a record with status '{current_status}'"},
                 status=400
             )
 
+        now = timezone.now()
+        history_entry = {
+            "action": "delete",
+            "deleted_by": current_user,
+            "deleted_date": now,
+        }
+        if data.get("delete_reason") or data.get("reason"):
+            history_entry["delete_reason"] = str(data.get("delete_reason") or data.get("reason")).strip()
+
+        delete_update = {
+            "is_ward_request": False,
+            "lastmodified_by": current_user,
+            "lastmodified_date": now,
+            "history": _append_ward_request_history(existing, history_entry),
+        }
+        if is_ward_req_coll:
+            delete_update["is_active"] = False
+
         collection.update_one(
-            {"Bill_id": bill_id},
-            {"$set": {
-                "is_ward_request": False,
-                "lastmodified_by": current_user,
-                "lastmodified_date": timezone.now(),
-            }}
+            {pk_field: bill_id},
+            {"$set": delete_update}
         )
 
         client.close()
@@ -1844,7 +1964,7 @@ def mark_ot_medicine_received(request):
         data    = request.data
         current_user = data.get("auth-user-id", "system")
 
-        bill_id = data.get("bill_id")
+        bill_id = data.get("ward_request_id") if data.get("ward_request_id") is not None else data.get("bill_id")
         if bill_id is None:
             return Response({"success": False, "message": "bill_id is required"}, status=400)
         try:
@@ -1852,8 +1972,7 @@ def mark_ot_medicine_received(request):
         except Exception:
             return Response({"success": False, "message": "bill_id must be a number"}, status=400)
 
-        collection = hms_db["hospital_pharmacybilling"]
-        existing   = collection.find_one({"Bill_id": bill_id})
+        collection, pk_field, existing, _ = _find_ot_ward_request(hms_db, bill_id)
 
         if not existing:
             return Response({"success": False, "message": "Record not found"}, status=404)
@@ -1865,7 +1984,7 @@ def mark_ot_medicine_received(request):
             )
 
         collection.update_one(
-            {"Bill_id": bill_id},
+            {pk_field: bill_id},
             {"$set": {
                 "is_received":       True,
                 "lastmodified_by":   current_user,

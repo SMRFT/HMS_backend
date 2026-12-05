@@ -191,7 +191,6 @@ def get_salesreturn_details(request):
                             "re_qty": ret_qty,
                             "return_cost": ret_cost,
                             "re_cost": ret_cost,
-                            "gst": it.get("gst", "5%"),
                             "expiry_date": it.get("expiry_date", "—"),
                             "return_amount": round(ret_amt, 2),
                             "amount": round(ret_amt, 2),
@@ -829,11 +828,11 @@ def get_salesreturn_billdetails(request):
             billed_qty       = summary.get("billed_qty",    parsed_qty)
             total_returned   = summary.get("total_returned", 0.0)
 
-            # Pro-rate calculated_price to the remaining qty
+            # Pro-rate item total (post-discount) to the remaining qty; fallback to calculated_price
             try:
                 calc_val = float(item.get("calculated_price") or 0)
                 tot_val = float(item.get("total") or 0)
-                original_calc_price = tot_val if (tot_val > 0 and (calc_val <= 0 or (calc_val < tot_val and billed_qty > 1))) else (calc_val or tot_val)
+                original_calc_price = tot_val if tot_val > 0 else calc_val
             except (ValueError, TypeError):
                 original_calc_price = 0.0
 
@@ -891,6 +890,7 @@ def get_salesreturn_billdetails(request):
                 "already_returned":   total_returned,           # how many already returned
                 "qty":                remaining_qty,            # returnable qty
                 "price":              item_price,
+                "total":              remaining_calc_price,     # pro-rated post-discount total
                 "calculated_price":   remaining_calc_price,     # pro-rated to remaining qty
                 "discount_type":      disc_type,
                 "discount_value":     disc_val,
@@ -1083,6 +1083,12 @@ def OP_salesreturn_billdetails(request):
                     pass
 
             cleaned_particulars.append(item)
+
+        # Strip item_name before persisting to DB (resolved from hospital_pharmacyitem on read)
+        particulars_to_store = [
+            {k: v for k, v in it.items() if k != "item_name"}
+            for it in cleaned_particulars
+        ]
  
         # =========================
         # ✅ GENERATE RETURN BILL NO (OUTLET-WISE)
@@ -1160,6 +1166,24 @@ def OP_salesreturn_billdetails(request):
                     }
                 }
             )
+
+            # Sync Django ORM PharmacyStock model
+            try:
+                from ..models import PharmacyStock
+                from django.db.models import F, Q
+                s_id = existing_stock.get("stock_id") or existing_stock.get("id")
+                if s_id:
+                    PharmacyStock.objects.filter(
+                        Q(stock_id=s_id) | Q(id=s_id)
+                    ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                else:
+                    PharmacyStock.objects.filter(
+                        item_id=item_id,
+                        batch_number=batch_number,
+                        outlet_code=outlet_code
+                    ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+            except Exception:
+                pass
  
             # ─── 2. BILL: push a NEW edit_history entry ───────────────────────
             # We do NOT guard against the same bill_no being returned again —
@@ -1268,11 +1292,11 @@ def OP_salesreturn_billdetails(request):
         # directly. We serialise to string here to be safe for both.
         # =========================
         mp_to_store = (
-            json.dumps(cleaned_particulars)          # TextField / CharField
+            json.dumps(particulars_to_store)         # TextField / CharField
             if not hasattr(SalesReturn.medicine_particulars, 'field') or
                SalesReturn._meta.get_field("medicine_particulars").get_internal_type()
                not in ("JSONField",)
-            else cleaned_particulars                 # JSONField — pass list directly
+            else particulars_to_store                # JSONField — pass list directly
         )
  
         sales_return = SalesReturn.objects.create(
@@ -1318,55 +1342,76 @@ def OP_salesreturn_billdetails(request):
                 pass
 
         # Sync document into MongoDB hospital_salesreturn collection for Cash Counter
+        from .dbcollection import hms_db
+        bill_type_int = int(bill_type) if str(bill_type).isdigit() else 42
+        resolved_bill_type_name = ""
         try:
-            tax_amt = 0.0
-            for it in cleaned_particulars:
-                try:
-                    c_amt = float(it.get("CGST_Amt") or it.get("cgst_amt") or 0)
-                    s_amt = float(it.get("SGST_Amt") or it.get("sgst_amt") or 0)
-                    tax_amt += (c_amt + s_amt)
-                except Exception:
-                    pass
+            bt_doc = hms_db["hospital_billtype"].find_one({"bill_type": bill_type_int}, {"bill_type_name": 1})
+            if not bt_doc:
+                bt_doc = hms_db["hospital_billtype"].find_one({"bill_type": str(bill_type_int)}, {"bill_type_name": 1})
+            if bt_doc:
+                resolved_bill_type_name = bt_doc.get("bill_type_name") or ""
+        except Exception:
+            pass
+        if not resolved_bill_type_name:
+            resolved_bill_type_name = "PHARMACY OP BILL" if bill_type_int == 42 else "Sales Return"
 
-            b_info = bill_col.find_one({"bill_no": bill_no}, {"patient_name": 1, "patientname": 1, "doctor_id": 1, "doctor_name": 1, "inpatient_number": 1}) or {}
-            ret_patient_name = patient_name or b_info.get("patient_name") or b_info.get("patientname") or ""
+        try:
+            b_info = bill_col.find_one({"bill_no": bill_no}, {"patient_name": 1, "patientname": 1, "inpatient_number": 1}) or {}
+            uhid_clean = str(uhid or "").strip()
+            ret_patient_name = (
+                data.get("patient_name")
+                or patient_name
+                or b_info.get("patient_name")
+                or b_info.get("patientname")
+                or ""
+            )
 
-            bill_type_int = int(bill_type) if str(bill_type).isdigit() else 42
             salesreturn_doc = {
-                "sales_return_number": return_bill_no,
-                "return_no": return_bill_no,
                 "return_bill_no": return_bill_no,
                 "bill_no": bill_no,
-                "uhid": uhid or None,
+                "uhid": uhid_clean or None,
                 "inpatient_number": b_info.get("inpatient_number") or "",
-                "patient_name": ret_patient_name,
                 "outlet_code": outlet_code,
                 "hospital_code": hospital_code,
                 "branch_code": branch_code,
                 "total_amount": float(return_amount or 0),
                 "return_amount": float(return_amount or 0),
                 "refund_amount": float(return_amount or 0),
-                "tax_amount": round(tax_amt, 2),
-                "payment_type": payment_type,
+                "bill_type": bill_type_int,
+            "bill_type_name": resolved_bill_type_name,
+            "payment_type": payment_type,
                 "status": "Pending",
-                "document_status": "Pending",
-                "returned_items": cleaned_particulars,
-                "medicine_particulars": cleaned_particulars,
+                "medicine_particulars": particulars_to_store,
                 "created_by": employee_id,
                 "created_date": datetime.utcnow(),
                 "return_bill_date": datetime.utcnow(),
                 "return_date": datetime.utcnow(),
                 "bill_type": bill_type_int,
-                "bill_type_name": "PHARMACY OP BILL" if bill_type_int == 42 else (b_info.get("bill_type_name") or "Sales Return"),
-                "doctor_id": b_info.get("doctor_id"),
-                "doctor_name": b_info.get("doctor_name"),
             }
+            unset_fields = {
+                "lastmodified_by": "",
+                "lastmodified_date": "",
+                "PaymentType": "",
+                "bill_type_name": "",
+                "doctor_id": "",
+                "doctor_name": "",
+                "document_status": "",
+                "sales_return_number": "",
+                "return_no": "",
+                "returned_items": "",
+                "tax_amount": "",
+            }
+            # Only store patient_name when uhid is absent; otherwise resolve from Patient table on read
+            if not uhid_clean and ret_patient_name:
+                salesreturn_doc["patient_name"] = ret_patient_name
+            else:
+                unset_fields["patient_name"] = ""
 
-            from .dbcollection import hms_db
             salesreturn_col = hms_db["hospital_salesreturn"]
             salesreturn_col.update_one(
                 {"return_bill_no": return_bill_no},
-                {"$set": salesreturn_doc},
+                {"$set": salesreturn_doc, "$unset": unset_fields},
                 upsert=True
             )
         except Exception as err:
@@ -1397,7 +1442,6 @@ def OP_salesreturn_billdetails(request):
                 "re_qty": ret_qty,
                 "return_cost": ret_cost,
                 "re_cost": ret_cost,
-                "gst": str(it.get("gst", "5%")),
                 "expiry_date": it.get("expiry_date", "—"),
                 "return_amount": round(ret_amt, 2),
                 "amount": round(ret_amt, 2),
@@ -1416,6 +1460,8 @@ def OP_salesreturn_billdetails(request):
             "formatted_datetime": formatted_dt,
             "pharmacist_name": user_name,
             "created_by": user_name,
+            "bill_type": bill_type_int,
+            "bill_type_name": resolved_bill_type_name,
             "payment_type": payment_type,
             "mode": "Cash Return" if payment_type == "Cash" else "IP Credit",
             "total_amount": float(return_amount or 0),
@@ -1788,6 +1834,23 @@ def get_return_bills(request):
                     or outlet_code
                 )
 
+                if isinstance(doc.get("medicine_particulars"), list) and doc["medicine_particulars"]:
+                    from .dbcollection import pharmacy_item_collection as _pi_col
+                    for m_it in doc["medicine_particulars"]:
+                        if isinstance(m_it, dict) and not m_it.get("item_name") and m_it.get("item_id") is not None:
+                            iid = m_it.get("item_id")
+                            try:
+                                iid_int = int(iid)
+                                id_c = {"$in": [iid_int, str(iid)]}
+                            except (ValueError, TypeError):
+                                id_c = str(iid)
+                            pi = _pi_col.find_one(
+                                {"item_id": id_c, "hospital_code": doc["hospital_code"], "branch_code": doc["branch_code"]},
+                                {"item_name": 1}
+                            )
+                            if pi and pi.get("item_name"):
+                                m_it["item_name"] = pi["item_name"]
+
                 processed.append(doc)
 
             return processed
@@ -2060,6 +2123,10 @@ def get_salesreturn_print_details(request):
                     pat_doc = client_temp["HMS"]["hospital_patient"].find_one({"uhid": sr.uhid})
                     if pat_doc:
                         patient_name = pat_doc.get("firstName") or pat_doc.get("patient_name") or pat_doc.get("name") or ""
+                if not patient_name:
+                    sr_doc = client_temp["HMS"]["hospital_salesreturn"].find_one({"return_bill_no": return_bill_no}, {"patient_name": 1})
+                    if sr_doc and sr_doc.get("patient_name"):
+                        patient_name = sr_doc["patient_name"]
                 client_temp.close()
             except Exception:
                 pass
@@ -2103,10 +2170,27 @@ def get_salesreturn_print_details(request):
             except Exception:
                 pass
 
-        # Stock lookup for missing expiry/gst
+        # Stock lookup for missing expiry & PharmacyItem lookup by hospital/branch/outlet
         client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
         db = client["HMS"]
         stock_col = db["hospital_pharmacystock"]
+
+        sr_hosp = getattr(sr, "hospital_code", None)
+        sr_branch = getattr(sr, "branch_code", None)
+        sr_outlet = getattr(sr, "outlet_code", None)
+
+        bill_type_int = int(sr.bill_type) if getattr(sr, "bill_type", None) and str(sr.bill_type).isdigit() else 42
+        bill_type_name = ""
+        try:
+            bt_doc = db["hospital_billtype"].find_one({"bill_type": bill_type_int}, {"bill_type_name": 1})
+            if not bt_doc:
+                bt_doc = db["hospital_billtype"].find_one({"bill_type": str(bill_type_int)}, {"bill_type_name": 1})
+            if bt_doc:
+                bill_type_name = bt_doc.get("bill_type_name") or ""
+        except Exception:
+            pass
+        if not bill_type_name:
+            bill_type_name = "PHARMACY OP BILL" if bill_type_int == 42 else "Sales Return"
 
         items = []
         for it in mp:
@@ -2118,37 +2202,35 @@ def get_salesreturn_print_details(request):
             except (ValueError, TypeError):
                 iid_int = iid
 
-            clean_name = str(it.get("item_name") or "").strip()
-            if not clean_name or clean_name.lower().startswith("item"):
-                clean_name = item_name_map.get(iid_int) or item_name_map.get(str(iid))
-                if not clean_name:
-                    try:
-                        pi_doc = db["hospital_pharmacyitem"].find_one({"item_id": {"$in": [iid_int, str(iid)]}}, {"item_name": 1})
-                        if pi_doc and pi_doc.get("item_name"):
-                            clean_name = pi_doc["item_name"]
-                    except Exception:
-                        pass
+            clean_name = ""
+            try:
+                pi_q = {"item_id": {"$in": [iid_int, str(iid)]}}
+                if sr_hosp:
+                    pi_q["hospital_code"] = sr_hosp
+                if sr_branch:
+                    pi_q["branch_code"] = sr_branch
+                pi_doc = None
+                if sr_outlet:
+                    pi_doc = db["hospital_pharmacyitem"].find_one({**pi_q, "outlet_code": sr_outlet}, {"item_name": 1})
+                if not pi_doc:
+                    pi_doc = db["hospital_pharmacyitem"].find_one(pi_q, {"item_name": 1})
+                if pi_doc and pi_doc.get("item_name"):
+                    clean_name = str(pi_doc["item_name"]).strip()
+            except Exception:
+                pass
+            if not clean_name:
+                clean_name = str(item_name_map.get(iid_int) or item_name_map.get(str(iid)) or it.get("item_name") or "").strip()
             name = clean_name or f"Item #{iid}"
             batch = it.get("batch_number", "—")
             ret_qty = float(it.get("return_qty", 0) or 0)
             ret_amt = float(it.get("return_amount", 0) or 0)
 
-            # GST and Expiry lookup from stock if not present
-            gst_val = it.get("gst")
+            # Expiry lookup from stock if not present
             exp_val = it.get("expiry_date")
-            if not gst_val or not exp_val or exp_val == "—":
+            if not exp_val or exp_val == "—":
                 stock = stock_col.find_one({"item_id": iid_int, "batch_number": batch})
                 if stock:
-                    if not exp_val or exp_val == "—":
-                        exp_val = stock.get("expiry_date") or "—"
-                    if not gst_val:
-                        cgst = float(str(stock.get("CGST_Percentage") or 0))
-                        sgst = float(str(stock.get("SGST_Percentage") or 0))
-                        tot_gst = cgst + sgst
-                        gst_val = f"{tot_gst:g}%" if tot_gst > 0 else "5%"
-
-            if not gst_val:
-                gst_val = "5%"
+                    exp_val = stock.get("expiry_date") or "—"
 
             # Clean expiry to YYYY/MM if format like YYYY-MM-DD
             if exp_val and exp_val != "—":
@@ -2183,7 +2265,6 @@ def get_salesreturn_print_details(request):
                 "re_qty": ret_qty,
                 "return_cost": ret_cost,
                 "re_cost": ret_cost,
-                "gst": str(gst_val) if "%" in str(gst_val) else f"{gst_val}%",
                 "expiry_date": exp_val or "—",
                 "return_amount": round(ret_amt, 2),
                 "amount": round(ret_amt, 2),
@@ -2207,6 +2288,8 @@ def get_salesreturn_print_details(request):
             "formatted_datetime": formatted_datetime,
             "pharmacist_name": user_name,
             "created_by": user_name,
+            "bill_type": bill_type_int,
+            "bill_type_name": bill_type_name,
             "payment_type": sr.PaymentType,
             "mode": "Cash Return" if sr.PaymentType == "Cash" else "IP Credit",
             "total_amount": total_amount,

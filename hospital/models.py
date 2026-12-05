@@ -68,6 +68,80 @@ class ABHAProfile(AuditModel):
     abha_full_address = models.TextField(blank=True, null=True)
 
 
+class ABDMLinkRequest(AuditModel):
+    transaction_id = models.CharField(max_length=100, unique=True)
+    reference_number = models.CharField(max_length=100, unique=True)
+    uhid = models.CharField(max_length=50)
+    abha_address = models.CharField(max_length=150, blank=True, null=True)
+    care_contexts = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=30, default='INITIATED')
+
+
+class ABDMConsent(AuditModel):
+    consent_id = models.CharField(max_length=100, unique=True)
+    status = models.CharField(max_length=30, default='GRANTED')
+    patient_abha = models.CharField(max_length=150, blank=True, null=True)
+    hip_id = models.CharField(max_length=100, blank=True, null=True)
+    hi_types = models.JSONField(default=list, blank=True)
+    care_contexts = models.JSONField(default=list, blank=True)
+    date_from = models.CharField(max_length=50, blank=True, null=True)
+    date_to = models.CharField(max_length=50, blank=True, null=True)
+    data_erase_at = models.CharField(max_length=50, blank=True, null=True)
+    raw_notification = models.JSONField(default=dict, blank=True)
+
+
+class ABDMHIUConsentRequest(AuditModel):
+    request_id = models.CharField(max_length=100, unique=True)
+    consent_request_id = models.CharField(max_length=100, blank=True, null=True)
+    patient_abha = models.CharField(max_length=150)
+    purpose_code = models.CharField(max_length=50, default="CAREMGT")
+    hi_types = models.JSONField(default=list, blank=True)
+    date_from = models.CharField(max_length=50, blank=True, null=True)
+    date_to = models.CharField(max_length=50, blank=True, null=True)
+    data_erase_at = models.CharField(max_length=50, blank=True, null=True)
+    status = models.CharField(max_length=30, default="REQUESTED")
+    consent_artefact_ids = models.JSONField(default=list, blank=True)
+    consent_artefacts = models.JSONField(default=list, blank=True)
+
+
+class ABDMHIUKeySession(AuditModel):
+    transaction_id = models.CharField(max_length=100, unique=True)
+    consent_id = models.CharField(max_length=100)
+    private_key_b64 = models.TextField()
+    nonce_b64 = models.CharField(max_length=100)
+    status = models.CharField(max_length=30, default="REQUESTED")
+
+
+class ABDMHIUHealthInfo(AuditModel):
+    transaction_id = models.CharField(max_length=100)
+    consent_id = models.CharField(max_length=100, blank=True, null=True)
+    care_context_ref = models.CharField(max_length=150, blank=True, null=True)
+    fhir_bundle = models.JSONField(default=dict, blank=True)
+    raw_meta = models.JSONField(default=dict, blank=True)
+
+
+class ABDMFacilityProfile(AuditModel):
+    facility_id = models.CharField(max_length=100, unique=True)
+    facility_name = models.CharField(max_length=200)
+    facility_type = models.CharField(max_length=100, blank=True, null=True)
+    state = models.CharField(max_length=100, blank=True, null=True)
+    district = models.CharField(max_length=100, blank=True, null=True)
+    address = models.TextField(blank=True, null=True)
+    bridge_service_id = models.CharField(max_length=100, blank=True, null=True)
+    raw_data = models.JSONField(default=dict, blank=True)
+
+
+class ABDMProfessionalLink(AuditModel):
+    hpr_id = models.CharField(max_length=100, unique=True)
+    doctor_name = models.CharField(max_length=200)
+    doctor_code = models.CharField(max_length=100, blank=True, null=True)
+    registration_number = models.CharField(max_length=100, blank=True, null=True)
+    council_name = models.CharField(max_length=150, blank=True, null=True)
+    speciality = models.CharField(max_length=150, blank=True, null=True)
+    verification_status = models.CharField(max_length=50, default="VERIFIED")
+    raw_data = models.JSONField(default=dict, blank=True)
+
+
 
 class UHIDCounter(models.Model):
     prefix = models.CharField(max_length=20, unique=True)
@@ -629,6 +703,28 @@ class PharmacyBilling(AuditModel):
 
     # ✅ AUTO-INCREMENT LOGIC (Guaranteed Unique & Collision-Free)
     def save(self, *args, **kwargs):
+        # Normalize medicine_particulars so redundant keys (deleted_is, is_save_later) are NEVER stored
+        if self.medicine_particulars and isinstance(self.medicine_particulars, list):
+            cleaned = []
+            for item in self.medicine_particulars:
+                if isinstance(item, dict):
+                    clean_m = dict(item)
+                    if "deleted_is" in clean_m:
+                        if "is_deleted" not in clean_m:
+                            clean_m["is_deleted"] = bool(clean_m["deleted_is"])
+                        clean_m.pop("deleted_is", None)
+                    if "is_save_later" in clean_m:
+                        if "save_later" not in clean_m:
+                            clean_m["save_later"] = bool(clean_m["is_save_later"])
+                        clean_m.pop("is_save_later", None)
+                    clean_m.pop("medicine_name", None)
+                    clean_m.pop("product_value", None)
+                    clean_m.pop("taxable_value", None)
+                    cleaned.append(clean_m)
+                else:
+                    cleaned.append(item)
+            self.medicine_particulars = cleaned
+
         is_new = self._state.adding or not self.Bill_id
         if is_new:
             from .counter_service import get_next_pharmacy_bill_id, _get_db
@@ -1824,6 +1920,8 @@ class SurgerySchedule(AuditModel):
     reference_no = models.CharField(max_length=20, primary_key=True)
     ip_number   = models.CharField(max_length=30)         
     ot_id            = models.CharField(max_length=20)     # Operation Theater
+    billTypeNo       = models.CharField(max_length=20, blank=True, default="")
+    surgery_category = models.CharField(max_length=30, blank=True, default="")
     surgery_name     = models.CharField(max_length=100)    # billTypeNo maps to surgery
     surgeon_id       = models.CharField(max_length=30)     # Scheduled Surgeon
     scheduled_date   = models.DateField()
@@ -3018,6 +3116,75 @@ class TumourTemplate(AuditModel):
 
     def __str__(self):
         return f"{self.template_id} - {self.template_name}"
+
+
+class HospitalWardRequest(AuditModel):
+    """Dedicated collection for Ward / OT / Discharge Medicine Requests."""
+
+    ward_request_id = models.IntegerField(primary_key=True)
+    request_no = models.CharField(max_length=50, blank=True, null=True)
+    ward_request_date = models.DateTimeField(default=timezone.now)
+    uhid = models.CharField(max_length=50, blank=True, null=True)
+    inpatient_number = models.CharField(max_length=50, blank=True, null=True)
+    patientname = models.CharField(max_length=150, blank=True, null=True)
+    age = models.IntegerField(blank=True, null=True)
+    doctor_id = models.CharField(max_length=50, blank=True, null=True)
+    room_no = models.CharField(max_length=100, blank=True, null=True)
+    billing_mode = models.CharField(max_length=50, default="WARD REQUEST")
+    bill_type = models.IntegerField(blank=True, null=True)
+    is_ward_request = models.BooleanField(default=True)
+    Package_id = models.CharField(max_length=100, blank=True, default="")
+    medicine_particulars = models.JSONField(default=list)
+    ward_request_status = models.CharField(max_length=20, default="Pending")
+    is_dispatched = models.BooleanField(default=False)
+    dispatch_status = models.CharField(max_length=20, default="pending")
+    is_received = models.BooleanField(default=False)
+    pending_returns = models.JSONField(default=list, blank=True)
+    linked_Hospital_wardRequest_ids = models.JSONField(default=list, blank=True)
+    history = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+
+
+    class Meta:
+        db_table = "hospital_wardrequest"
+
+    def save(self, *args, **kwargs):
+        is_new = self._state.adding or not self.ward_request_id
+        if is_new:
+            from .counter_service import get_next_ward_request_id, _get_db
+
+            if "force_insert" not in kwargs and not kwargs.get("force_update"):
+                kwargs["force_insert"] = True
+
+            max_retries = 5
+            for attempt in range(max_retries):
+                if not self.ward_request_id or attempt > 0:
+                    self.ward_request_id = get_next_ward_request_id()
+
+                try:
+                    client, db = _get_db()
+                    try:
+                        while db["hospital_wardrequest"].find_one({"ward_request_id": int(self.ward_request_id)}, {"_id": 1}) is not None:
+                            self.ward_request_id = get_next_ward_request_id(db_instance=db)
+                    finally:
+                        client.close()
+                except Exception:
+                    pass
+
+                try:
+                    super().save(*args, **kwargs)
+                    return
+                except Exception as e:
+                    err_msg = str(e).lower()
+                    if attempt < max_retries - 1 and ("duplicate" in err_msg or "unique" in err_msg or "11000" in err_msg or "databaseerror" in str(type(e)).lower()):
+                        self.ward_request_id = None
+                        continue
+                    raise
+        else:
+            super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"WR {self.ward_request_id} ({self.request_no or self.uhid}) - {self.ward_request_status}"
 
 
 
