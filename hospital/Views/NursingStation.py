@@ -5985,7 +5985,7 @@ def approve_ward_return(request):
 
                     {
 
-                        "$inc": {"sales_return_quantity": return_qty_val},
+                        "$inc": {"sales_return_quantity": return_qty},
 
                         "$set": {
 
@@ -6012,7 +6012,7 @@ def approve_ward_return(request):
 
                             Q(stock_id=stock_id_to_sync) | Q(id=stock_id_to_sync)
 
-                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty)
 
                     else:
 
@@ -6028,7 +6028,7 @@ def approve_ward_return(request):
 
                             p_filter = p_filter.filter(outlet_code=str(item_outlet).strip())
 
-                        p_filter.update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                        p_filter.update(sales_return_quantity=F("sales_return_quantity") + return_qty)
 
                 except Exception as sync_err:
 
