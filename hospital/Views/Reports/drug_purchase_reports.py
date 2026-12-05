@@ -261,14 +261,16 @@ def get_drug_supplier_grn_report_data(hms_db, params):
         grand_tax += tax_amt
         grand_net += net
 
-    # Fetch unified purchase returns from hospital_purchasereturn & hospital_storespurchasereturn
+    # Fetch purchase returns strictly from hospital_purchasereturn (not Stores)
     from hospital.Views.mongo_utils import get_unified_purchase_returns
     unified_returns = get_unified_purchase_returns(
         from_date=from_date,
         to_date=to_date,
         vendor_id=vendor_filter,
         search_query=search_q,
-        vendor_map={vid: vinfo.get('name') for vid, vinfo in v_map.items()}
+        vendor_map={vid: vinfo.get('name') for vid, vinfo in v_map.items()},
+        include_stores_returns=False,
+        scope=scope
     )
 
     total_returns_count = 0
@@ -488,14 +490,16 @@ def get_drug_date_grn_report_data(hms_db, params):
         grand_net += net
         sno += 1
 
-    # Fetch unified purchase returns from hospital_purchasereturn & hospital_storespurchasereturn
+    # Fetch purchase returns strictly from hospital_purchasereturn (not Stores)
     from hospital.Views.mongo_utils import get_unified_purchase_returns
     unified_returns = get_unified_purchase_returns(
         from_date=from_date,
         to_date=to_date,
         vendor_id=vendor_filter,
         search_query=search_q,
-        vendor_map={vid: vinfo.get('name') for vid, vinfo in v_map.items()}
+        vendor_map={vid: vinfo.get('name') for vid, vinfo in v_map.items()},
+        include_stores_returns=False,
+        scope=scope
     )
 
     total_returns_count = 0
