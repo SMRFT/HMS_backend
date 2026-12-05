@@ -1628,21 +1628,20 @@ def _apply_fields(obj, data, existing=None, request=None):
         obj.claim_number = claim_no
         obj.id_card_number = id_card
 
-        ins_bill_no = s("insurance_bill_number")
-        if not ins_bill_no and existing and getattr(existing, "insurance_bill_number", None):
-            ins_bill_no = existing.insurance_bill_number
-        if not ins_bill_no:
-            ins_bill_no = generate_insurance_bill_number(obj.company_name or "INS")
-        obj.insurance_bill_number = ins_bill_no
-
-        # For Insurance Credit bills, insurance bill number is the bill number
-        is_ins_credit = bool(
-            is_insurance and
-            str(obj.payment_method or "").strip().lower() in ["credit"]
-        )
-        if is_ins_credit and obj.insurance_bill_number:
-            if not getattr(obj, "bill_no", None) or (existing and getattr(existing, "bill_no", None) == getattr(existing, "insurance_bill_number", None)):
-                obj.bill_no = obj.insurance_bill_number
+        target_status = str(
+            data.get("status")
+            or getattr(obj, "status", None)
+            or (getattr(existing, "status", None) if existing else "")
+            or "Estimate"
+        ).strip()
+        if target_status == "Estimate":
+            obj.insurance_bill_number = ""
+        else:
+            ins_bill_no = s("insurance_bill_number")
+            if not ins_bill_no and existing and getattr(existing, "insurance_bill_number", None):
+                ins_bill_no = existing.insurance_bill_number
+            if ins_bill_no:
+                obj.insurance_bill_number = ins_bill_no
     else:
         # Non-insurance patient (GENERAL, GENERAL IP, BAJAJ EMI, SELF PACKAGE, etc.)
         obj.claim_number = ""
@@ -4627,16 +4626,32 @@ def discharge_billing_list_create(request):
 
         and_conditions = []
 
+        include_cancelled = str(request.GET.get("include_cancelled") or "").strip().lower() in ("1", "true", "yes")
+
         if status_f and str(status_f).lower() != "all":
             sf = str(status_f).strip().lower()
             if sf == "billed":
-                and_conditions.append({
-                    "is_cancelled": {"$ne": True},
-                    "$or": [
-                        {"status": {"$in": ["Billed", "billed", "Paid", "paid"]}},
-                        {"is_billed": True},
-                    ],
-                })
+                if include_cancelled:
+                    and_conditions.append({
+                        "$or": [
+                            {"status": {"$in": ["Billed", "billed", "Paid", "paid"]}},
+                            {"is_billed": True},
+                            {
+                                "$and": [
+                                    {"$or": [{"is_cancelled": True}, {"status": {"$in": ["Cancelled", "cancelled"]}}]},
+                                    {"bill_no": {"$nin": [None, ""]}},
+                                ]
+                            },
+                        ],
+                    })
+                else:
+                    and_conditions.append({
+                        "is_cancelled": {"$ne": True},
+                        "$or": [
+                            {"status": {"$in": ["Billed", "billed", "Paid", "paid"]}},
+                            {"is_billed": True},
+                        ],
+                    })
             elif sf == "estimate":
                 and_conditions.append({"status": "Estimate", "is_cancelled": {"$ne": True}})
             elif sf == "cancelled":
@@ -4791,17 +4806,7 @@ def discharge_billing_list_create(request):
             cursor = cursor.limit(limit_val)
         raw_bills = list(cursor)
 
-        # Fallback: if search was specified but returned 0 results because of date filtering,
-        # search across all dates so the user can easily find the patient/bill regardless of date
-        used_date_fallback = False
-        if not raw_bills and search_or and date_conds:
-            and_without_date = list(and_conditions) + [{"$or": search_or}]
-            q_fallback = {"$and": and_without_date} if len(and_without_date) > 1 else and_without_date[0]
-            cursor_fallback = db["hospital_dischargebilling"].find(q_fallback).sort("discharge_id", -1).limit(300)
-            raw_bills = list(cursor_fallback)
-            used_date_fallback = True
-
-        if (from_date_obj or to_date_obj) and not used_date_fallback:
+        if from_date_obj or to_date_obj:
             filtered_bills = []
             for b in raw_bills:
                 b_dt = b.get("bill_date") or b.get("discharge_date") or b.get("created_date")
@@ -4969,6 +4974,22 @@ def discharge_billing_list_create(request):
         req_uhid = str(data.get("uhid") or "").strip()
         req_ip   = str(data.get("ip_number") or data.get("ipNumber") or "").strip()
 
+        if billing_status == "Estimate" and req_ip:
+            existing_billed = db["hospital_dischargebilling"].find_one(
+                {
+                    "ip_number": req_ip,
+                    "status": "Billed",
+                    "is_active": {"$ne": False},
+                    "is_cancelled": {"$ne": True},
+                },
+                {"_id": 1, "bill_no": 1},
+            )
+            if existing_billed:
+                return Response(
+                    {"error": "This IP number is already billed; cannot save as Estimate."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         # Strictly validate patient exists in Patient Master & resolve canonical UHID
         patient_doc, canonical_uhid = resolve_canonical_patient(db, req_uhid)
         if not patient_doc and req_ip:
@@ -4999,8 +5020,22 @@ def discharge_billing_list_create(request):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
-        obj = DischargeBilling()
-        _apply_fields(obj, data, request=request)
+        existing_estimate = None
+        if req_ip:
+            est_doc = db["hospital_dischargebilling"].find_one(
+                {
+                    "ip_number": str(req_ip).strip(),
+                    "status": "Estimate",
+                    "is_active": {"$ne": False},
+                    "is_cancelled": {"$ne": True},
+                },
+                {"discharge_id": 1},
+            )
+            if est_doc and est_doc.get("discharge_id") is not None:
+                existing_estimate = _resolve_pk(est_doc["discharge_id"])
+
+        obj = existing_estimate if existing_estimate is not None else DischargeBilling()
+        _apply_fields(obj, data, existing=existing_estimate, request=request)
         obj.status    = billing_status
 
         raw_dd = data.get("discharge_date") or data.get("date_of_discharge") or data.get("dischargeDateTime")
@@ -5017,23 +5052,7 @@ def discharge_billing_list_create(request):
         elif not getattr(obj, "bill_date", None):
             obj.bill_date = timezone.now()
 
-        if billing_status == "Estimate":
-            obj.estimate_number = generate_estimate_number()
-            obj.bill_no         = None
-        else:
-            is_ins_credit = bool(
-                (obj.customer_type == "INSURANCE" or getattr(obj, "is_insurance_bill", False)) and
-                str(obj.payment_method or "").strip().lower() in ["credit"]
-            )
-            if is_ins_credit:
-                if not getattr(obj, "insurance_bill_number", None):
-                    ins_name = getattr(obj, "company_name", None) or "INS"
-                    obj.insurance_bill_number = generate_insurance_bill_number(ins_name)
-                obj.bill_no = obj.insurance_bill_number
-            else:
-                obj.bill_no = generate_bill_number()
-                obj.insurance_bill_number = ""
-            obj.estimate_number = None
+        _assign_bill_numbers(obj, billing_status)
 
         try:
             obj.save()
@@ -5051,7 +5070,29 @@ def discharge_billing_list_create(request):
         return Response({
             "success": True,
             "data": _obj_to_dict(obj)
-        }, status=status.HTTP_201_CREATED)
+        }, status=status.HTTP_200_OK if existing_estimate is not None else status.HTTP_201_CREATED)
+
+
+def _assign_bill_numbers(obj, target_status):
+    """Assign estimate/bill/insurance numbers without creating bill numbers on Estimates."""
+    if target_status == "Estimate":
+        if not getattr(obj, "estimate_number", None):
+            obj.estimate_number = generate_estimate_number()
+        obj.bill_no = None
+        obj.insurance_bill_number = ""
+        return
+
+    if target_status == "Billed":
+        is_ins = bool(getattr(obj, "customer_type", None) == "INSURANCE" or getattr(obj, "is_insurance_bill", False))
+        if is_ins:
+            if not str(getattr(obj, "insurance_bill_number", None) or "").strip():
+                ins_name = getattr(obj, "company_name", None) or "INS"
+                obj.insurance_bill_number = generate_insurance_bill_number(ins_name)
+            obj.bill_no = obj.insurance_bill_number
+        else:
+            if not str(getattr(obj, "bill_no", None) or "").strip():
+                obj.bill_no = generate_bill_number()
+            obj.insurance_bill_number = ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5083,6 +5124,12 @@ def discharge_billing_detail(request, pk):
     # ── PUT / PATCH  (Edit in-place & track edit history) ───────────────────
     if request.method in ["PUT", "PATCH"]:
         curr_status = billing.status
+        req_status = str(request.data.get("status") or "").strip()
+        if curr_status == "Billed" and req_status == "Estimate":
+            return Response(
+                {"error": "Cannot save as Estimate once already Billed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         _apply_fields(billing, request.data, existing=billing, request=request)
         if request.data.get("status"):
             billing.status = request.data.get("status")
@@ -5101,12 +5148,8 @@ def discharge_billing_detail(request, pk):
             if parsed_bd:
                 billing.bill_date = parsed_bd
 
-        is_ins_credit = bool(
-            (getattr(billing, "customer_type", None) == "INSURANCE" or getattr(billing, "is_insurance_bill", False)) and
-            str(billing.payment_method or "").strip().lower() in ["credit"]
-        )
-        if billing.status == "Billed" and is_ins_credit and getattr(billing, "insurance_bill_number", None):
-            billing.bill_no = billing.insurance_bill_number
+        if billing.status in ("Estimate", "Billed"):
+            _assign_bill_numbers(billing, billing.status)
 
         _normalise_decimals(billing)
 
@@ -5207,18 +5250,7 @@ def convert_estimate_to_bill(request, pk):
     if request.data.get("payment_method"):
         estimate.payment_method = str(request.data.get("payment_method")).strip()
 
-    is_ins_credit = bool(
-        (getattr(estimate, "customer_type", None) == "INSURANCE" or getattr(estimate, "is_insurance_bill", False)) and
-        str(estimate.payment_method or "").strip().lower() in ["credit"]
-    )
-    if is_ins_credit:
-        if not getattr(estimate, "insurance_bill_number", None):
-            ins_name = getattr(estimate, "company_name", None) or "INS"
-            estimate.insurance_bill_number = generate_insurance_bill_number(ins_name)
-        estimate.bill_no = estimate.insurance_bill_number
-    else:
-        estimate.bill_no = generate_bill_number()
-        estimate.insurance_bill_number = ""
+    _assign_bill_numbers(estimate, "Billed")
 
     raw_dd = request.data.get("discharge_date") or request.data.get("date_of_discharge") or request.data.get("dischargeDateTime") or getattr(estimate, "discharge_date", None)
     parsed_dd = _parse_discharge_dt(raw_dd) if raw_dd else None
@@ -5322,6 +5354,8 @@ def convert_bill_to_insurance(request, pk):
         billing.company_name = company_name
 
     if not insurance_bill_number:
+        insurance_bill_number = str(getattr(billing, "insurance_bill_number", None) or "").strip()
+    if not insurance_bill_number:
         ins_name = company_name or getattr(billing, "company_name", None) or (billing.patient_details or {}).get("company") or (billing.patient_details or {}).get("company_code") or "INS"
         insurance_bill_number = generate_insurance_bill_number(ins_name)
 
@@ -5330,6 +5364,8 @@ def convert_bill_to_insurance(request, pk):
     billing.claim_number = claim_number
     billing.id_card_number = id_card_number
     billing.insurance_bill_number = insurance_bill_number
+    if billing.status == "Billed" and str(getattr(billing, "payment_method", "") or "credit").strip().lower() == "credit":
+        billing.bill_no = insurance_bill_number
 
     user_id = getattr(request, "user_id", None) or request.data.get("auth-user-id") or request.data.get("user_id") or request.data.get("created_by")
     if user_id:
