@@ -1101,6 +1101,7 @@ def _validate_and_adjust_blocked_stock(
     session=None,
     prefer_billed=False,
     validate_stock=True,
+    recheck_all=False,
 ):
     """
     Centralized blocked_quantity diff adjustment + reservation tracking.
@@ -1119,14 +1120,26 @@ def _validate_and_adjust_blocked_stock(
         old_qty = old_map.get((item_id_val, batch_number), 0.0)
         new_qty = new_map.get((item_id_val, batch_number), 0.0)
         diff = round(new_qty - old_qty, 4)
-        if diff == 0:
+        if diff == 0 and not (recheck_all and new_qty > 0):
             continue
 
         stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, batch_number)
         stock_docs = list(stock_collection.find(stock_filter, session=session))
         if not stock_docs:
-            if validate_stock and diff > 0:
+            if validate_stock and (diff > 0 or (recheck_all and new_qty > 0)):
                 raise ValueError(f"Stock batch not found in outlet {outlet_code} for item {item_id_val}, batch {batch_number}.")
+            continue
+
+        if recheck_all and new_qty > 0 and validate_stock:
+            raw_avail_sum = sum(_calc_available_stock(sd) for sd in stock_docs)
+            effective_avail = round(raw_avail_sum + old_qty, 4)
+            if effective_avail < new_qty:
+                raise ValueError(
+                    f"Insufficient stock in outlet {outlet_code} for item {item_id_val} (batch {batch_number}): "
+                    f"need {new_qty}, available {round(max(0.0, effective_avail), 4)}."
+                )
+
+        if diff == 0:
             continue
 
         if diff > 0:
@@ -2098,6 +2111,21 @@ def save_pharmacy_bill(request):
                 record_doc["Bill_id"] = next_Bill_id
 
             record_doc = clean_bill_document(record_doc)
+            try:
+                _validate_and_adjust_blocked_stock(
+                    [],
+                    billed_meds,
+                    hospital_code,
+                    branch_code,
+                    outlet_code,
+                    ref_id=next_Bill_id,
+                    ref_type="BILL",
+                    employee_id=employee_id,
+                    validate_stock=True,
+                )
+            except ValueError as ve:
+                return Response({"success": False, "error": str(ve)}, status=400)
+
             while True:
                 try:
                     bill_collection.insert_one(record_doc)
@@ -2108,14 +2136,6 @@ def save_pharmacy_bill(request):
                         record_doc["Bill_id"] = next_Bill_id
                     else:
                         raise
-
-            adjust_blocked_stock(
-                [],
-                billed_meds,
-                hospital_code,
-                branch_code,
-                outlet_code
-            )
 
             wr_ref_id = data.get("ward_request_id") or (Bill_id if (is_ward_or_ot_req and bill_no) else None)
             if wr_ref_id and bill_no:
@@ -2624,6 +2644,22 @@ def save_estimate_pharmacy_billing(request):
                     ser["_id"] = str(ser["_id"])
                 return Response({"success": True, "duplicate": True, "estimate_no": dup.get("estimate_no"), "Bill_id": dup.get("Bill_id"), "saved_bill": ser})
 
+        has_oos_in_est = any(
+            isinstance(m, dict)
+            and not m.get("deleted_is")
+            and not m.get("is_deleted")
+            and (
+                m.get("is_out_of_stock")
+                or m.get("is_nil_stock")
+                or m.get("save_later")
+                or m.get("is_save_later")
+                or (m.get("available_stock") is not None and m.get("available_stock") != 9999 and _safe_float(m.get("available_stock")) <= 0)
+            )
+            for m in medicines
+        )
+        if has_oos_in_est:
+            return Response({"success": False, "error": "Cannot create estimate: out-of-stock items cannot be saved into an estimate."}, status=400)
+
         valid_meds = [
             dict(m, billed_qty=None, dispatched_qty=None, is_deleted=False)
             for m in medicines
@@ -2802,6 +2838,7 @@ def save_estimate_pharmacy_billing(request):
             session=session,
             prefer_billed=(target_status == "Billed"),
             validate_stock=True,
+            recheck_all=(target_status == "Billed"),
         )
         if target_status == "Billed":
             _transfer_reservation_ref(
@@ -4065,7 +4102,6 @@ def collect_oppharmacy_payment(request):
                 {
                     "$set": {
                         "billing_status":         "Paid",
-                        "stock_deducted_on_paid": True,
                         "payment_details":        payment_details,
                         "payment_mode":           bill_payment_mode,
                         "paid_date":              datetime.utcnow(),
@@ -6650,6 +6686,26 @@ def finalize_bill(request):
                 db_instance=mongo_db,
             )
 
+            resolved_disp_bill_type = bill.get("bill_type") or data.get("bill_type")
+            if bill_outlet and (
+                str(bill_outlet).strip().upper() != str(bill.get("outlet_code") or "").strip().upper()
+                or data.get("transfer_id")
+                or data.get("is_transferred")
+            ):
+                try:
+                    bt_col = mongo_db["hospital_billtype"]
+                    bt_q = {
+                        "outlet_code": bill_outlet,
+                        "hospital_code": hospital_code,
+                        "branch_code": branch_code,
+                        "is_active": True,
+                    }
+                    bt_doc = bt_col.find_one({**bt_q, "ward_request": True}, {"bill_type": 1}) or bt_col.find_one(bt_q, {"bill_type": 1})
+                    if bt_doc and bt_doc.get("bill_type") is not None:
+                        resolved_disp_bill_type = bt_doc.get("bill_type")
+                except Exception:
+                    pass
+
             new_disp_doc = {
                 "Bill_id":               new_disp_bill_id,
                 "bill_no":               new_bill_no,
@@ -6660,7 +6716,7 @@ def finalize_bill(request):
                 "outlet_code":           bill_outlet,
                 "uhid":                  bill.get("uhid") or data.get("uhid"),
                 "inpatient_number":      bill.get("inpatient_number") or data.get("inpatient_number"),
-                "bill_type":             bill.get("bill_type") or data.get("bill_type"),
+                "bill_type":             resolved_disp_bill_type,
                 "doctor_id":             bill.get("doctor_id") or data.get("doctor_id"),
                 "room_no":               bill.get("room_no") or data.get("room_no"),
                 "billing_mode":          set_payload.get("billing_mode", "WARD REQUEST"),
@@ -9913,7 +9969,7 @@ def get_medicine_chart(request):
         # ── Build query against dbcollection.hospital_wardrequest ───────────
         from .dbcollection import hospital_wardrequest, resolve_created_by_name, get_doctor_name_by_id
 
-        req_status = data.get("ward_request_status") or {"$in": ["Pending", "Processing"]}
+        req_status = data.get("ward_request_status") or {"$in": ["Pending", "Processing", "Billed", "Completed", "Paid"]}
         query: dict = {
             "hospital_code":       hospital_code,
             "branch_code":         branch_code,
@@ -10047,6 +10103,13 @@ def get_medicine_chart(request):
                 enriched_meds.append(m)
             s["medicine_particulars"] = enriched_meds
             s["medicine_items"]       = enriched_meds   # alias used by frontend
+
+            if (
+                not data.get("ward_request_status")
+                and str(s.get("ward_request_status") or "").strip().lower() in ("pending", "processing")
+                and not any(m.get("pending_qty", 0) > 0 for m in enriched_meds)
+            ):
+                continue
 
             result.append(s)
 
