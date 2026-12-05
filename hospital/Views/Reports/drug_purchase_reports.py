@@ -2037,6 +2037,12 @@ def drug_opening_stock_report_view(request):
     """Opening Stock Audit Report from hospital_pharmacyitem"""
     return _handle_report_request(request, get_drug_opening_stock_report_data)
 
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def drug_stock_and_sale_report_view(request):
+    """Stock and Sale Report across IP Pharmacy, OP Pharmacy, and Drug Purchase"""
+    return _handle_report_request(request, get_drug_stock_and_sale_report_data)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Main Unified Dispatcher View

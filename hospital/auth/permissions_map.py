@@ -338,6 +338,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/drug-department-indent-report/?(\?.*)?$': 'HMS-P-DPRD',
     r'^(/_b_a_c_k_e_n_d/HMS)?/drug-intent-approval-report/?(\?.*)?$': 'HMS-P-DPRD',
     r'^(/_b_a_c_k_e_n_d/HMS)?/drug-opening-stock-report/?(\?.*)?$': 'HMS-P-DPRD',
+    r'^(/_b_a_c_k_e_n_d/HMS)?/drug-stock-and-sale-report/?(\?.*)?$': 'HMS-P-DPRD',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-purchase-analysis-report/?(\?.*)?$': 'HMS-P-SGRN',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-previous-day-stock-report/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-supplier-wise-report/?(\?.*)?$': 'HMS-P-VNDD',
@@ -791,6 +792,8 @@ PAGE_MAPPING = DynamicPageMapping({
 
         #complaints and Tickets
         '/_b_a_c_k_e_n_d/HMS/complaints/': 'HMS-P-CTI',
+        r'^/_b_a_c_k_e_n_d/HMS/complaints/hod-list/?(\\?.*)?$': 'HMS-P-CTI',
+        r'^/_b_a_c_k_e_n_d/HMS/complaints/hod-departments(?:/[^/]+)*/?(\\?.*)?$': 'HMS-P-CCC',
         r'^/_b_a_c_k_e_n_d/HMS/complaints/admin/?(\\?.*)?$': 'HMS-P-CTIA',
         r'^/_b_a_c_k_e_n_d/HMS/complaints/admin-list/?(\\?.*)?$': 'HMS-P-CTIA',
         r'^/_b_a_c_k_e_n_d/HMS/complaints/(?P<pk>[^/]+)/?$': 'HMS-P-CTI',
