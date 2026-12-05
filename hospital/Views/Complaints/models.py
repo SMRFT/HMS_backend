@@ -23,6 +23,14 @@ class Complaint(AuditModel):
     labels_tags = djongo_models.JSONField(default=list, blank=True)  # List of tags
     attachments = djongo_models.JSONField(default=list, blank=True)  # List of {name, url, file_type, etc.}
     rca = models.TextField(blank=True, null=True)  # Root Cause Analysis
+    hod_approval_status = models.CharField(max_length=50, default='Pending HOD', blank=True, null=True)  # Pending HOD, HOD Approved, HOD Rejected
+    hod_approved_by = models.CharField(max_length=100, blank=True, null=True)
+    hod_approved_date = models.DateTimeField(blank=True, null=True)
+    hod_remarks = models.TextField(blank=True, null=True)
+    admin_approval_status = models.CharField(max_length=50, default='Pending Admin', blank=True, null=True)  # Pending Admin, Admin Approved, Admin Rejected
+    admin_approved_by = models.CharField(max_length=100, blank=True, null=True)
+    admin_approved_date = models.DateTimeField(blank=True, null=True)
+    admin_remarks = models.TextField(blank=True, null=True)
 
     def __str__(self):
         return f"{self.issue_id} - {self.title}"
