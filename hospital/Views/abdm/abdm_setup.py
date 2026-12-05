@@ -1,10 +1,14 @@
+import os
 import requests
 import json
 import sys
+from dotenv import load_dotenv
 
-CLIENT_ID = "SBXID_057691"
-CLIENT_SECRET = "b195cb4f-4f69-4355-b60e-d0de26ad5008"
-BASE_URL = "https://dev.abdm.gov.in/gateway"
+load_dotenv()
+
+CLIENT_ID = os.getenv("ABDM_CLIENT_ID", "")
+CLIENT_SECRET = os.getenv("ABDM_CLIENT_SECRET", "")
+BASE_URL = os.getenv("ABDM_BASE_URL", "https://dev.abdm.gov.in/gateway")
 
 def get_session_token():
     print("Getting session token...")
@@ -87,9 +91,8 @@ def get_services(token):
         print(f"Failed to fetch services: {response.status_code} - {response.text}")
 
 if __name__ == "__main__":
-    # You can change this URL to your actual webhook or server endpoint
-    MY_BRIDGE_URL = "https://webhook.site/b195cb4f-4f69-4355-b60e-d0de26ad5008" # Using a webhook for testing
-    MY_SERVICE_ID = "HMS_HIP_SERVICE_001"
+    MY_BRIDGE_URL = os.getenv("ABDM_BRIDGE_URL", "")
+    MY_SERVICE_ID = os.getenv("ABDM_SERVICE_ID", "")
     
     token = get_session_token()
     if token:

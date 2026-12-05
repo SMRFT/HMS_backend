@@ -68,6 +68,80 @@ class ABHAProfile(AuditModel):
     abha_full_address = models.TextField(blank=True, null=True)
 
 
+class ABDMLinkRequest(AuditModel):
+    transaction_id = models.CharField(max_length=100, unique=True)
+    reference_number = models.CharField(max_length=100, unique=True)
+    uhid = models.CharField(max_length=50)
+    abha_address = models.CharField(max_length=150, blank=True, null=True)
+    care_contexts = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=30, default='INITIATED')
+
+
+class ABDMConsent(AuditModel):
+    consent_id = models.CharField(max_length=100, unique=True)
+    status = models.CharField(max_length=30, default='GRANTED')
+    patient_abha = models.CharField(max_length=150, blank=True, null=True)
+    hip_id = models.CharField(max_length=100, blank=True, null=True)
+    hi_types = models.JSONField(default=list, blank=True)
+    care_contexts = models.JSONField(default=list, blank=True)
+    date_from = models.CharField(max_length=50, blank=True, null=True)
+    date_to = models.CharField(max_length=50, blank=True, null=True)
+    data_erase_at = models.CharField(max_length=50, blank=True, null=True)
+    raw_notification = models.JSONField(default=dict, blank=True)
+
+
+class ABDMHIUConsentRequest(AuditModel):
+    request_id = models.CharField(max_length=100, unique=True)
+    consent_request_id = models.CharField(max_length=100, blank=True, null=True)
+    patient_abha = models.CharField(max_length=150)
+    purpose_code = models.CharField(max_length=50, default="CAREMGT")
+    hi_types = models.JSONField(default=list, blank=True)
+    date_from = models.CharField(max_length=50, blank=True, null=True)
+    date_to = models.CharField(max_length=50, blank=True, null=True)
+    data_erase_at = models.CharField(max_length=50, blank=True, null=True)
+    status = models.CharField(max_length=30, default="REQUESTED")
+    consent_artefact_ids = models.JSONField(default=list, blank=True)
+    consent_artefacts = models.JSONField(default=list, blank=True)
+
+
+class ABDMHIUKeySession(AuditModel):
+    transaction_id = models.CharField(max_length=100, unique=True)
+    consent_id = models.CharField(max_length=100)
+    private_key_b64 = models.TextField()
+    nonce_b64 = models.CharField(max_length=100)
+    status = models.CharField(max_length=30, default="REQUESTED")
+
+
+class ABDMHIUHealthInfo(AuditModel):
+    transaction_id = models.CharField(max_length=100)
+    consent_id = models.CharField(max_length=100, blank=True, null=True)
+    care_context_ref = models.CharField(max_length=150, blank=True, null=True)
+    fhir_bundle = models.JSONField(default=dict, blank=True)
+    raw_meta = models.JSONField(default=dict, blank=True)
+
+
+class ABDMFacilityProfile(AuditModel):
+    facility_id = models.CharField(max_length=100, unique=True)
+    facility_name = models.CharField(max_length=200)
+    facility_type = models.CharField(max_length=100, blank=True, null=True)
+    state = models.CharField(max_length=100, blank=True, null=True)
+    district = models.CharField(max_length=100, blank=True, null=True)
+    address = models.TextField(blank=True, null=True)
+    bridge_service_id = models.CharField(max_length=100, blank=True, null=True)
+    raw_data = models.JSONField(default=dict, blank=True)
+
+
+class ABDMProfessionalLink(AuditModel):
+    hpr_id = models.CharField(max_length=100, unique=True)
+    doctor_name = models.CharField(max_length=200)
+    doctor_code = models.CharField(max_length=100, blank=True, null=True)
+    registration_number = models.CharField(max_length=100, blank=True, null=True)
+    council_name = models.CharField(max_length=150, blank=True, null=True)
+    speciality = models.CharField(max_length=150, blank=True, null=True)
+    verification_status = models.CharField(max_length=50, default="VERIFIED")
+    raw_data = models.JSONField(default=dict, blank=True)
+
+
 
 class UHIDCounter(models.Model):
     prefix = models.CharField(max_length=20, unique=True)

@@ -1,10 +1,16 @@
+import os
 import requests
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from .abdm_auth import IsHMSAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
-BASE_URL = "https://dev.abdm.gov.in/gateway"
+BASE_URL = os.getenv("ABDM_BASE_URL", "https://dev.abdm.gov.in/gateway")
+DEFAULT_CLIENT_ID = os.getenv("ABDM_CLIENT_ID", "")
+DEFAULT_CLIENT_SECRET = os.getenv("ABDM_CLIENT_SECRET", "")
+DEFAULT_SERVICE_ID = os.getenv("ABDM_SERVICE_ID", "")
+DEFAULT_BRIDGE_URL = os.getenv("ABDM_BRIDGE_URL", "")
 
 def get_session_token(client_id, client_secret):
     url = f"{BASE_URL}/v0.5/sessions"
@@ -22,13 +28,13 @@ def get_session_token(client_id, client_secret):
     return False, None, response.json() if response.text else "Failed to get token"
 
 @api_view(['POST'])
-@permission_classes([AllowAny]) # Change this to appropriate permission later if needed
+@permission_classes([IsHMSAuthenticated])
 def update_bridge_url_api(request):
     try:
         data = request.data
-        client_id = data.get('clientId')
-        client_secret = data.get('clientSecret')
-        bridge_url = data.get('bridgeUrl')
+        client_id = data.get('clientId') or DEFAULT_CLIENT_ID
+        client_secret = data.get('clientSecret') or DEFAULT_CLIENT_SECRET
+        bridge_url = data.get('bridgeUrl') or DEFAULT_BRIDGE_URL
         
         if not all([client_id, client_secret, bridge_url]):
             return Response({"error": "Missing required fields"}, status=status.HTTP_400_BAD_REQUEST)
@@ -56,14 +62,14 @@ def update_bridge_url_api(request):
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
+@permission_classes([IsHMSAuthenticated])
 def add_service_api(request):
     try:
         data = request.data
-        client_id = data.get('clientId')
-        client_secret = data.get('clientSecret')
-        service_id = data.get('serviceId')
-        bridge_url = data.get('bridgeUrl')
+        client_id = data.get('clientId') or DEFAULT_CLIENT_ID
+        client_secret = data.get('clientSecret') or DEFAULT_CLIENT_SECRET
+        service_id = data.get('serviceId') or DEFAULT_SERVICE_ID
+        bridge_url = data.get('bridgeUrl') or DEFAULT_BRIDGE_URL
         
         if not all([client_id, client_secret, service_id, bridge_url]):
             return Response({"error": "Missing required fields"}, status=status.HTTP_400_BAD_REQUEST)
@@ -106,12 +112,12 @@ def add_service_api(request):
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
+@permission_classes([IsHMSAuthenticated])
 def get_services_api(request):
     try:
         data = request.data
-        client_id = data.get('clientId')
-        client_secret = data.get('clientSecret')
+        client_id = data.get('clientId') or DEFAULT_CLIENT_ID
+        client_secret = data.get('clientSecret') or DEFAULT_CLIENT_SECRET
         
         if not all([client_id, client_secret]):
             return Response({"error": "Missing required fields"}, status=status.HTTP_400_BAD_REQUEST)
