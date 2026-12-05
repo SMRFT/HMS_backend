@@ -697,19 +697,20 @@ def apply_date_filter(filter_q, request, date_field="created_date"):
     return filter_q
 
 
-def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, search_query=None, vendor_map=None, department=None, purchase_category=None):
+def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, search_query=None, vendor_map=None, department=None, purchase_category=None, include_stores_returns=True, scope=None):
     """
-    Fetch and unify purchase returns from BOTH:
-    1. hospital_storespurchasereturn (StoresPurchaseReturn)
+    Fetch and unify purchase returns from:
+    1. hospital_storespurchasereturn (StoresPurchaseReturn) when include_stores_returns=True
     2. hospital_purchasereturn (Pharmacy/General PurchaseReturn)
-    Matches debit notes, resolves vendor details, computes accurate item-level or bill-level return values,
-    and applies date/vendor/department/purchase_category/search filtering.
+    Matches debit notes, resolves vendor details (including via hospital_grn when vendor_id is missing),
+    computes accurate item-level or bill-level return values,
+    and applies date/vendor/department/purchase_category/scope/search filtering.
     """
     from hospital.Views.dbcollection import hms_db
     if vendor_map is None:
         vendor_map = {}
 
-    spr_docs = list(hms_db['hospital_storespurchasereturn'].find({'is_active': {'$ne': False}}))
+    spr_docs = list(hms_db['hospital_storespurchasereturn'].find({'is_active': {'$ne': False}})) if include_stores_returns else []
     spr_by_key = {}
     for spr in spr_docs:
         d_no = str(spr.get('debit_note_no') or spr.get('return_id') or '').strip()
@@ -720,6 +721,31 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             spr_by_key[d_no[-10:]] = spr
 
     pr_docs = list(hms_db['hospital_purchasereturn'].find())
+
+    # Map drug GRN -> (vendor_id, vendor_name) for hospital_purchasereturn rows without vendor_id
+    pr_grn_nos = set()
+    for pr in pr_docs:
+        if not pr.get('vendor_id') and pr.get('grn_number'):
+            for part in str(pr.get('grn_number')).split(','):
+                p = part.strip()
+                if p and p != '-':
+                    pr_grn_nos.add(p)
+    drug_grn_vendor_map = {}
+    if pr_grn_nos:
+        for g in hms_db['hospital_grn'].find({'grn_number': {'$in': list(pr_grn_nos)}}, {'grn_number': 1, 'vendor_id': 1, 'vendor_name': 1}):
+            drug_grn_vendor_map[str(g.get('grn_number')).strip()] = (
+                str(g.get('vendor_id') or '').strip(),
+                str(g.get('vendor_name') or '').strip()
+            )
+
+    scope_up = str(scope or '').strip().upper()
+    scope_outlet = None
+    if scope_up == 'IP PHARMACY':
+        scope_outlet = 'OLET001'
+    elif scope_up == 'OP PHARMACY':
+        scope_outlet = 'OLET002'
+    elif scope_up == 'DRUG PURCHASE':
+        scope_outlet = 'OLET003'
 
     dept_cands_lower = set()
     grn_dept_map = {}
@@ -791,6 +817,8 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
         return str(d).strip()[:10]
 
     for pr in pr_docs:
+        if scope_outlet and str(pr.get('outlet_code') or '').strip().upper() != scope_outlet:
+            continue
         b_no = str(pr.get('purchase_return_bill_no') or '').strip()
         clean_b = b_no.replace('/', '')
         spr_match = spr_by_key.get(clean_b)
@@ -810,10 +838,17 @@ def get_unified_purchase_returns(from_date=None, to_date=None, vendor_id=None, s
             items = pr.get('items') or spr_match.get('items') or []
         else:
             vid = str(pr.get('vendor_id') or '').strip()
-            vname = pr.get('vendor_name') or vendor_map.get(vid) or vid
+            grn_no = pr.get('grn_number') or '-'
+            gv_name = ''
+            if not vid and grn_no and grn_no != '-':
+                for part in str(grn_no).split(','):
+                    g_info = drug_grn_vendor_map.get(part.strip())
+                    if g_info and g_info[0]:
+                        vid, gv_name = g_info
+                        break
+            vname = pr.get('vendor_name') or gv_name or vendor_map.get(vid) or vid or 'UNKNOWN'
             reason = pr.get('return_remark') or 'Purchase Return'
             debit_no = b_no
-            grn_no = pr.get('grn_number') or '-'
             items = pr.get('items') or []
 
         amt = _safe_float(pr.get('purchase_return_amount'))
