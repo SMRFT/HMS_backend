@@ -540,6 +540,7 @@ urlpatterns = [
     path('drug-department-indent-report/', drug_purchase_reports.drug_department_indent_report_view, name='drug_department_indent_report'),
     path('drug-intent-approval-report/', drug_purchase_reports.drug_intent_approval_report_view, name='drug_intent_approval_report'),
     path('drug-opening-stock-report/', drug_purchase_reports.drug_opening_stock_report_view, name='drug_opening_stock_report'),
+    path('drug-stock-and-sale-report/', drug_purchase_reports.drug_stock_and_sale_report_view, name='drug_stock_and_sale_report'),
     path('ip-patient-analysis/', ip_patient_analysis.ip_patient_analysis_view, name='ip_patient_analysis'),
     path('SalesReturnReport/', salesreturnreport.sales_return_report_view, name='sales_return_report'),
     path('admission-vs-discharge-report/', admission_vs_discharge_report.admission_vs_discharge_report_view, name='admission_vs_discharge_report'),
@@ -794,6 +795,9 @@ urlpatterns = [
     # Complaints & Tickets
     path('complaints/', complaints.complaint_list_create, name='complaint_list_create'),
     path('complaints/departments/', complaints.complaints_departments, name='complaints_departments'),
+    path('complaints/hod-list/', complaints.complaints_hod_list, name='complaints_hod_list'),
+    path('complaints/hod-departments/', complaints.complaint_hod_department_approval_list, name='complaint_hod_department_approval_list'),
+    path('complaints/hod-departments/<str:employee_id>/', complaints.complaint_hod_department_approval_detail, name='complaint_hod_department_approval_detail'),
     path('complaints/admin/', complaints.complaints_admin_list, name='complaints_admin_list_legacy'),
     path('complaints/admin-list/', complaints.complaints_admin_list, name='complaints_admin_list'),
     path('complaints/<path:pk>/', complaints.complaint_detail, name='complaint_detail'),

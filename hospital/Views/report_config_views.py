@@ -93,6 +93,15 @@ def serialize_doc(doc):
                 pages.insert(d_idx + 1, drug_date_card)
             else:
                 pages.append(drug_date_card)
+        if not any(p.get('route') == '/DrugStockAndSaleReport' for p in pages):
+            pages.append({
+                'page_id': 616,
+                'name': 'Stock and Sale Report',
+                'route': '/DrugStockAndSaleReport',
+                'icon': 'Layers',
+                'description': 'Product-wise Opening, Purchase, S.Return, Dept.Receipts, Sales, Purch.Ret, Dept Iss, Cl. Stock, and Pur.Value across IP, OP & Drug Purchase.',
+                'permissions': {'Stock and Sale Report': 'HMS-P-DPRD'}
+            })
 
     elif str(group_name).strip().lower() in ['front office reports', 'front office'] or str(group_id).strip() == '4':
         fo_extra_pages = [

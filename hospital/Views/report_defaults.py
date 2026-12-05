@@ -997,6 +997,14 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                 'page_id': 614,
                 'permissions': {'Opening Stock Audit Report': 'HMS-STORES-OPENING-RPT'},
                 'route': '/DrugOpeningStockReport'
+            },
+            {
+                'description': 'Product-wise Opening, Purchase, S.Return, Dept.Receipts, Sales, Purch.Ret, Dept Iss, Cl. Stock, and Pur.Value across IP, OP & Drug Purchase.',
+                'icon': 'Layers',
+                'name': 'Stock and Sale Report',
+                'page_id': 616,
+                'permissions': {'Stock and Sale Report': 'HMS-P-DPRD'},
+                'route': '/DrugStockAndSaleReport'
             }
         ]
     },
