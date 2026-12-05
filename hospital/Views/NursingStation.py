@@ -3587,6 +3587,7 @@ def apply_ward_request_item_delete(
     items=None,
     deleted_remarks="",
     deleted_by="system",
+    transfer_id=None,
 ):
     """
     Reusable Python helper for partial or full item deletion in `hospital_wardrequest`.
@@ -3630,6 +3631,12 @@ def apply_ward_request_item_delete(
     particulars = _parse_ward_particulars(wr_doc.get("medicine_particulars"))
     deleted_audit = []
 
+    transfer_col = collection.database["hospital_wardrequest_transfer"] if transfer_id else None
+    transfer_doc = transfer_col.find_one({"transfer_id": str(transfer_id).strip()}) if transfer_col is not None else None
+    if transfer_id and not transfer_doc:
+        return {"success": False, "error": f"Transfer {transfer_id} not found"}, 404
+    transfer_items = list(transfer_doc.get("items") or []) if transfer_doc else []
+
     for inc in incoming_items:
         if not isinstance(inc, dict):
             continue
@@ -3663,7 +3670,25 @@ def apply_ward_request_item_delete(
         disp_qty = float(target_item.get("dispatched_qty") or 0)
         sub_qty = float(target_item.get("substituted_qty") or 0)
         trans_qty = float(target_item.get("transferred_qty") or 0)
-        remaining_pending = max(0.0, round(req_qty - prev_del - disp_qty - sub_qty - trans_qty, 3))
+        if transfer_doc:
+            tr_match = next(
+                (
+                    ti for ti in transfer_items
+                    if isinstance(ti, dict)
+                    and str(ti.get("item_id") or "").strip() == iid_key
+                    and (sub_for in (None, "") or str(ti.get("substitute_for") or "").strip() == str(sub_for).strip())
+                ),
+                None,
+            )
+            if not tr_match:
+                return {"success": False, "error": f"Item {iid} not found in transfer {transfer_id}"}, 404
+            tr_req = float(tr_match.get("transferred_qty") or tr_match.get("requested_qty") or tr_match.get("qty") or 0)
+            tr_prev_del = float(tr_match.get("deleted_qty") or 0)
+            tr_disp = float(tr_match.get("dispatched_qty") or 0)
+            tr_sub = float(tr_match.get("substituted_qty") or 0)
+            remaining_pending = max(0.0, round(tr_req - tr_prev_del - tr_disp - tr_sub, 3))
+        else:
+            remaining_pending = max(0.0, round(req_qty - prev_del - disp_qty - sub_qty - trans_qty, 3))
 
         if inc.get("deleted_qty") is not None:
             try:
@@ -3676,8 +3701,19 @@ def apply_ward_request_item_delete(
         if add_del <= 0:
             return {"success": False, "error": f"No pending quantity left to delete for item {iid}"}, 400
 
+        if transfer_doc:
+            if add_del > remaining_pending + 1e-6:
+                return {"success": False, "error": f"Delete qty ({add_del}) exceeds transferred pending qty ({remaining_pending})"}, 400
+            target_item["transferred_qty"] = max(0.0, round(trans_qty - add_del, 3))
+            tr_match["deleted_qty"] = round(tr_prev_del + add_del, 3)
+            tr_match["deleted_remarks"] = item_remarks
+            tr_match["deleted_by"] = deleted_by
+            tr_match["deleted_date"] = now_dt
+            if tr_match["deleted_qty"] + tr_disp + tr_sub >= tr_req:
+                tr_match["dispatch_status"] = "deleted"
+
         target_item["deleted_qty"] = round(prev_del + add_del, 3)
-        target_item["deleted_remarks"] = str(inc.get("deleted_remarks") or deleted_remarks or "").strip() or None
+        target_item["deleted_remarks"] = item_remarks
         target_item["deleted_by"] = deleted_by
         target_item["deleted_date"] = now_dt
         deleted_audit.append({
@@ -3718,6 +3754,30 @@ def apply_ward_request_item_delete(
         },
     )
 
+    if transfer_doc:
+        any_tr_pending = any(
+            round(
+                float(ti.get("transferred_qty") or ti.get("requested_qty") or ti.get("qty") or 0)
+                - float(ti.get("deleted_qty") or 0)
+                - float(ti.get("dispatched_qty") or 0)
+                - float(ti.get("substituted_qty") or 0),
+                3,
+            ) > 0
+            for ti in transfer_items
+            if isinstance(ti, dict)
+        )
+        transfer_col.update_one(
+            {"_id": transfer_doc["_id"]},
+            {
+                "$set": {
+                    "items": transfer_items,
+                    "status": "Pending" if any_tr_pending else "Completed",
+                    "lastmodified_by": deleted_by,
+                    "lastmodified_date": now_dt,
+                }
+            },
+        )
+
     updated_doc = serialize_doc(collection.find_one({"_id": wr_doc["_id"]}))
     return {
         "success": True,
@@ -3757,6 +3817,7 @@ def delete_ward_request_item(request):
             items=items,
             deleted_remarks=data.get("deleted_remarks") or data.get("reason") or "",
             deleted_by=deleted_by,
+            transfer_id=data.get("transfer_id"),
         )
         return Response(payload, status=status_code)
 
@@ -3928,6 +3989,21 @@ def apply_ward_request_transfer(
     except ValueError as ve:
         return {"success": False, "error": str(ve)}, 400
 
+    target_bill_type = wr_doc.get("bill_type")
+    try:
+        bt_col = collection.database["hospital_billtype"]
+        bt_q = {
+            "outlet_code": target_outlet,
+            "hospital_code": wr_doc.get("hospital_code"),
+            "branch_code": wr_doc.get("branch_code"),
+            "is_active": True,
+        }
+        bt_doc = bt_col.find_one({**bt_q, "ward_request": True}, {"bill_type": 1}) or bt_col.find_one(bt_q, {"bill_type": 1})
+        if bt_doc and bt_doc.get("bill_type") is not None:
+            target_bill_type = bt_doc.get("bill_type")
+    except Exception:
+        pass
+
     transfer_id = f"TRF-{wr_doc.get('ward_request_id')}-{int(now_dt.timestamp() * 1000)}"
     transfer_col = collection.database["hospital_wardrequest_transfer"]
     transfer_doc = {
@@ -3936,6 +4012,7 @@ def apply_ward_request_transfer(
         "request_no": wr_doc.get("request_no"),
         "source_outlet": source_outlet,
         "transferred_to": target_outlet,
+        "bill_type": target_bill_type,
         "branch_code": wr_doc.get("branch_code"),
         "hospital_code": wr_doc.get("hospital_code"),
         "uhid": wr_doc.get("uhid"),
