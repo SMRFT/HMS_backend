@@ -10009,6 +10009,40 @@ def get_medicine_chart(request):
                     "customer_type": p.get("customer_type") or "General",
                 }
 
+        # ── Bulk admission customer_type & insurance_company lookup ─────────
+        adm_by_ip = {}
+        adm_by_uhid = {}
+        if uhids:
+            for adm in db["hospital_admission"].find(
+                {"uhid": {"$in": list(uhids)}, "is_cancelled": {"$ne": True}},
+                {"uhid": 1, "ipNumber": 1, "customer_type": 1, "customerType": 1,
+                 "insurance_company": 1, "insuranceCompanyName": 1, "company_code": 1,
+                 "is_admitted": 1, "admissionDateTime": 1, "created_date": 1}
+            ).sort([("is_admitted", -1), ("admissionDateTime", -1), ("created_date", -1)]):
+                ct = str(adm.get("customer_type") or adm.get("customerType") or "").strip()
+                ins_comp = str(adm.get("insurance_company") or adm.get("insuranceCompanyName") or "").strip()
+                comp_code = str(adm.get("company_code") or "").strip()
+                if not ct and not ins_comp:
+                    continue
+                info = {
+                    "customer_type": ct or "General",
+                    "insurance_company": ins_comp,
+                    "company_code": comp_code,
+                }
+                u_key = str(adm.get("uhid") or "").strip()
+                ip_key = str(adm.get("ipNumber") or "").strip()
+                if ip_key and ip_key not in adm_by_ip:
+                    adm_by_ip[ip_key] = info
+                if u_key and u_key not in adm_by_uhid:
+                    adm_by_uhid[u_key] = info
+
+        def _resolve_adm_info(uhid_val, ip_val, fallback_ct="General"):
+            if ip_val and ip_val in adm_by_ip:
+                return adm_by_ip[ip_val]
+            if uhid_val and uhid_val in adm_by_uhid:
+                return adm_by_uhid[uhid_val]
+            return {"customer_type": fallback_ct or "General", "insurance_company": "", "company_code": ""}
+
         # ── Bulk item name lookup ───────────────────────────────────────────
         item_ids = set()
         for b in raw_bills:
@@ -10069,13 +10103,20 @@ def get_medicine_chart(request):
 
             # Inject patient details
             u = str(b.get("uhid") or "").strip()
+            ip_val = str(b.get("inpatient_number") or b.get("ipNumber") or b.get("ip_number") or "").strip()
             pd = patient_map.get(u, {})
+            adm_info = _resolve_adm_info(u, ip_val, pd.get("customer_type", "General"))
             s.setdefault("patient_name", pd.get("patient_name", ""))
-            s.setdefault("patient_details", {
-                "patient_name":  pd.get("patient_name", ""),
-                "mobile":        pd.get("mobile", ""),
-                "customer_type": pd.get("customer_type", "General"),
-            })
+            s["customer_type"] = adm_info["customer_type"]
+            s["insurance_company"] = adm_info["insurance_company"]
+            s["company_code"] = adm_info["company_code"]
+            s["patient_details"] = {
+                "patient_name":      pd.get("patient_name", ""),
+                "mobile":            pd.get("mobile", ""),
+                "customer_type":     adm_info["customer_type"],
+                "insurance_company": adm_info["insurance_company"],
+                "company_code":      adm_info["company_code"],
+            }
 
             # Inject item_name and dynamically compute pending_qty = qty - dispatched_qty
             enriched_meds = []
@@ -10172,13 +10213,20 @@ def get_medicine_chart(request):
                             "customer_type": p_doc.get("customer_type") or "General",
                         }
                 pd = patient_map.get(u, {})
+                ip_val = str(orig_wr.get("inpatient_number") or orig_wr.get("ipNumber") or orig_wr.get("ip_number") or "").strip()
+                adm_info = _resolve_adm_info(u, ip_val, pd.get("customer_type", "General"))
                 resolved_p_name = pd.get("patient_name") or orig_wr.get("patientname") or ""
                 s_tr["patient_name"] = s_tr.get("patient_name") or resolved_p_name
-                s_tr.setdefault("patient_details", {
-                    "patient_name": resolved_p_name,
-                    "mobile": pd.get("mobile", ""),
-                    "customer_type": pd.get("customer_type", "General"),
-                })
+                s_tr["customer_type"] = adm_info["customer_type"]
+                s_tr["insurance_company"] = adm_info["insurance_company"]
+                s_tr["company_code"] = adm_info["company_code"]
+                s_tr["patient_details"] = {
+                    "patient_name":      resolved_p_name,
+                    "mobile":            pd.get("mobile", ""),
+                    "customer_type":     adm_info["customer_type"],
+                    "insurance_company": adm_info["insurance_company"],
+                    "company_code":      adm_info["company_code"],
+                }
 
                 orig_item_map = {
                     str(m.get("item_id") or "").strip(): m
