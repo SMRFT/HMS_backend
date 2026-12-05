@@ -49,9 +49,6 @@ from .Views import (
     communication,
     hr,
     labinventory,
-    abdm_integration,
-    abdm_m1,
-    abdm_m2_hip,
     DoctorFeeCuts,
     MHC,
     vaccination,
@@ -69,6 +66,7 @@ from .Views import (
     outlet_stock_report,
     patient_master,
 )
+from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr
 from .auth import permissions_map
 from .Views.AccountsReport import (
     shift_basis_report,
@@ -834,6 +832,30 @@ urlpatterns = [
     path('v0.5/care-contexts/discover', abdm_m2_hip.discover_care_contexts, name='abdm_m2_discover'),
     path('v0.5/links/link/init', abdm_m2_hip.link_init, name='abdm_m2_link_init'),
     path('v0.5/links/link/confirm', abdm_m2_hip.link_confirm, name='abdm_m2_link_confirm'),
+    path('v0.5/consents/hip/notify', abdm_m2_hip.consent_hip_notify, name='abdm_m2_consent_notify'),
+    path('v0.5/health-information/hip/request', abdm_m2_hip.health_information_hip_request, name='abdm_m2_hi_request'),
+    path('abdm/m2/add-contexts/', abdm_m2_hip.add_care_contexts_api, name='abdm_m2_add_contexts'),
+    path('abdm/m2/consents/', abdm_m2_hip.list_consents_api, name='abdm_m2_consents'),
+    path('abdm/m2/links/', abdm_m2_hip.list_link_requests_api, name='abdm_m2_links'),
+    path('abdm/m2/patient-contexts/', abdm_m2_hip.patient_care_contexts_api, name='abdm_m2_patient_contexts'),
+
+    # ABDM Milestone 3 (HIU)
+    path('abdm/m3/consent-request/', abdm_m3_hiu.create_consent_request_api, name='abdm_m3_consent_request'),
+    path('abdm/m3/consent-requests/', abdm_m3_hiu.list_hiu_consent_requests_api, name='abdm_m3_consent_requests'),
+    path('abdm/m3/fetch-records/', abdm_m3_hiu.fetch_health_records_api, name='abdm_m3_fetch_records'),
+    path('abdm/m3/records/', abdm_m3_hiu.list_hiu_records_api, name='abdm_m3_records'),
+    path('abdm/m3/data-push/', abdm_m3_hiu.hiu_data_push, name='abdm_m3_data_push'),
+    path('v0.5/consent-requests/on-init', abdm_m3_hiu.consent_request_on_init, name='abdm_m3_on_init'),
+    path('v0.5/consents/hiu/notify', abdm_m3_hiu.consent_hiu_notify, name='abdm_m3_hiu_notify'),
+    path('v0.5/consents/on-fetch', abdm_m3_hiu.consent_on_fetch, name='abdm_m3_on_fetch'),
+    path('v0.5/health-information/cm/on-request', abdm_m3_hiu.health_information_cm_on_request, name='abdm_m3_cm_on_request'),
+
+    # ABDM Milestone 4 (HFR & HPR)
+    path('abdm/m4/hfr/search/', abdm_m4_hpr_hfr.hfr_search_api, name='abdm_m4_hfr_search'),
+    path('abdm/m4/hfr/save/', abdm_m4_hpr_hfr.hfr_save_api, name='abdm_m4_hfr_save'),
+    path('abdm/m4/hfr/list/', abdm_m4_hpr_hfr.hfr_list_api, name='abdm_m4_hfr_list'),
+    path('abdm/m4/hpr/verify/', abdm_m4_hpr_hfr.hpr_verify_and_link_api, name='abdm_m4_hpr_verify'),
+    path('abdm/m4/hpr/list/', abdm_m4_hpr_hfr.hpr_list_api, name='abdm_m4_hpr_list'),
 
     # Doctor Fee Cuts URLs
     path('doctor-fee-admitted-patients/', DoctorFeeCuts.get_admitted_doctor_fee_patients, name='get_admitted_doctor_fee_patients'),
