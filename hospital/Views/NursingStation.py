@@ -5768,6 +5768,8 @@ def approve_ward_return(request):
 
                 continue
 
+            return_qty_val = int(return_qty) if float(return_qty).is_integer() else return_qty
+
             # 1. Update medicine_particulars in bill
 
             key = (str(item_id_val).strip(), batch_val)
