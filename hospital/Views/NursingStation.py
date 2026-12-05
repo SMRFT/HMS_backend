@@ -3131,12 +3131,17 @@ def _recompute_item_and_request_status(particulars, current_wr_status="Processin
         trans_qty = float(itm.get("transferred_qty") or 0)
 
         effective_req = round(req_qty - del_qty, 3)
-        fulfilled_qty = round(disp_qty + sub_qty + trans_qty, 3)
+        disp_plus_sub = round(disp_qty + sub_qty, 3)
 
-        if effective_req < 0 or effective_req < fulfilled_qty:
+        if effective_req < 0 or effective_req < disp_plus_sub:
             raise ValueError(
                 f"Item {itm.get('item_id')}: requested_qty ({req_qty}) - deleted_qty ({del_qty}) "
-                f"cannot be less than dispatched_qty ({disp_qty}) + substituted_qty ({sub_qty}) + transferred_qty ({trans_qty})."
+                f"cannot be less than dispatched_qty ({disp_qty}) + substituted_qty ({sub_qty})."
+            )
+        if effective_req < trans_qty:
+            raise ValueError(
+                f"Item {itm.get('item_id')}: requested_qty ({req_qty}) - deleted_qty ({del_qty}) "
+                f"cannot be less than transferred_qty ({trans_qty})."
             )
 
         if effective_req == 0:
@@ -3145,9 +3150,9 @@ def _recompute_item_and_request_status(particulars, current_wr_status="Processin
             itm["dispatch_status"] = "transferred"
         elif round(req_qty - sub_qty, 3) == 0 and del_qty == 0 and disp_qty == 0 and trans_qty == 0:
             itm["dispatch_status"] = "substituted"
-        elif effective_req == fulfilled_qty:
+        elif effective_req == disp_plus_sub:
             itm["dispatch_status"] = "dispatched"
-        elif fulfilled_qty == 0:
+        elif disp_plus_sub == 0 and trans_qty == 0:
             itm["dispatch_status"] = "pending"
         else:
             itm["dispatch_status"] = "partial"
@@ -3305,9 +3310,6 @@ def apply_ward_request_dispatch_update(
         if add_qty > 0:
             prev_disp = float(itm.get("dispatched_qty") or 0)
             itm["dispatched_qty"] = round(prev_disp + add_qty, 3)
-            if is_transfer_dispatch:
-                prev_trans = float(itm.get("transferred_qty") or 0)
-                itm["transferred_qty"] = max(0.0, round(prev_trans - add_qty, 3))
             bills_list = list(itm.get("pharmacy_bills") or [])
             if clean_bill_no and clean_bill_no not in bills_list:
                 bills_list.append(clean_bill_no)
