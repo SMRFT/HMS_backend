@@ -5857,10 +5857,12 @@ def finalize_bill(request):
                     }, status=400)
 
         billed_items_map = {}
+        billed_sub_map = {}
         for med in medicines_to_use:
             if not isinstance(med, dict) or med.get("is_deleted") or med.get("deleted_is"):
                 continue
             m_iid = med.get("item_id")
+            m_sf = str(med.get("substitute_for") or "").strip()
             m_qty = float(med.get("billed_qty") if med.get("billed_qty") is not None else (med.get("qty") or med.get("quantity") or 0))
             is_sl = bool(
                 med.get("is_out_of_stock")
@@ -5871,6 +5873,8 @@ def finalize_bill(request):
             if is_sl:
                 continue
             if m_iid is not None and m_qty > 0:
+                sub_key = (str(m_iid).strip(), m_sf)
+                billed_sub_map[sub_key] = round(float(billed_sub_map.get(sub_key, 0.0)) + m_qty, 4)
                 new_sum = round(float(billed_items_map.get(str(m_iid), 0.0)) + m_qty, 4)
                 billed_items_map[str(m_iid)] = new_sum
                 try:
@@ -5916,11 +5920,19 @@ def finalize_bill(request):
                 if not isinstance(orig_m, dict):
                     continue
                 m_iid = orig_m.get("item_id")
+                orig_sf = str(orig_m.get("substitute_for") or "").strip()
                 orig_req_qty = float(orig_m.get("requested_qty") or orig_m.get("qty") or orig_m.get("quantity") or 0)
                 prev_disp = float(orig_m.get("dispatched_qty", 0) or 0)
 
                 # Check if item is deleted either in orig or in frontend payload
-                sm_match = next((dm for dm in medicines_to_use if str(dm.get("item_id")) == str(m_iid)), None)
+                sm_match = next(
+                    (
+                        dm for dm in medicines_to_use
+                        if str(dm.get("item_id") or "").strip() == str(m_iid).strip()
+                        and str(dm.get("substitute_for") or "").strip() == orig_sf
+                    ),
+                    None,
+                )
                 is_del = bool(
                     orig_m.get("deleted_is") is True
                     or orig_m.get("is_deleted") is True
@@ -5959,10 +5971,7 @@ def finalize_bill(request):
 
                 # Actual quantity entered and billed right now
                 billed_qty = float(
-                    billed_items_map.get(m_iid)
-                    or billed_items_map.get(str(m_iid))
-                    or (billed_items_map.get(int(m_iid)) if str(m_iid).isdigit() else 0)
-                    or 0
+                    billed_sub_map.get((str(m_iid).strip(), orig_sf), 0.0)
                 )
 
                 # Ensure dispatched quantities never exceed requested quantity
@@ -6048,7 +6057,8 @@ def finalize_bill(request):
             for sm in sanitized_meds:
                 m_iid = sm.get("item_id")
                 if m_iid is not None:
-                    billed_list_map.setdefault(str(m_iid), []).append(sm)
+                    sm_sf = str(sm.get("substitute_for") or "").strip()
+                    billed_list_map.setdefault((str(m_iid).strip(), sm_sf), []).append(sm)
 
             handled_iids = set()
 
@@ -6056,17 +6066,14 @@ def finalize_bill(request):
                 if not isinstance(orig_m, dict):
                     continue
                 m_iid = orig_m.get("item_id")
-                handled_iids.add(str(m_iid))
-                try:
-                    handled_iids.add(int(m_iid))
-                except Exception:
-                    pass
+                orig_sf = str(orig_m.get("substitute_for") or "").strip()
+                handled_iids.add((str(m_iid).strip(), orig_sf))
 
                 orig_req_qty = float(orig_m.get("requested_qty") or orig_m.get("qty") or orig_m.get("quantity") or 0)
                 prev_disp = float(orig_m.get("dispatched_qty", 0) or 0)
                 expected_pending = max(0.0, orig_req_qty - prev_disp) if orig_req_qty > 0 else float(orig_m.get("qty", 0))
 
-                matching_sms = billed_list_map.get(str(m_iid), [])
+                matching_sms = billed_list_map.get((str(m_iid).strip(), orig_sf), [])
                 if not matching_sms:
                     # Item not in frontend payload (e.g. out of stock / kept pending)
                     is_del = bool(orig_m.get("deleted_is") is True or orig_m.get("is_deleted") is True)
@@ -6245,7 +6252,8 @@ def finalize_bill(request):
 
             for sm in sanitized_meds:
                 sm_iid = sm.get("item_id")
-                if sm_iid not in handled_iids and str(sm_iid) not in handled_iids:
+                sm_key = (str(sm_iid).strip(), str(sm.get("substitute_for") or "").strip())
+                if sm_key not in handled_iids:
                     if sm.get("deleted_is") or sm.get("is_deleted"):
                         continue
                     is_sm_sl = bool(
@@ -6371,7 +6379,7 @@ def finalize_bill(request):
                     branch_code,
                     bill_outlet,
                 )
-                billed_particulars = track_medicine_edits(
+                billed_particulars = build_edit_history(
                     bill.get("medicine_particulars") or [],
                     est_new_meds,
                     employee_id,
@@ -6584,20 +6592,30 @@ def finalize_bill(request):
 
             # Build items for the NEW independent dispatch bill (ONLY current dispatch qty)
             dispatch_bill_meds = []
-            for med in billed_particulars:
+            source_for_dispatch = sanitized_meds if (is_from_ward_col and frontend_medicines is not None) else billed_particulars
+            for med in source_for_dispatch:
                 if not isinstance(med, dict) or med.get("is_deleted") or med.get("deleted_is") or med.get("is_out_of_stock"):
                     continue
+                if med.get("save_later") or med.get("is_save_later"):
+                    continue
                 m_iid = med.get("item_id")
-                curr_tx_qty = float(
-                    med.get("billed_qty")
-                    if med.get("billed_qty") is not None
-                    else (
-                        billed_items_map.get(m_iid)
-                        or billed_items_map.get(str(m_iid))
-                        or (billed_items_map.get(int(m_iid)) if str(m_iid).isdigit() else 0)
-                        or 0
+                if is_from_ward_col and frontend_medicines is not None:
+                    curr_tx_qty = float(
+                        med.get("billed_qty")
+                        if med.get("billed_qty") is not None
+                        else (med.get("qty") or med.get("quantity") or 0)
                     )
-                )
+                else:
+                    curr_tx_qty = float(
+                        med.get("billed_qty")
+                        if med.get("billed_qty") is not None
+                        else (
+                            billed_items_map.get(m_iid)
+                            or billed_items_map.get(str(m_iid))
+                            or (billed_items_map.get(int(m_iid)) if str(m_iid).isdigit() else 0)
+                            or 0
+                        )
+                    )
                 if curr_tx_qty <= 0:
                     continue
                 d_item = dict(med)
@@ -6606,6 +6624,8 @@ def finalize_bill(request):
                 d_item.pop("billed_qty", None)
                 d_item.pop("pending_qty", None)
                 d_item.pop("requested_qty", None)
+                d_item.pop("save_later", None)
+                d_item.pop("is_save_later", None)
                 is_del_flag = bool(d_item.pop("is_deleted", False))
                 eh_list = d_item.pop("edit_history", [])
                 d_item["is_deleted"] = is_del_flag
@@ -6738,6 +6758,7 @@ def finalize_bill(request):
                     transfer_id=active_transfer.get("transfer_id") if active_transfer else None,
                 )
                 if wr_res_status >= 400:
+                    bill_collection.delete_one({"Bill_id": new_disp_bill_id})
                     return Response(wr_res_payload, status=wr_res_status)
 
             final_returned_bill_id = new_disp_bill_id
@@ -10022,7 +10043,7 @@ def get_medicine_chart(request):
                 trans_q = _to_float(m.get("transferred_qty"), 0.0)
                 m["qty"] = orig_q
                 m["dispatched_qty"] = disp_q
-                m["pending_qty"] = max(0.0, round(orig_q - disp_q - sub_q - del_q - trans_q, 4))
+                m["pending_qty"] = max(0.0, round(orig_q - sub_q - del_q - max(disp_q, trans_q), 4))
                 enriched_meds.append(m)
             s["medicine_particulars"] = enriched_meds
             s["medicine_items"]       = enriched_meds   # alias used by frontend
@@ -10194,9 +10215,9 @@ def convert_ward_to_bill(request):
                 status=400,
             )
 
-        Bill_id = data.get("Bill_id")
+        Bill_id = data.get("ward_request_id") or data.get("Bill_id") or data.get("bill_id")
         if not Bill_id:
-            return Response({"success": False, "error": "Bill_id is required"}, status=400)
+            return Response({"success": False, "error": "ward_request_id or Bill_id is required"}, status=400)
 
         db, client = _get_db()
         ward_col = db["hospital_wardrequest"]
@@ -10275,6 +10296,7 @@ def convert_ward_to_bill(request):
             )
 
         if active_transfer:
+            orig_tr_status = str(active_transfer.get("status") or "Pending").strip()
             claimed_tr = transfer_col.find_one_and_update(
                 {"_id": active_transfer["_id"], "status": {"$in": ["Pending", "Processing"]}},
                 {"$set": {"status": "Processing", "lastmodified_date": datetime.utcnow()}},
@@ -10356,7 +10378,7 @@ def convert_ward_to_bill(request):
                 already_transferred = _to_float(med.get("transferred_qty") or 0)
                 needed_qty = max(
                     0.0,
-                    round(needed_qty - already_dispatched - already_substituted - already_deleted - already_transferred, 3),
+                    round(needed_qty - already_substituted - already_deleted - max(already_dispatched, already_transferred), 3),
                 )
                 if needed_qty <= 0:
                     continue
@@ -10512,10 +10534,16 @@ def convert_ward_to_bill(request):
         # ── 3. Guard: only block if NO items at all could be allocated ──
         issues = out_of_stock + partially_stocked
         if not allocated_meds:
-            target_col.update_one(
-                {"_id": bill["_id"]},
-                {"$set": {status_field: orig_status, "lastmodified_date": datetime.utcnow()}},
-            )
+            if active_transfer:
+                transfer_col.update_one(
+                    {"_id": active_transfer["_id"]},
+                    {"$set": {"status": orig_tr_status, "lastmodified_date": datetime.utcnow()}},
+                )
+            else:
+                target_col.update_one(
+                    {"_id": bill["_id"]},
+                    {"$set": {status_field: orig_status, "lastmodified_date": datetime.utcnow()}},
+                )
             if issues:
                 client.close()
                 return Response(
