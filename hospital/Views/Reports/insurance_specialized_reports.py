@@ -63,20 +63,19 @@ def row_matches_filters(row, dt_start, dt_end, company_filter, search_query, com
             elif cf_low in ('100003', '100059') and 'echs' in c_name:
                 matched = False
 
-        # Company name match
-        if not matched:
-            matched = (cf_low in c_name or c_name in cf_low)
+        # Exact company name match
+        if not matched and c_name == cf_low:
+            matched = True
 
+        # Exact mapped name match from company_code -> company_name
         if not matched and company_map:
-            mapped_name = str(company_map.get(company_filter, '')).lower()
-            if mapped_name and (mapped_name in c_name or c_name in mapped_name):
+            mapped_name = str(
+                company_map.get(company_filter, '')
+                or company_map.get(company_filter.upper(), '')
+                or company_map.get(company_filter.strip(), '')
+            ).strip().lower()
+            if mapped_name and c_name == mapped_name:
                 matched = True
-
-        if not matched:
-            for abbr in ['echs', 'railway', 'cghs', 'esi', 'tpa', 'star', 'bajaj', 'aditya', 'tncmchis', 'fci', 'mdindia', 'paramount', 'vidal', 'medi assist']:
-                if abbr in cf_low and abbr in c_name:
-                    matched = True
-                    break
 
         if not matched:
             return False
@@ -278,23 +277,37 @@ def build_specialized_insurance_report(request, report_key):
         # Helper: Build live pool of discharge bills for status/due reports
         # ---------------------------------------------------------
         def build_live_discharge_pool(limit_count=3000):
-            q = {}
-            if dt_start and dt_end:
-                q["$or"] = [
-                    {"bill_date": {"$gte": dt_start, "$lte": dt_end}},
-                    {"created_date": {"$gte": dt_start, "$lte": dt_end}}
+            base_status_q = {
+                "$or": [
+                    {"status": {"$ne": "Estimate"}},
+                    {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
                 ]
+            }
+            if dt_start and dt_end:
+                q = {
+                    "$and": [
+                        base_status_q,
+                        {"$or": [
+                            {"bill_date": {"$gte": dt_start, "$lte": dt_end}},
+                            {"created_date": {"$gte": dt_start, "$lte": dt_end}}
+                        ]}
+                    ]
+                }
+            else:
+                q = base_status_q
             proj_dbill = {
                 "uhid": 1, "ip_number": 1, "patient_name": 1, "company_name": 1, "company_code": 1,
                 "bill_date": 1, "created_date": 1, "total_amount": 1, "advance_amount": 1, "net_amount": 1,
                 "status": 1, "paid_amount": 1, "settled_amount": 1, "is_cancelled": 1, "disallowed_amount": 1,
                 "due_amount": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1, "place": 1,
                 "despatch_date": 1, "settlement_date": 1, "tds": 1, "tds_amount": 1, "bill_no": 1,
-                "insurance_bill_number": 1, "old_billno": 1, "category": 1, "_id": 0
+                "bill_id": 1, "bill_number": 1, "sh_bill_no": 1, "sh_bill_number": 1,
+                "insurance_bill_number": 1, "old_billno": 1, "category": 1,
+                "is_insurance_bill": 1, "customer_type": 1, "payment_method": 1, "insurance_company": 1, "_id": 0
             }
             dbills = list(hms_db['hospital_dischargebilling'].find(q, proj_dbill).sort("bill_date", -1).limit(limit_count))
             if not dbills:
-                dbills = list(hms_db['hospital_dischargebilling'].find({}, proj_dbill).sort("bill_date", -1).limit(200))
+                dbills = list(hms_db['hospital_dischargebilling'].find(base_status_q, proj_dbill).sort("bill_date", -1).limit(200))
 
             # Also include credit & oncology daycare bills from hospital_investbilling
             q_inv = {
@@ -307,7 +320,7 @@ def build_specialized_insurance_report(request, report_key):
             proj_inv = {
                 "uhid": 1, "ipNumber": 1, "firstName": 1, "lastName": 1, "outlet_code": 1,
                 "investBillDate": 1, "created_date": 1, "total": 1, "finalPrice": 1,
-                "paymentStatus": 1, "payment_status": 1, "investBillNo": 1, "_id": 0
+                "paymentStatus": 1, "payment_status": 1, "status": 1, "is_cancelled": 1, "investBillNo": 1, "_id": 0
             }
             if dt_start and dt_end:
                 q_inv_date = {
@@ -344,6 +357,22 @@ def build_specialized_insurance_report(request, report_key):
                 clm = b_claims.get(ipn, {})
                 mem = b_mems.get(uh, {})
 
+                # Exclude explicit cash/general bills even if patient master has an insurance company
+                def _nonempty(v):
+                    s = str(v or '').strip()
+                    return s if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip') else ''
+
+                is_explicit_cash = (
+                    b.get('is_insurance_bill') is False
+                    and not _nonempty(b.get('insurance_bill_number') or b.get('sh_bill_number') or b.get('sh_bill_no') or b.get('company_name') or b.get('insurance_company'))
+                    and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                    and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                    and not clm
+                    and not _nonempty(adm.get('insurance_company') or adm.get('company_name') or adm.get('company_code'))
+                )
+                if is_explicit_cash:
+                    continue
+
                 pname = f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip() or b.get('patient_name') or adm.get('patientName') or f"Patient {uh}"
                 cname = resolve_company(b.get('company_name'), b.get('company_code'), adm, pat, clm)
                 ccode = name_to_code_map.get(cname.upper()) or str(b.get('company_code') or adm.get('company_code') or pat.get('company_code') or cname)
@@ -356,13 +385,17 @@ def build_specialized_insurance_report(request, report_key):
                 adv_amt = clean_num(b.get('advance_amount'))
                 net_amt = clean_num(b.get('net_amount')) or max(0.0, b_amt - adv_amt)
 
-                is_billed = (b.get('status') == 'Billed')
+                is_cancelled = bool(b.get('is_cancelled')) or str(b.get('status') or '').strip().lower() == 'cancelled'
+                is_billed = (b.get('status') == 'Billed') and not is_cancelled
                 settled = clean_num(b.get('paid_amount') or b.get('settled_amount') or clm.get('approved_amount', 0))
-                if is_billed and settled == 0 and not b.get('is_cancelled'):
+                if is_billed and settled == 0:
                     settled = net_amt
 
                 disallowed = clean_num(b.get('disallowed_amount') or clm.get('disallowed_amount', 0))
-                due_amt = clean_num(b.get('due_amount')) or max(0.0, net_amt - settled)
+                due_amt = 0.0 if is_cancelled else (clean_num(b.get('due_amount')) or max(0.0, net_amt - settled))
+
+                raw_bno = str(b.get('bill_no') or b.get('bill_number') or b.get('bill_id') or b.get('old_billno') or '').strip()
+                resolved_bill_no = str(b.get('insurance_bill_number') or b.get('sh_bill_number') or b.get('sh_bill_no') or raw_bno or '').strip()
 
                 card_no = str(b.get('id_card_number') or clm.get('policy_no') or mem.get('card_no') or '')
                 service_no = str(mem.get('service_number') or b.get('service_number') or '')
@@ -387,15 +420,16 @@ def build_specialized_insurance_report(request, report_key):
                     "paid_by_patient": round(adv_amt, 2),
                     "settlement_duration": "",
                     "ip_number": ipn,
-                    "bill_id": str(b.get('insurance_bill_number') or b.get('bill_no') or ''),
-                    "raw_bill_no": str(b.get('bill_no') or ''),
+                    "bill_id": resolved_bill_no,
+                    "raw_bill_no": raw_bno,
                     "insurance_bill_number": str(b.get('insurance_bill_number') or ''),
-                    "sh_bill_no": str(b.get('insurance_bill_number') or b.get('bill_no') or ''),
+                    "sh_bill_no": resolved_bill_no,
                     "place": place,
                     "admitting_date": adm_date_str,
                     "discharge_date": b_date_str,
                     "advance": round(adv_amt, 2),
-                    "status": str(b.get('status') or 'BILLED').upper(),
+                    "status": "CANCELLED" if is_cancelled else ("ESTIMATE / UNBILLED" if str(b.get('status') or '').strip().lower() == 'estimate' else str(b.get('status') or 'BILLED').upper()),
+                    "is_cancelled": is_cancelled,
                     "old_billno": str(b.get('old_billno') or ''),
                     "company_name": cname,
                     "company_code": ccode,
@@ -411,6 +445,22 @@ def build_specialized_insurance_report(request, report_key):
                 clm = b_claims.get(ipn, {})
                 mem = b_mems.get(uh, {})
 
+                # Exclude explicit cash/general bills even if patient master has an insurance company
+                def _nonempty(v):
+                    s = str(v or '').strip()
+                    return s if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip') else ''
+
+                is_explicit_cash = (
+                    b.get('is_insurance_bill') is False
+                    and not _nonempty(b.get('insurance_bill_number') or b.get('sh_bill_number') or b.get('sh_bill_no') or b.get('company_name') or b.get('insurance_company'))
+                    and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                    and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                    and not clm
+                    and not _nonempty(adm.get('insurance_company') or adm.get('company_name') or adm.get('company_code'))
+                )
+                if is_explicit_cash:
+                    continue
+
                 pname = f"{ib.get('firstName', '')} {ib.get('lastName', '')}".strip() or f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip() or f"Patient {uh}"
                 cname = resolve_company(None, None, adm, pat, clm)
                 if cname in ['INSURANCE / CORPORATE', 'PRIVATE / CASH']:
@@ -423,8 +473,9 @@ def build_specialized_insurance_report(request, report_key):
 
                 b_amt = clean_num(ib.get('total') or ib.get('finalPrice'))
                 p_status = str(ib.get('paymentStatus') or ib.get('payment_status') or 'Pending').upper()
-                settled = b_amt if p_status in ['PAID', 'COMPLETED', 'SETTLED'] else 0.0
-                due_amt = max(0.0, b_amt - settled)
+                is_inv_cancelled = bool(ib.get('is_cancelled')) or str(ib.get('status') or '').strip().lower() == 'cancelled' or p_status == 'CANCELLED'
+                settled = 0.0 if is_inv_cancelled else (b_amt if p_status in ['PAID', 'COMPLETED', 'SETTLED'] else 0.0)
+                due_amt = 0.0 if is_inv_cancelled else max(0.0, b_amt - settled)
 
                 b_no_raw = str(ib.get('investBillNo') or '')
                 formatted_bno = f"SCI {b_no_raw}" if (ib.get('outlet_code') == 'OLET004' and not b_no_raw.startswith('SCI')) else b_no_raw
@@ -453,7 +504,8 @@ def build_specialized_insurance_report(request, report_key):
                     "admitting_date": adm_date_str,
                     "discharge_date": b_date_str,
                     "advance": 0.0,
-                    "status": "SETTLED" if settled >= b_amt else "BILLED",
+                    "status": "CANCELLED" if is_inv_cancelled else ("SETTLED" if settled >= b_amt else "BILLED"),
+                    "is_cancelled": is_inv_cancelled,
                     "old_billno": "",
                     "company_name": cname,
                     "company_code": ccode,
@@ -720,7 +772,8 @@ def build_specialized_insurance_report(request, report_key):
                 {"key": "sh_bill_no", "label": "Sh Bill Number"},
                 {"key": "admitting_date", "label": "Admitting Date"},
                 {"key": "discharge_date", "label": "Discharge Date"},
-                {"key": "advance", "label": "Advance", "align": "right"}
+                {"key": "advance", "label": "Advance", "align": "right"},
+                {"key": "status", "label": "Status"}
             ]
 
             all_pool = build_live_discharge_pool()
@@ -729,7 +782,7 @@ def build_specialized_insurance_report(request, report_key):
             tot_bill = tot_advance = tot_due = 0.0
             sno = 1
             for row in all_pool:
-                if row.get('due_amount', 0) <= 0:
+                if row.get('due_amount', 0) <= 0 and not row.get('is_cancelled') and row.get('status') != 'CANCELLED':
                     continue
                 if not row_matches_filters(row, dt_start, dt_end, company_filter, search_query, company_map):
                     continue
@@ -1286,40 +1339,103 @@ def build_specialized_insurance_report(request, report_key):
             ]
 
             all_pool = build_live_discharge_pool()
-            all_pool.sort(key=lambda x: str(x.get('bill_id', '')))
+            import re
+            prefixed_groups = {}
+            other_bills = []
+            for b in all_pool:
+                bno = str(b.get('bill_id') or '').strip()
+                m = re.match(r"^([A-Za-z0-9]+-)(\d+)$", bno)
+                if m:
+                    pref, num_str = m.group(1), m.group(2)
+                    prefixed_groups.setdefault(pref, {"width": len(num_str), "items": {}})
+                    prefixed_groups[pref]["items"][int(num_str)] = b
+                else:
+                    other_bills.append(b)
+
+            # Check DB for any Estimate/out-of-range docs matching missing sequence numbers
+            missing_bnos_to_check = []
+            for pref, info in prefixed_groups.items():
+                nums = sorted(info["items"].keys())
+                if len(nums) > 1:
+                    for n in range(nums[0], nums[-1] + 1):
+                        if n not in info["items"]:
+                            missing_bnos_to_check.append(f"{pref}{str(n).zfill(info['width'])}")
+
+            db_missing_info = {}
+            if missing_bnos_to_check:
+                for md in hms_db['hospital_dischargebilling'].find(
+                    {"$or": [{"insurance_bill_number": {"$in": missing_bnos_to_check}}, {"bill_no": {"$in": missing_bnos_to_check}}]},
+                    {"insurance_bill_number": 1, "bill_no": 1, "status": 1, "bill_date": 1, "company_name": 1, "uhid": 1, "ip_number": 1, "patient_name": 1, "total_amount": 1, "is_cancelled": 1, "_id": 0}
+                ):
+                    key_bno = str(md.get('insurance_bill_number') or md.get('bill_no') or '').strip()
+                    if key_bno:
+                        db_missing_info[key_bno] = md
 
             sno = 1
             tot_amt = 0.0
-            prev_num = None
             gap_count = 0
             cancelled_count = 0
 
-            for b in all_pool:
+            for pref in sorted(prefixed_groups.keys()):
+                info = prefixed_groups[pref]
+                nums = sorted(info["items"].keys())
+                width = info["width"]
+                for n in range(nums[0], nums[-1] + 1):
+                    full_bno = f"{pref}{str(n).zfill(width)}"
+                    if n in info["items"]:
+                        b = info["items"][n]
+                        b_amt = b.get('bill_amount', 0.0)
+                        is_canc = bool(b.get('is_cancelled')) or (b.get('status') == 'CANCELLED')
+                        audit_status = "CANCELLED BILL" if is_canc else "VALID SEQUENCE"
+                        if is_canc:
+                            cancelled_count += 1
+                        row = {
+                            "sno": sno,
+                            "bill_date": b.get('bill_date'),
+                            "bill_no": full_bno,
+                            "ip_number": b.get('ip_number'),
+                            "uhid": b.get('uhid'),
+                            "patient_name": b.get('patient_name'),
+                            "company_name": b.get('company_name'),
+                            "company_code": b.get('company_code', ''),
+                            "bill_amount": round(b_amt, 2),
+                            "audit_status": audit_status,
+                            "is_cancelled": "YES" if is_canc else "NO",
+                            "remarks": "-"
+                        }
+                    else:
+                        md = db_missing_info.get(full_bno)
+                        md_status = str(md.get('status') or '').strip() if md else ''
+                        remark = f"Status: {md_status} (Not Billed)" if md else "Missing from DB"
+                        gap_count += 1
+                        b_amt = clean_num(md.get('total_amount')) if md else 0.0
+                        row = {
+                            "sno": sno,
+                            "bill_date": format_dt(md.get('bill_date')) if md else "-",
+                            "bill_no": full_bno,
+                            "ip_number": (md.get('ip_number') or "-") if md else "-",
+                            "uhid": (md.get('uhid') or "-") if md else "-",
+                            "patient_name": (md.get('patient_name') or "-") if md else "-",
+                            "company_name": (md.get('company_name') or pref.rstrip('-')) if md else pref.rstrip('-'),
+                            "company_code": "",
+                            "bill_amount": round(b_amt, 2),
+                            "audit_status": "MISSING SEQUENCE",
+                            "is_cancelled": "NO",
+                            "remarks": remark
+                        }
+
+                    if not row_matches_filters(row, dt_start, dt_end, company_filter, search_query, company_map):
+                        continue
+                    tot_amt += row["bill_amount"]
+                    records.append(row)
+                    sno += 1
+
+            for b in sorted(other_bills, key=lambda x: str(x.get('bill_id', ''))):
                 bno = str(b.get('bill_id', ''))
                 b_amt = b.get('bill_amount', 0.0)
-                is_canc = (b.get('status') == 'CANCELLED')
-
-                audit_status = "VALID SEQUENCE"
-                curr_int = None
-                try:
-                    digits = ''.join(c for c in bno if c.isdigit())
-                    if digits:
-                        curr_int = int(digits)
-                except Exception:
-                    pass
-
+                is_canc = bool(b.get('is_cancelled')) or (b.get('status') == 'CANCELLED')
                 if is_canc:
-                    audit_status = "CANCELLED BILL"
                     cancelled_count += 1
-                elif curr_int is not None and prev_num is not None:
-                    diff = curr_int - prev_num
-                    if diff > 1:
-                        audit_status = f"GAP DETECTED (+{diff - 1})"
-                        gap_count += 1
-
-                if curr_int is not None:
-                    prev_num = curr_int
-
                 row = {
                     "sno": sno,
                     "bill_date": b.get('bill_date'),
@@ -1330,14 +1446,12 @@ def build_specialized_insurance_report(request, report_key):
                     "company_name": b.get('company_name'),
                     "company_code": b.get('company_code', ''),
                     "bill_amount": round(b_amt, 2),
-                    "audit_status": audit_status,
+                    "audit_status": "CANCELLED BILL" if is_canc else "VALID SEQUENCE",
                     "is_cancelled": "YES" if is_canc else "NO",
                     "remarks": "-"
                 }
-
                 if not row_matches_filters(row, dt_start, dt_end, company_filter, search_query, company_map):
                     continue
-
                 tot_amt += b_amt
                 records.append(row)
                 sno += 1
@@ -1376,10 +1490,11 @@ def build_specialized_insurance_report(request, report_key):
                 if cname not in comp_stats:
                     comp_stats[cname] = {"count": 0, "gross": 0.0, "adv": 0.0, "net": 0.0, "settled": 0.0, "code": ccode}
 
-                gross = b.get('bill_amount', 0.0)
-                adv = b.get('advance', 0.0)
+                is_canc = bool(b.get('is_cancelled')) or b.get('status') == 'CANCELLED'
+                gross = 0.0 if is_canc else b.get('bill_amount', 0.0)
+                adv = 0.0 if is_canc else b.get('advance', 0.0)
                 net = max(0.0, gross - adv)
-                settled = b.get('settled_amount', 0.0)
+                settled = 0.0 if is_canc else b.get('settled_amount', 0.0)
 
                 comp_stats[cname]["count"] += 1
                 comp_stats[cname]["gross"] += gross
@@ -1420,15 +1535,10 @@ def build_specialized_insurance_report(request, report_key):
                             matched = False
                         elif cf_up in ('100003', '100059') and 'ECHS' in c_name_up:
                             matched = False
-                    elif cf_up in c_name_up or c_name_up in cf_up:
+                    elif c_name_up == cf_up:
                         matched = True
-                    elif mapped_up and (mapped_up in c_name_up or c_name_up in mapped_up):
+                    elif mapped_up and c_name_up == mapped_up:
                         matched = True
-                    else:
-                        for abbr in ['ECHS', 'RAILWAY', 'CGHS', 'ESI', 'TPA', 'STAR', 'BAJAJ', 'ADITYA', 'TNCMCHIS']:
-                            if abbr in cf_up and abbr in c_name_up:
-                                matched = True
-                                break
                     if not matched:
                         continue
 
