@@ -164,10 +164,7 @@ def get_pharmacy_stock(request):
         branch_code   = data.get("auth-branch-code")
         active_outlet = (
             data.get("outlet_code")
-            or request.GET.get("outlet_code")
-            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
-            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
-            or request.META.get("HTTP_OUTLET_CODE")
+            
         )
         if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
             outlet_code = str(active_outlet).strip()
@@ -7468,13 +7465,15 @@ def pharmacy_view_bills(request):
     to_dt   = None
     if from_date_str:
         try:
-            from_dt = datetime.strptime(from_date_str.strip(), "%Y-%m-%d")
+            f_local = datetime.strptime(from_date_str.strip(), "%Y-%m-%d").replace(hour=0, minute=0, second=0, microsecond=0)
+            from_dt = _KOLKATA_TZ.localize(f_local).astimezone(pytz.utc).replace(tzinfo=None)
         except Exception:
             pass
 
     if to_date_str:
         try:
-            to_dt = datetime.strptime(to_date_str.strip(), "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999)
+            t_local = datetime.strptime(to_date_str.strip(), "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999)
+            to_dt = _KOLKATA_TZ.localize(t_local).astimezone(pytz.utc).replace(tzinfo=None)
         except Exception:
             pass
 
@@ -7513,30 +7512,34 @@ def pharmacy_view_bills(request):
             pass
 
     if from_dt and to_dt:
+        from_iso_utc = from_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        to_iso_utc   = to_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
         and_conditions.append({
             "$or": [
                 {"bill_date": {"$gte": from_dt, "$lte": to_dt}},
-                {"bill_date": {"$gte": from_date_str.strip(), "$lte": to_date_str.strip() + "T23:59:59.999999"}},
-                {"created_date": {"$gte": from_dt, "$lte": to_dt}},
-                {"created_date": {"$gte": from_date_str.strip(), "$lte": to_date_str.strip() + "T23:59:59.999999"}},
+                {"bill_date": {"$gte": from_iso_utc, "$lte": to_iso_utc}},
+                {"bill_date": {"$in": [None, ""]}, "created_date": {"$gte": from_dt, "$lte": to_dt}},
+                {"bill_date": {"$exists": False}, "created_date": {"$gte": from_dt, "$lte": to_dt}},
             ]
         })
     elif from_dt:
+        from_iso_utc = from_dt.strftime("%Y-%m-%dT%H:%M:%S")
         and_conditions.append({
             "$or": [
                 {"bill_date": {"$gte": from_dt}},
-                {"bill_date": {"$gte": from_date_str.strip()}},
-                {"created_date": {"$gte": from_dt}},
-                {"created_date": {"$gte": from_date_str.strip()}},
+                {"bill_date": {"$gte": from_iso_utc}},
+                {"bill_date": {"$in": [None, ""]}, "created_date": {"$gte": from_dt}},
+                {"bill_date": {"$exists": False}, "created_date": {"$gte": from_dt}},
             ]
         })
     elif to_dt:
+        to_iso_utc = to_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
         and_conditions.append({
             "$or": [
                 {"bill_date": {"$lte": to_dt}},
-                {"bill_date": {"$lte": to_date_str.strip() + "T23:59:59.999999"}},
-                {"created_date": {"$lte": to_dt}},
-                {"created_date": {"$lte": to_date_str.strip() + "T23:59:59.999999"}},
+                {"bill_date": {"$lte": to_iso_utc}},
+                {"bill_date": {"$in": [None, ""]}, "created_date": {"$lte": to_dt}},
+                {"bill_date": {"$exists": False}, "created_date": {"$lte": to_dt}},
             ]
         })
 
@@ -8606,22 +8609,9 @@ def _get_ist_date_str(val):
 
 def _extract_best_bill_dt(doc):
     """
-    Pick the most specific timestamp available in the bill doc.
-    Prefers a datetime with non-zero time component over date-only strings.
+    Always use bill_date (falling back to created_date only if bill_date is missing).
     """
-    cd = doc.get("created_date")
-    bd = doc.get("bill_date")
-    if isinstance(bd, datetime) and (bd.hour != 0 or bd.minute != 0 or bd.second != 0):
-        return bd
-    if isinstance(cd, datetime):
-        return cd
-    if isinstance(bd, datetime):
-        return bd
-    if isinstance(bd, str) and ("T" in bd or ":" in bd):
-        return bd
-    if isinstance(cd, str) and ("T" in cd or ":" in cd):
-        return cd
-    return bd or cd
+    return doc.get("bill_date") or doc.get("created_date")
 
 @api_view(["POST", "GET"])
 @permission_classes([HasRoleAndDataPermission])
@@ -8640,44 +8630,31 @@ def PharmacyBillanalysis(request):
     """
     try:
         data = request.data
-        hospital_code = data.get("auth-hospital-code") 
+        hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        active_outlet = (
-            data.get("outlet_code")
-            or request.GET.get("outlet_code")
-            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
-            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
-            or request.META.get("HTTP_OUTLET_CODE")
-        )
-        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
-            outlet_code = str(active_outlet).strip()
-        else:
-            outlet_code = data.get("auth-outlet-code")
-        raw_outlet    = outlet_code
+        outlet_code   = data.get("auth-outlet-code")
+        print(f"[PharmacyBillanalysis] raw auth-outlet-code={outlet_code!r}")
 
-        if isinstance(raw_outlet, (list, tuple)):
-            if len(raw_outlet) == 1:
-                outlet_code = raw_outlet[0]
-            elif raw_outlet:
-                outlet_code = {"$in": list(raw_outlet)}
-            else:
-                outlet_code = None
-        elif isinstance(raw_outlet, str) and raw_outlet.strip().startswith("[") and raw_outlet.strip().endswith("]"):
+        if isinstance(outlet_code, (list, tuple)):
+            outlet_code = outlet_code[0] if outlet_code else None
+        elif isinstance(outlet_code, str) and outlet_code.strip().startswith("[") and outlet_code.strip().endswith("]"):
             try:
-                parsed_list = ast.literal_eval(raw_outlet.strip())
-                if isinstance(parsed_list, (list, tuple)):
-                    if len(parsed_list) == 1:
-                        outlet_code = parsed_list[0]
-                    elif parsed_list:
-                        outlet_code = {"$in": list(parsed_list)}
-                    else:
-                        outlet_code = None
-                else:
-                    outlet_code = raw_outlet
+                parsed_list = ast.literal_eval(outlet_code.strip())
+                outlet_code = parsed_list[0] if isinstance(parsed_list, (list, tuple)) and parsed_list else None
             except Exception:
-                outlet_code = raw_outlet
-        else:
-            outlet_code = raw_outlet
+                pass
+        if outlet_code is not None:
+            outlet_code = str(outlet_code).strip()
+            if outlet_code.lower() in ("", "null", "undefined", "none", "all"):
+                outlet_code = None
+
+        if not hospital_code or not branch_code or not outlet_code:
+            return Response(
+                {"success": False, "message": "Missing hospital_code, branch_code, or outlet_code"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        print(f"[PharmacyBillanalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
 
         from_date_str = str(data.get("from_date") or "").strip()
         to_date_str   = str(data.get("to_date") or "").strip()
@@ -8711,62 +8688,86 @@ def PharmacyBillanalysis(request):
 
         if from_date_str.lower() != "all":
             try:
-                from_dt_local = datetime.strptime(from_date_str, "%Y-%m-%d").replace(hour=0, minute=0, second=0)
-                from_dt_utc = _KOLKATA_TZ.localize(from_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
-                from_dt = min(from_dt_utc, from_dt_local)
+                from_dt_local = datetime.strptime(from_date_str, "%Y-%m-%d").replace(hour=0, minute=0, second=0, microsecond=0)
+                from_dt = _KOLKATA_TZ.localize(from_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
             except Exception:
                 pass
 
         if to_date_str.lower() != "all":
             try:
                 to_dt_local = datetime.strptime(to_date_str, "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999)
-                to_dt_utc = _KOLKATA_TZ.localize(to_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
-                to_dt = max(to_dt_utc, to_dt_local)
+                to_dt = _KOLKATA_TZ.localize(to_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
             except Exception:
                 pass
 
-        # Build Base Query (Strictly only Billed/Paid/Cancelled bills with a valid bill_no; Estimates excluded)
-        query = {
-            "hospital_code": hospital_code,
-            "branch_code": branch_code,
-            "billing_status": {"$in": ["Billed", "Paid", "Cancelled", "billed", "paid", "cancelled"]},
-            "billing_mode": {"$nin": ["ESTIMATE", "estimate"]},
-            "bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]},
+        # Build Base Query (match pharmacy_view_bills statuses + Cancelled bills, excluding Estimates)
+        status_or_cond = {
+            "$or": [
+                {"billing_status": {"$in": [
+                    "Billed", "billed", "Paid", "paid", "Completed", "completed",
+                    "deleted", "partially billed", "Partially Billed", "Cancelled", "cancelled"
+                ]}},
+                {
+                    "billing_status": {"$in": ["Processing", "processing"]},
+                    "bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]},
+                    "medicine_particulars": {"$elemMatch": {"dispatched_qty": {"$gt": 0}}},
+                },
+            ]
         }
-        if outlet_code:
-            query["outlet_code"] = outlet_code
+        and_conds = [
+            {"hospital_code": hospital_code},
+            {"branch_code": branch_code},
+            {"outlet_code": outlet_code},
+            status_or_cond,
+            {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+        ]
 
         if from_dt and to_dt:
-            query["$or"] = [
-                {"bill_date": {"$gte": from_dt, "$lte": to_dt}},
-                {"created_date": {"$gte": from_dt, "$lte": to_dt}},
-            ]
+            from_iso_utc = from_dt.strftime("%Y-%m-%dT%H:%M:%S")
+            to_iso_utc   = to_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
+            and_conds.append({
+                "$or": [
+                    {"bill_date": {"$gte": from_dt, "$lte": to_dt}},
+                    {"bill_date": {"$gte": from_iso_utc, "$lte": to_iso_utc}},
+                    {"bill_date": {"$in": [None, ""]}, "created_date": {"$gte": from_dt, "$lte": to_dt}},
+                    {"bill_date": {"$exists": False}, "created_date": {"$gte": from_dt, "$lte": to_dt}},
+                ]
+            })
         elif from_dt:
-            query["$or"] = [
-                {"bill_date": {"$gte": from_dt}},
-                {"created_date": {"$gte": from_dt}},
-            ]
+            from_iso_utc = from_dt.strftime("%Y-%m-%dT%H:%M:%S")
+            and_conds.append({
+                "$or": [
+                    {"bill_date": {"$gte": from_dt}},
+                    {"bill_date": {"$gte": from_iso_utc}},
+                    {"bill_date": {"$in": [None, ""]}, "created_date": {"$gte": from_dt}},
+                    {"bill_date": {"$exists": False}, "created_date": {"$gte": from_dt}},
+                ]
+            })
 
-        # Fetch Bills (sorted by created_date desc)
-        raw_bills = list(pb_col.find(query).sort("created_date", -1).limit(2500))
+        query = {"$and": and_conds}
+
+        # Fetch Bills (sorted by bill_date desc, created_date desc — matching pharmacy_view_bills)
+        raw_bills = list(pb_col.find(query).sort([("bill_date", -1), ("created_date", -1)]).limit(2500))
 
         # Fallback: if 0 bills found with date filter, but search_value is present, search across all dates
         if len(raw_bills) == 0 and search_value:
             search_query = {
-                "hospital_code": hospital_code,
-                "branch_code": branch_code,
-                "billing_status": {"$in": ["Billed", "Paid", "Cancelled", "billed", "paid", "cancelled"]},
-                "billing_mode": {"$nin": ["ESTIMATE", "estimate"]},
-                "bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]},
+                "$and": [
+                    {"hospital_code": hospital_code},
+                    {"branch_code": branch_code},
+                    {"outlet_code": outlet_code},
+                    status_or_cond,
+                    {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                    {
+                        "$or": [
+                            {"bill_no": {"$regex": re.escape(search_value), "$options": "i"}},
+                            {"uhid": {"$regex": re.escape(search_value), "$options": "i"}},
+                            {"inpatient_number": {"$regex": re.escape(search_value), "$options": "i"}},
+                        ]
+                    },
+                ]
             }
-            if outlet_code:
-                search_query["outlet_code"] = outlet_code
-            search_query["$or"] = [
-                {"bill_no": {"$regex": re.escape(search_value), "$options": "i"}},
-                {"uhid": {"$regex": re.escape(search_value), "$options": "i"}},
-                {"inpatient_number": {"$regex": re.escape(search_value), "$options": "i"}},
-            ]
-            raw_bills = list(pb_col.find(search_query).sort("created_date", -1).limit(1000))
+            raw_bills = list(pb_col.find(search_query).sort([("bill_date", -1), ("created_date", -1)]).limit(1000))
 
         # Collect distinct identifiers for batch lookup
         uhids = list({b.get("uhid") for b in raw_bills if b.get("uhid")})
@@ -8897,27 +8898,38 @@ def PharmacyBillanalysis(request):
                         "items": wr.get("medicine_particulars") or [],
                     })
 
+        # Helper for float conversion (handles Decimal128, Decimal, int, float, str)
+        def _cc_to_num(val):
+            if val is None:
+                return 0.0
+            from bson.decimal128 import Decimal128
+            if isinstance(val, Decimal128):
+                return float(val.to_decimal())
+            try:
+                return float(val)
+            except Exception:
+                return 0.0
+
         # 5. Batch fetch Cash Counter Collections (Pharmacy collections only)
         cash_map = {}
         if bill_nos:
             for cc in cc_col.find({
-                "bill_no": {"$in": bill_nos},
-                "billing_category": {"$in": ["OPPharmacyBills", "Pharmacy"]}
+                "$or": [
+                    {"bill_no": {"$in": bill_nos}},
+                    {"bill_number": {"$in": bill_nos}},
+                ],
+                "billing_category": {"$regex": "pharmacy", "$options": "i"},
             }):
-                b_no = cc.get("bill_no")
-                if b_no:
-                    if b_no not in cash_map:
-                        cash_map[b_no] = []
-                    c_amt = 0.0
-                    try:
-                        c_amt = float(cc.get("collected_amount", 0) or 0)
-                    except Exception:
-                        pass
-                    cash_map[b_no].append({
-                        "bill_number": cc.get("bill_number"),
-                        "collected_amount": c_amt,
-                        "counter_code": cc.get("counter_code"),
-                        "shift_no": cc.get("shift_no"),
+                b_no_key = str(cc.get("bill_no") or cc.get("bill_number") or "").strip()
+                if b_no_key:
+                    if b_no_key not in cash_map:
+                        cash_map[b_no_key] = []
+                    c_amt = _cc_to_num(cc.get("collected_amount", 0))
+                    cash_map[b_no_key].append({
+                        "bill_number": cc.get("bill_number") or cc.get("bill_no") or b_no_key,
+                        "collected_amount": round(c_amt, 2),
+                        "counter_code": cc.get("counter_code") or "—",
+                        "shift_no": cc.get("shift_no") or "—",
                         "created_date": _format_ist_datetime(cc.get("created_date")),
                     })
 
@@ -8985,10 +8997,8 @@ def PharmacyBillanalysis(request):
             # Strictly exclude Estimates: only billed, paid, or cancelled bills with a real bill number must display
             if (
                 b_status_raw in ["estimate", "estimated"]
-                or b_mode_raw == "estimate"
                 or not b_no_raw
                 or b_no_str in ["", "—", "none", "null"]
-                or (b.get("estimate_no") and (not b_no_raw or b_no_str in ["", "—", "none", "null"]))
             ):
                 continue
 
@@ -9061,10 +9071,77 @@ def PharmacyBillanalysis(request):
             # Cash collection details
             cash_list = cash_map.get(b_no, [])
 
-            # Monetary amounts
+            # Serialized medicine items (matching pharmacy_view_bills exclusions & pricing)
+            serialized_meds = []
+            for m in med_list:
+                if isinstance(m, dict):
+                    if m.get("is_deleted") is True or m.get("deleted_is") is True or m.get("is_active") is False:
+                        continue
+                    if m.get("is_out_of_stock") is True or m.get("save_later") is True or m.get("is_save_later") is True:
+                        continue
+                    b_qty_chk = m.get("billed_qty")
+                    d_qty_chk = m.get("dispatched_qty")
+                    if b_qty_chk is not None and to_num(b_qty_chk) <= 0:
+                        continue
+                    if b_qty_chk is None and d_qty_chk is not None and to_num(d_qty_chk) <= 0:
+                        continue
+                    del_qty = sum(
+                        float(h.get("qty_deleted") or h.get("qty") or 0)
+                        for h in (m.get("edit_history") or [])
+                        if isinstance(h, dict) and h.get("action") == "medicine_deleted"
+                    )
+                    orig_qty = float(m.get("qty") or m.get("quantity") or 0)
+                    if del_qty >= orig_qty and orig_qty > 0:
+                        continue
+
+                    m_id = m.get("item_id")
+                    m_name = (m.get("item_name") or m.get("medicine_name") or m.get("name") or "").strip()
+                    if not m_name and m_id is not None:
+                        try:
+                            m_name = item_names_map.get(int(m_id)) or item_names_map.get(str(m_id))
+                        except Exception:
+                            m_name = item_names_map.get(str(m_id))
+
+                    db_mrp = to_num(m.get("mrp", 0))
+                    db_price = to_num(m.get("price", 0))
+                    unit_price = db_mrp if db_mrp > 0 else db_price
+                    qty_val = to_num(m.get("qty") or m.get("quantity") or 0)
+                    calc_val = to_num(m.get("calculated_price", 0))
+                    if calc_val == 0.0 and unit_price > 0 and qty_val > 0:
+                        calc_val = round(unit_price * qty_val, 2)
+                    item_disc_amt = to_num(m.get("discount_amount", 0))
+                    item_total = to_num(m.get("total", 0)) or calc_val
+
+                    serialized_meds.append({
+                        "item_id": m_id,
+                        "item_name": m_name or "—",
+                        "batch_number": m.get("batch_number", "—"),
+                        "qty": qty_val,
+                        "mrp": unit_price,
+                        "price": unit_price,
+                        "calculated_price": calc_val,
+                        "discount_amount": item_disc_amt,
+                        "total": item_total,
+                        "CGST_Percentage": to_num(m.get("CGST_Percentage", 0)),
+                        "SGST_Percentage": to_num(m.get("SGST_Percentage", 0)),
+                        "CGST_Amt": to_num(m.get("CGST_Amt", 0)),
+                        "SGST_Amt": to_num(m.get("SGST_Amt", 0)),
+                        "edit_history": m.get("edit_history") or [],
+                    })
+
+            # Monetary amounts (matching pharmacy_view_bills fallback & item/overall discounts)
+            items_total = sum(m["calculated_price"] for m in serialized_meds)
             gross = to_num(b.get("total_amount", 0))
-            discount = to_num(b.get("overall_discount_amount", 0))
+            if gross == 0.0 and items_total > 0:
+                gross = round(items_total, 2)
+            discount = (
+                to_num(b.get("overall_discount_amount", 0))
+                or to_num(b.get("discount_amount", 0))
+                or to_num(b.get("total_item_discount", 0))
+            )
             net = to_num(b.get("net_amount", 0))
+            if net == 0.0 and items_total > 0:
+                net = round(items_total, 2)
 
             # Status determination based strictly on payment_mode:
             # - payment_mode: "Cash" -> "Cash Bills"
@@ -9101,7 +9178,7 @@ def PharmacyBillanalysis(request):
                 elif sf == "ip return" and not has_ip_return:
                     continue
 
-            # Extract best timestamp and filter strictly by IST date
+            # Always use bill_date (converted from UTC to IST); fall back to created_date only if bill_date is missing
             b_date = _extract_best_bill_dt(b)
             if from_date_str.lower() != "all" or to_date_str.lower() != "all":
                 b_ist_date = _get_ist_date_str(b_date)
@@ -9114,45 +9191,13 @@ def PharmacyBillanalysis(request):
             # Format Date & Time in IST (Asia/Kolkata): "DD/MM/YYYY hh:mm:ss AM/PM"
             date_time_str = _format_ist_datetime(b_date)
 
-            # Accumulate totals
+            # Accumulate totals (moved after serialized_meds & monetary amounts above)
             tot_gross += gross
             tot_discount += discount
             tot_net += net
             tot_advance += adv_amt
             tot_ip_return += ip_ret_amt
             tot_sales_return += sales_ret_amt
-
-            # Serialized medicine items (exclude deleted medicines)
-            serialized_meds = []
-            for m in med_list:
-                if isinstance(m, dict):
-                    if m.get("is_deleted") is True or m.get("deleted_is") is True or m.get("is_active") is False:
-                        continue
-                    del_qty = sum(
-                        float(h.get("qty_deleted") or h.get("qty") or 0)
-                        for h in (m.get("edit_history") or [])
-                        if isinstance(h, dict) and h.get("action") == "medicine_deleted"
-                    )
-                    orig_qty = float(m.get("qty") or m.get("quantity") or 0)
-                    if del_qty >= orig_qty and orig_qty > 0:
-                        continue
-
-                    m_id = m.get("item_id")
-                    m_name = m.get("item_name")
-                    if not m_name and m_id is not None:
-                        try:
-                            m_name = item_names_map.get(int(m_id)) or item_names_map.get(str(m_id))
-                        except Exception:
-                            m_name = item_names_map.get(str(m_id))
-                    serialized_meds.append({
-                        "item_id": m_id,
-                        "item_name": m_name or "—",
-                        "batch_number": m.get("batch_number", "—"),
-                        "qty": to_num(m.get("qty") or m.get("quantity") or 0),
-                        "price": to_num(m.get("price", 0)),
-                        "calculated_price": to_num(m.get("calculated_price", 0)),
-                        "edit_history": m.get("edit_history") or [],
-                    })
 
             # Bill record item
             results.append({
@@ -9227,6 +9272,8 @@ def PharmacyBillanalysis(request):
             "total_sales_return": round(tot_sales_return, 2),
             "total_net": round(tot_net, 2),
         }
+
+        print(f"[PharmacyBillanalysis] outlet={outlet_code!r}, from={from_date_str}, to={to_date_str}, raw_bills={len(raw_bills)}, results={len(results)}")
 
         return Response({
             "success": True,
@@ -9324,44 +9371,31 @@ def PharmacyItemPatientAnalysis(request):
     """
     try:
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
-        hospital_code = data.get("auth-hospital-code") 
+        hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        active_outlet = (
-            data.get("outlet_code")
-            or request.GET.get("outlet_code")
-            or (request.headers.get("Outlet-Code") if hasattr(request, "headers") else None)
-            or (request.headers.get("outlet-code") if hasattr(request, "headers") else None)
-            or request.META.get("HTTP_OUTLET_CODE")
-        )
-        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
-            outlet_code = str(active_outlet).strip()
-        else:
-            outlet_code = data.get("auth-outlet-code") 
-        raw_outlet    = outlet_code
+        outlet_code   = data.get("auth-outlet-code")
+        print(f"[PharmacyBillanalysis] raw auth-outlet-code={outlet_code!r}")
 
-        if isinstance(raw_outlet, (list, tuple)):
-            if len(raw_outlet) == 1:
-                outlet_code = raw_outlet[0]
-            elif raw_outlet:
-                outlet_code = {"$in": list(raw_outlet)}
-            else:
-                outlet_code = None
-        elif isinstance(raw_outlet, str) and raw_outlet.strip().startswith("[") and raw_outlet.strip().endswith("]"):
+        if isinstance(outlet_code, (list, tuple)):
+            outlet_code = outlet_code[0] if outlet_code else None
+        elif isinstance(outlet_code, str) and outlet_code.strip().startswith("[") and outlet_code.strip().endswith("]"):
             try:
-                parsed_list = ast.literal_eval(raw_outlet.strip())
-                if isinstance(parsed_list, (list, tuple)):
-                    if len(parsed_list) == 1:
-                        outlet_code = parsed_list[0]
-                    elif parsed_list:
-                        outlet_code = {"$in": list(parsed_list)}
-                    else:
-                        outlet_code = None
-                else:
-                    outlet_code = raw_outlet
+                parsed_list = ast.literal_eval(outlet_code.strip())
+                outlet_code = parsed_list[0] if isinstance(parsed_list, (list, tuple)) and parsed_list else None
             except Exception:
-                outlet_code = raw_outlet
-        else:
-            outlet_code = raw_outlet
+                pass
+        if outlet_code is not None:
+            outlet_code = str(outlet_code).strip()
+            if outlet_code.lower() in ("", "null", "undefined", "none", "all"):
+                outlet_code = None
+
+        if not hospital_code or not branch_code or not outlet_code:
+            return Response(
+                {"success": False, "message": "Missing hospital_code, branch_code, or outlet_code"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        print(f"[PharmacyBillanalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
 
         from_date_str = str(data.get("from_date") or request.GET.get("from_date") or "").strip()
         to_date_str   = str(data.get("to_date") or request.GET.get("to_date") or "").strip()
@@ -9390,17 +9424,15 @@ def PharmacyItemPatientAnalysis(request):
 
         if from_date_str.lower() != "all":
             try:
-                from_dt_local = datetime.strptime(from_date_str, "%Y-%m-%d").replace(hour=0, minute=0, second=0)
-                from_dt_utc = _KOLKATA_TZ.localize(from_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
-                from_dt = min(from_dt_utc, from_dt_local)
+                from_dt_local = datetime.strptime(from_date_str, "%Y-%m-%d").replace(hour=0, minute=0, second=0, microsecond=0)
+                from_dt = _KOLKATA_TZ.localize(from_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
             except Exception:
                 pass
 
         if to_date_str.lower() != "all":
             try:
                 to_dt_local = datetime.strptime(to_date_str, "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999)
-                to_dt_utc = _KOLKATA_TZ.localize(to_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
-                to_dt = max(to_dt_utc, to_dt_local)
+                to_dt = _KOLKATA_TZ.localize(to_dt_local).astimezone(pytz.utc).replace(tzinfo=None)
             except Exception:
                 pass
 
@@ -9419,14 +9451,21 @@ def PharmacyItemPatientAnalysis(request):
             query["outlet_code"] = outlet_code
 
         if from_dt and to_dt:
+            from_iso_utc = from_dt.strftime("%Y-%m-%dT%H:%M:%S")
+            to_iso_utc   = to_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
             query["$or"] = [
                 {"bill_date": {"$gte": from_dt, "$lte": to_dt}},
-                {"created_date": {"$gte": from_dt, "$lte": to_dt}},
+                {"bill_date": {"$gte": from_iso_utc, "$lte": to_iso_utc}},
+                {"bill_date": {"$in": [None, ""]}, "created_date": {"$gte": from_dt, "$lte": to_dt}},
+                {"bill_date": {"$exists": False}, "created_date": {"$gte": from_dt, "$lte": to_dt}},
             ]
         elif from_dt:
+            from_iso_utc = from_dt.strftime("%Y-%m-%dT%H:%M:%S")
             query["$or"] = [
                 {"bill_date": {"$gte": from_dt}},
-                {"created_date": {"$gte": from_dt}},
+                {"bill_date": {"$gte": from_iso_utc}},
+                {"bill_date": {"$in": [None, ""]}, "created_date": {"$gte": from_dt}},
+                {"bill_date": {"$exists": False}, "created_date": {"$gte": from_dt}},
             ]
 
         # 1. Resolve Target Item(s) if search_item or selected_item_id is specified
@@ -9483,33 +9522,8 @@ def PharmacyItemPatientAnalysis(request):
         elif is_specific_search and search_item:
             query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
 
-        # Fetch Bills (sorted by created_date desc)
-        raw_bills = list(pb_col.find(query).sort("created_date", -1).limit(3500))
-
-        # Fallback: if 0 bills found with date filter and outlet_code, but specific search was given,
-        # check if bills exist without outlet_code filter
-        if len(raw_bills) == 0 and is_specific_search and outlet_code:
-            fallback_query = {
-                "is_deleted": {"$ne": True},
-                "billing_status": {"$nin": ["Cancelled", "cancelled", "Deleted", "deleted", "Estimate", "estimate", "ESTIMATE"]},
-                "billing_mode": {"$nin": ["ESTIMATE", "estimate"]},
-                "bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]},
-            }
-            if hospital_code:
-                fallback_query["hospital_code"] = hospital_code
-            if branch_code:
-                fallback_query["branch_code"] = branch_code
-            if from_dt and to_dt:
-                fallback_query["$or"] = [
-                    {"bill_date": {"$gte": from_dt, "$lte": to_dt}},
-                    {"created_date": {"$gte": from_dt, "$lte": to_dt}},
-                ]
-            if target_item_ids:
-                fallback_query["medicine_particulars.item_id"] = {"$in": list(target_item_ids)}
-            elif search_item:
-                fallback_query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
-
-            raw_bills = list(pb_col.find(fallback_query).sort("created_date", -1).limit(3500))
+        # Fetch Bills (sorted by bill_date desc, created_date desc)
+        raw_bills = list(pb_col.find(query).sort([("bill_date", -1), ("created_date", -1)]).limit(3500))
 
         # Helper for float conversion
         def to_num(val):
@@ -9549,7 +9563,7 @@ def PharmacyItemPatientAnalysis(request):
             raw_ip = str(b.get("inpatient_number") or b.get("ipNumber") or "").strip()
             ip_num = "" if (not raw_ip or raw_ip == "—" or raw_ip.lower() == "none" or raw_ip.upper().startswith("OP")) else raw_ip
 
-            # Extract best timestamp and filter strictly by IST date
+            # Always use bill_date (converted from UTC to IST); fall back to created_date only if bill_date is missing
             b_date = _extract_best_bill_dt(b)
             if from_date_str.lower() != "all" or to_date_str.lower() != "all":
                 b_ist_date = _get_ist_date_str(b_date)
