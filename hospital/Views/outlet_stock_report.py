@@ -151,13 +151,18 @@ def outlet_wise_stock_report(request):
                         continue
                     b = str(it.get("batch") or it.get("batch_number") or "").strip()
                     if b and b in active_batches and b not in batch_info:
-                        pc = it.get("purchase_cost") or it.get("purchase_cost_display")
-                        if pc:
-                            pc = _safe_float(pc, 0.0)
-                        else:
+                        pc = _safe_float(it.get("purchase_cost_display"), 0.0)
+                        if pc <= 0:
                             up = _safe_float(it.get("unit_price") or it.get("rate"), 0.0)
-                            tax = _safe_float(it.get("purchase_tax_rate") or it.get("tax_percentage"), 0.0)
-                            pc = round(up * (1 + tax / 100), 4)
+                            if up > 0:
+                                tax = _safe_float(it.get("purchase_tax_rate") or it.get("tax_percentage"), 0.0)
+                                pc = round(up * (1 + tax / 100), 4)
+                            else:
+                                line_pc = _safe_float(it.get("purchase_cost"), 0.0)
+                                line_qty = _safe_float(it.get("total_stock"), 0.0) or (
+                                    _safe_float(it.get("quantity"), 0.0) + _safe_float(it.get("free") or it.get("free_qty"), 0.0)
+                                )
+                                pc = round(line_pc / line_qty, 4) if (line_pc > 0 and line_qty > 0) else line_pc
 
                         sp = _safe_float(it.get("selling_price") or it.get("Selling_Price"), 0.0)
                         mrp = _safe_float(it.get("mrp"), 0.0)
