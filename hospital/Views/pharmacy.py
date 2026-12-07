@@ -10272,14 +10272,22 @@ def convert_ward_to_bill(request):
 
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        active_outlet = (data.get("outlet_code") )
-        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
-            outlet_code = str(active_outlet).strip()
-        else:
-            outlet_code = data.get("auth-outlet-code")
+        outlet_code   = data.get("auth-outlet-code")
         if isinstance(outlet_code, (list, tuple)):
-            outlet_code = outlet_code[0] if len(outlet_code) == 1 else ({"$in": list(outlet_code)} if outlet_code else None)
+            outlet_code = outlet_code[0] if outlet_code else None
+        elif isinstance(outlet_code, str) and outlet_code.strip().startswith("[") and outlet_code.strip().endswith("]"):
+            try:
+                parsed_list = ast.literal_eval(outlet_code.strip())
+                outlet_code = parsed_list[0] if isinstance(parsed_list, (list, tuple)) and parsed_list else None
+            except Exception:
+                pass
+        if outlet_code is not None:
+            outlet_code = str(outlet_code).strip()
+            if outlet_code.lower() in ("", "null", "undefined", "none", "all"):
+                outlet_code = None
         employee_id   = str(data.get("auth-user-id") or "").strip()
+
+        print(f"[convert_ward_to_bill] hospital_code={hospital_code!r}, branch_code={branch_code!r}, outlet_code={outlet_code!r}")
 
         if not hospital_code or not branch_code or not outlet_code:
             return Response(
