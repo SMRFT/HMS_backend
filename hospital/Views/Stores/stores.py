@@ -1738,6 +1738,39 @@ def create_stores_intent(request):
     data['branch_code'] = branch_code
     data['outlet_code'] = outlet_code
 
+    # Auto-approve HOD stage if the creator is an assigned HOD for the indent department
+    try:
+        emp_id_str = str(employee_id or '').strip()
+        dept_raw = str(data.get('department') or '').strip()
+        if emp_id_str and dept_raw:
+            hod_doc = stores_intent_dept_approval_collection.find_one(
+                {"employee_id": emp_id_str, "is_active": {"$ne": False}},
+                {"departments": 1, "_id": 0}
+            )
+            assigned_depts = (hod_doc.get("departments") if hod_doc else None) or []
+            if assigned_depts:
+                dept_tokens = {dept_raw.upper()}
+                dept_doc = department_collection.find_one(
+                    {"$or": [{"department_code": dept_raw}, {"department_name": dept_raw}]},
+                    {"department_code": 1, "department_name": 1, "_id": 0}
+                )
+                if dept_doc:
+                    if dept_doc.get("department_code"):
+                        dept_tokens.add(str(dept_doc["department_code"]).strip().upper())
+                    if dept_doc.get("department_name"):
+                        dept_tokens.add(str(dept_doc["department_name"]).strip().upper())
+
+                assigned_upper = {str(d).strip().upper() for d in assigned_depts if str(d).strip()}
+                if dept_tokens & assigned_upper:
+                    data['is_hod_approved'] = True
+                    data['hod_status'] = 'Approved'
+                    data['hod_approved_by'] = emp_id_str
+                    data['hod_approved_date'] = timezone.now()
+                    if not data.get('hod_remarks'):
+                        data['hod_remarks'] = 'Auto-approved (Raised by HOD)'
+    except Exception as hod_err:
+        print(f"Error checking HOD auto-approval on create_stores_intent: {hod_err}")
+
     serializer = StoresIntentSerializer(data=data)
 
     if serializer.is_valid():
@@ -2957,8 +2990,8 @@ def stores_grn_supplier_report(request):
     all_vendors = [{'vendor_id': str(v.vendor_id), 'name': v.name} for v in vendors_qs if v.vendor_id and v.name]
     all_vendors.sort(key=lambda x: str(x['name']).lower())
 
-    # Fetch GRNs - only approved active GRNs, filter strictly on invoice_date (falling back to date if invoice_date is null)
-    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True])
+    # Fetch GRNs - active GRNs (both Approved and Pending), filter strictly on invoice_date (falling back to date if invoice_date is null)
+    grn_qs = storesGRN.objects.filter(is_active__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
             Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
@@ -3188,7 +3221,7 @@ def stores_grn_date_report(request):
     all_vendors = [{'vendor_id': str(v.vendor_id), 'name': v.name} for v in vendors_qs if v.vendor_id and v.name]
     all_vendors.sort(key=lambda x: str(x['name']).lower())
 
-    grn_qs = storesGRN.objects.filter(is_active__in=[True], is_approved__in=[True])
+    grn_qs = storesGRN.objects.filter(is_active__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
             Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |

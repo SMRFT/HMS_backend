@@ -383,7 +383,8 @@ def get_investigations(request):
         bill_nos = [r['investBillNo'] for r in filtered_records if r.get('investBillNo')]
         report_filter = {
             'investBillNo': {'$in': bill_nos},
-            'is_active': True
+            'billTypeNo':   bill_type_no,
+            'is_active':    True
         }
         if hospital_code:
             report_filter['hospital_code'] = hospital_code
@@ -406,7 +407,7 @@ def get_investigations(request):
 
             raw_item_id        = r.get('item_id')
             normalized_item_id = int(raw_item_id) if raw_item_id is not None else None
-            report_map[(r.get('investBillNo'), normalized_item_id)] = r
+            report_map[(r.get('investBillNo'), r.get('billTypeNo'), normalized_item_id)] = r
 
         # ── 5. Fetch patients ─────────────────────────────────────────────────
         uhid_list = list({r['uhid'] for r in filtered_records if r.get('uhid', '').strip()})
@@ -606,7 +607,7 @@ def get_investigations(request):
                 item_id     = int(raw_item_id) if raw_item_id is not None else None
 
                 item_name = item_name_map.get(item_id) or item.get('itemName', '')
-                report    = report_map.get((invest_bill_no, item_id))
+                report    = report_map.get((invest_bill_no, bill_type_no, item_id))
 
                 row = base.copy()
                 row['item_id']   = item_id
@@ -645,6 +646,20 @@ def get_investigations(request):
     finally:
         client.close()
 # ─── POST: Create scan report (with optional slot_DateTime) ───────────────────
+
+def _build_report_query(invest_bill_no, item_id_int, bill_type_no=None, extra=None):
+    """Build a MongoDB filter for hospital_radiologyreport scoped by bill, item, and optional billTypeNo."""
+    query = {
+        'investBillNo': invest_bill_no,
+        'item_id':      item_id_int,
+        'is_active':    True,
+    }
+    if bill_type_no:
+        query['billTypeNo'] = bill_type_no
+    if extra:
+        query.update(extra)
+    return query
+
 
 @csrf_exempt
 @api_view(['POST'])
@@ -702,20 +717,22 @@ def create_scan_report(request):
 
         impression    = data.get('impression', '')
         item_name     = data.get('itemName', '')
-        bill_type_no  = data.get('billTypeNo', '')
+        bill_type_no  = (data.get('billTypeNo') or '').strip()
 
         # ── Check if a patchable record exists ───────────────────────────────
-        existing_slot = collection.find_one({
-            'investBillNo': invest_bill_no,
-            'item_id':      item_id,
-            'is_active':    True,
-            'is_approved':  {'$ne': True},
-            '$or': [
-                {'has_report': False},
-                {'impression': ''},
-                {'impression': None},
-            ]
-        })
+        existing_slot = collection.find_one(_build_report_query(
+            invest_bill_no,
+            item_id,
+            bill_type_no,
+            extra={
+                'is_approved': {'$ne': True},
+                '$or': [
+                    {'has_report': False},
+                    {'impression': ''},
+                    {'impression': None},
+                ],
+            },
+        ))
 
         if existing_slot:
             set_payload = {
@@ -746,13 +763,15 @@ def create_scan_report(request):
             }, status=200)
 
         # ── Duplicate check: a real report already exists ────────────────────
-        existing_full = collection.find_one({
-            'investBillNo': invest_bill_no,
-            'item_id':      item_id,
-            'is_active':    True,
-            'has_report':   True,
-            'impression':   {'$nin': ['', None]},
-        })
+        existing_full = collection.find_one(_build_report_query(
+            invest_bill_no,
+            item_id,
+            bill_type_no,
+            extra={
+                'has_report': True,
+                'impression': {'$nin': ['', None]},
+            },
+        ))
         if existing_full:
             return JsonResponse(
                 {'error': f'A report already exists for Bill No {invest_bill_no}'},
@@ -822,12 +841,14 @@ def update_slot_datetime(request, investBillNo, item_id):
         except (ValueError, TypeError):
             return JsonResponse({"error": "item_id must be a valid integer"}, status=400)
 
-        report = collection.find_one({
-            'investBillNo': investBillNo,
-            'item_id':      item_id_int,
-            'is_active':    True,
-            'has_report':   False,
-        })
+        bill_type_no = (request.data.get('billTypeNo') or '').strip()
+
+        report = collection.find_one(_build_report_query(
+            investBillNo,
+            item_id_int,
+            bill_type_no,
+            extra={'has_report': False},
+        ))
 
         if report:
             update_fields = {
@@ -860,7 +881,7 @@ def update_slot_datetime(request, investBillNo, item_id):
                 itemName      = request.data.get('itemName', ''),
                 item_id       = item_id_int,
                 impression    = request.data.get('impression', ''),
-                billTypeNo    = request.data.get('billTypeNo', ''),
+                billTypeNo    = bill_type_no,
                 valuedetails  = {"device_id": [], "approve": False, "approve_time": None, "approve_by": None, "value": []},
                 is_active     = True,
                 has_report    = False,
@@ -869,7 +890,7 @@ def update_slot_datetime(request, investBillNo, item_id):
                 outlet_code   = outlet_code,
                 hospital_code = hospital_code,
             )
-            updated = collection.find_one({"investBillNo": investBillNo, "item_id": item_id_int, "is_active": True})
+            updated = collection.find_one(_build_report_query(investBillNo, item_id_int, bill_type_no))
             return JsonResponse(_serialize_report(updated), safe=False, status=201)
 
     except Exception as e:
@@ -890,9 +911,10 @@ def approve_scan_report(request, investBillNo, item_id):
     collection = client['HMS']['hospital_radiologyreport']
     try:
         user_id = request.data.get('auth-user-id', 'system')
+        bill_type_no = (request.data.get('billTypeNo') or '').strip()
         item_id = int(item_id)
         report = collection.find_one(
-            {'investBillNo': investBillNo, 'item_id': item_id, 'is_active': True}
+            _build_report_query(investBillNo, item_id, bill_type_no)
         )
         if not report:
             return JsonResponse({"error": "Report not found"}, status=404)
@@ -923,6 +945,7 @@ def edit_scan_report_impression(request, investBillNo, item_id):
         new_sections   = request.data.get("sections")
         new_anc_fields = request.data.get("anc_fields", None)
         user_id        = request.data.get('auth-user-id', 'system')
+        bill_type_no   = (request.data.get('billTypeNo') or '').strip()
         item_id        = int(item_id)
 
         if not new_impression and not new_sections:
@@ -932,7 +955,7 @@ def edit_scan_report_impression(request, investBillNo, item_id):
             )
 
         report = collection.find_one(
-            {'investBillNo': investBillNo, 'item_id': item_id, 'is_active': True}
+            _build_report_query(investBillNo, item_id, bill_type_no)
         )
         if not report:
             return JsonResponse({"error": "Report not found"}, status=404)
@@ -1010,9 +1033,10 @@ def soft_delete_scan_report(request, investBillNo, item_id):
     collection = client['HMS']['hospital_radiologyreport']
     try:
         user_id = request.data.get('auth-user-id', 'system')
+        bill_type_no = (request.data.get('billTypeNo') or '').strip()
         item_id = int(item_id)
         report = collection.find_one(
-            {'investBillNo': investBillNo, 'item_id': item_id, 'is_active': True}
+            _build_report_query(investBillNo, item_id, bill_type_no)
         )
         if not report:
             return JsonResponse({"error": "Report not found"}, status=404)
@@ -1193,11 +1217,9 @@ def patient_checkin(request, investBillNo, item_id):
         else:
             patient_in_dt = None
 
-        report = collection.find_one({
-            'investBillNo': investBillNo,
-            'item_id':      item_id_int,
-            'is_active':    True,
-        })
+        bill_type_no = (request.data.get('billTypeNo') or '').strip()
+
+        report = collection.find_one(_build_report_query(investBillNo, item_id_int, bill_type_no))
 
         def _build_response(doc, status_code):
             serialized = _serialize_report(doc)
@@ -1246,7 +1268,7 @@ def patient_checkin(request, investBillNo, item_id):
                 itemName           = request.data.get('itemName', ''),
                 item_id            = item_id_int,
                 impression         = '',
-                billTypeNo         = request.data.get('billTypeNo', ''),
+                billTypeNo         = bill_type_no,
                 valuedetails       = {"device_id": [], "value": []},
                 is_active          = True,
                 has_report         = False,
@@ -1256,11 +1278,7 @@ def patient_checkin(request, investBillNo, item_id):
                 outlet_code        = outlet_code,
                 hospital_code      = hospital_code,
             )
-            updated = collection.find_one({
-                'investBillNo': investBillNo,
-                'item_id':      item_id_int,
-                'is_active':    True,
-            })
+            updated = collection.find_one(_build_report_query(investBillNo, item_id_int, bill_type_no))
             return _build_response(updated, 201)
 
     except Exception as e:
@@ -1297,11 +1315,9 @@ def scan_started(request, investBillNo, item_id):
         else:
             scan_dt = None
 
-        report = collection.find_one({
-            'investBillNo': investBillNo,
-            'item_id':      item_id_int,
-            'is_active':    True,
-        })
+        bill_type_no = (request.data.get('billTypeNo') or '').strip()
+
+        report = collection.find_one(_build_report_query(investBillNo, item_id_int, bill_type_no))
 
         def _build_response(doc, status_code):
             serialized = _serialize_report(doc)
@@ -1350,7 +1366,7 @@ def scan_started(request, investBillNo, item_id):
                 itemName              = request.data.get('itemName', ''),
                 item_id               = item_id_int,
                 impression            = '',
-                billTypeNo            = request.data.get('billTypeNo', ''),
+                billTypeNo            = bill_type_no,
                 valuedetails          = {"device_id": [], "value": []},
                 is_active             = True,
                 has_report            = False,
@@ -1360,11 +1376,7 @@ def scan_started(request, investBillNo, item_id):
                 outlet_code           = outlet_code,
                 hospital_code         = hospital_code,
             )
-            updated = collection.find_one({
-                'investBillNo': investBillNo,
-                'item_id':      item_id_int,
-                'is_active':    True,
-            })
+            updated = collection.find_one(_build_report_query(investBillNo, item_id_int, bill_type_no))
             return _build_response(updated, 201)
 
     except Exception as e:
@@ -1393,11 +1405,9 @@ def dispatch_report(request, investBillNo, item_id):
         except (ValueError, TypeError):
             return JsonResponse({"error": "item_id must be a valid integer"}, status=400)
 
-        report = collection.find_one({
-            'investBillNo': investBillNo,
-            'item_id':      item_id_int,
-            'is_active':    True,
-        })
+        bill_type_no = (request.data.get('billTypeNo') or '').strip()
+
+        report = collection.find_one(_build_report_query(investBillNo, item_id_int, bill_type_no))
         if not report:
             return JsonResponse({"error": "Report not found"}, status=404)
 
@@ -1422,6 +1432,16 @@ def dispatch_report(request, investBillNo, item_id):
         )
                 # ── Mark the matching item in hospital_investbilling as Dispatched ──
         now_dt = timezone.now()
+        effective_bill_type_no = bill_type_no or (report.get('billTypeNo') or '').strip()
+
+        elem_filter = {
+            '$or': [
+                {'elem.test_id': item_id_int},
+                {'elem.item_id': item_id_int},
+            ]
+        }
+        if effective_bill_type_no:
+            elem_filter['elem.billTypeNo'] = effective_bill_type_no
 
         billing_result = invest_billing_collection.update_one(
             {'investBillNo': investBillNo, 'is_active': True},
@@ -1432,12 +1452,7 @@ def dispatch_report(request, investBillNo, item_id):
                 'lastmodified_by':              user_id,
                 'lastmodified_date':            now_dt,
             }},
-            array_filters=[{
-                '$or': [
-                    {'elem.test_id': item_id_int},
-                    {'elem.item_id': item_id_int},
-                ]
-            }],
+            array_filters=[elem_filter],
         )
         if billing_result.matched_count == 0:
             logger.warning(
