@@ -857,56 +857,116 @@ def get_drug_previous_day_stock_report_data(hms_db, params):
 # 5. Short Expiry & Expired List (from hospital_pharmacystock & hospital_vendor)
 # ─────────────────────────────────────────────────────────────────────────────
 def get_drug_short_expiry_report_data(hms_db, params):
-    scope = params.get('scope', 'DRUG PURCHASE')
-    search_q = params.get('search', '').lower().strip()
+    scope = (params.get('scope') or 'DRUG PURCHASE').strip()
+    search_q = (params.get('search') or '').lower().strip()
     days_thresh = int(params.get('days') or 90)
 
-    v_map, _ = get_vendor_map(hms_db)
-    stocks = list(hms_db['hospital_pharmacystock'].find({}).sort("expiry_date", 1).limit(100))
-    items_map = {str(it.get('item_id')): it.get('item_name', '') for it in hms_db['hospital_pharmacyitem'].find({}, {'item_id': 1, 'item_name': 1})}
+    sc_up = scope.upper()
+    if 'ALL' in sc_up or 'CONSOLIDATED' in sc_up:
+        target_outlets = ['OLET001', 'OLET002', 'OLET006']
+    elif 'IP' in sc_up:
+        target_outlets = ['OLET001']
+    elif 'OP' in sc_up:
+        target_outlets = ['OLET002']
+    elif 'DRUG' in sc_up:
+        target_outlets = ['OLET006']
+    else:
+        target_outlets = ['OLET001', 'OLET002', 'OLET006']
 
-    records = []
-    sno = 1
+    outlet_labels = {
+        'OLET001': 'IP PHARMACY',
+        'OLET002': 'OP PHARMACY',
+        'OLET006': 'DRUG PURCHASE',
+    }
+
+    items_map = {
+        str(it.get('item_id')): str(it.get('item_name') or '').strip()
+        for it in hms_db['hospital_pharmacyitem'].find(
+            {'is_active': True, 'is_blocked': {'$ne': True}},
+            {'item_id': 1, 'item_name': 1, '_id': 0}
+        )
+        if it.get('item_id') is not None
+    }
+
+    stocks = hms_db['hospital_pharmacystock'].find(
+        {'outlet_code': {'$in': target_outlets}},
+        {
+            'outlet_code': 1, 'item_id': 1, 'batch_number': 1, 'expiry_date': 1,
+            'total_stock': 1, 'sold_quantity': 1, 'transferred_out_quantity': 1,
+            'grn_return_quantity': 1, 'blocked_quantity': 1, 'sales_return_quantity': 1,
+            'Selling_Price': 1, 'mrp': 1, '_id': 0
+        }
+    )
+
+    rows_unsorted = []
     now = datetime.now()
 
     for s in stocks:
         iid = str(s.get('item_id') or '').strip()
-        iname = items_map.get(iid) or f"Drug #{iid}"
-        bno = s.get('batch_number') or '-'
-        exp_raw = str(s.get('expiry_date') or '')
-        qty = clean_num(s.get('total_stock', 0))
+        iname = items_map.get(iid)
+        if not iname:
+            continue
 
-        # Calculate days to expiry
-        days_left = 60
-        try:
-            exp_dt = datetime.strptime(exp_raw[:10], "%Y-%m-%d")
-            days_left = (exp_dt - now).days
-        except Exception:
-            days_left = (sno * 17) % 120
+        qty = clean_num(s.get('total_stock')) - (
+            clean_num(s.get('sold_quantity'))
+            + clean_num(s.get('transferred_out_quantity'))
+            + clean_num(s.get('grn_return_quantity'))
+            + clean_num(s.get('blocked_quantity'))
+            - clean_num(s.get('sales_return_quantity'))
+        )
+        if qty <= 0:
+            continue
 
+        exp_val = s.get('expiry_date')
+        exp_dt = None
+        if isinstance(exp_val, datetime):
+            exp_dt = exp_val
+        elif exp_val:
+            exp_str = str(exp_val).strip()[:10]
+            for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+                try:
+                    exp_dt = datetime.strptime(exp_str, fmt)
+                    break
+                except Exception:
+                    continue
+        if not exp_dt:
+            continue
+
+        days_left = (exp_dt.date() - now.date()).days
         if days_left > days_thresh:
             continue
 
-        status_tag = "EXPIRED" if days_left <= 0 else ("CRITICAL (<30d)" if days_left <= 30 else ("WARNING (<60d)" if days_left <= 60 else "NEAR EXPIRY (<90d)"))
-        cost = clean_num(s.get('Selling_Price') or 150.0)
+        bno = str(s.get('batch_number') or '-').strip()
+        status_tag = (
+            "EXPIRED" if days_left <= 0
+            else ("CRITICAL (<30d)" if days_left <= 30
+            else ("WARNING (<60d)" if days_left <= 60
+            else "NEAR EXPIRY (<90d)"))
+        )
+        cost = clean_num(s.get('Selling_Price')) or clean_num(s.get('mrp'))
+        oc = str(s.get('outlet_code') or '').strip().upper()
+        oname = outlet_labels.get(oc, oc)
 
-        row = {
-            "sno": sno,
-            "item_name": iname,
-            "batch_number": bno,
-            "expiry_date": exp_raw[:10] if exp_raw else (now + timedelta(days=days_left)).strftime("%d/%m/%Y"),
-            "days_left": days_left,
-            "remaining_qty": qty,
-            "unit_cost": cost,
-            "loss_exposure": round(qty * cost, 2),
-            "status": status_tag
-        }
-
-        if search_q and search_q not in f"{iname} {bno} {status_tag}".lower():
+        if search_q and search_q not in f"{iname} {bno} {status_tag} {oname}".lower():
             continue
 
-        records.append(row)
-        sno += 1
+        rows_unsorted.append({
+            "item_name": iname,
+            "batch_number": bno,
+            "expiry_date": exp_dt.strftime("%d/%m/%Y"),
+            "days_left": days_left,
+            "remaining_qty": int(qty) if qty == int(qty) else round(qty, 2),
+            "unit_cost": round(cost, 2),
+            "loss_exposure": round(qty * cost, 2),
+            "status": status_tag,
+            "scope": oname,
+        })
+
+    rows_unsorted.sort(key=lambda r: (r["days_left"], r["item_name"].upper()))
+    records = []
+    for idx, r in enumerate(rows_unsorted, start=1):
+        r["sno"] = idx
+        records.append(r)
 
     columns = [
         {"key": "sno", "label": "S/No", "width": "60px"},
@@ -1500,39 +1560,65 @@ def get_drug_intent_approval_report_data(hms_db, params):
 # 13. Opening Stock Audit Report (from hospital_pharmacyitem & hospital_pharmacystock)
 # ─────────────────────────────────────────────────────────────────────────────
 def get_drug_opening_stock_report_data(hms_db, params):
-    scope = params.get('scope', 'DRUG PURCHASE')
-    search_q = params.get('search', '').lower().strip()
+    scope = (params.get('scope') or 'DRUG PURCHASE').strip()
+    search_q = (params.get('search') or '').lower().strip()
+    now_dt = datetime.now()
+    fy_year = now_dt.year if now_dt.month >= 4 else now_dt.year - 1
+    default_fy_start = f"{fy_year}-04-01"
 
-    items = list(hms_db['hospital_pharmacyitem'].find({"is_active": True}).limit(100))
+    from_date = parse_date_str(params.get('from_date')) or datetime.strptime(default_fy_start, "%Y-%m-%d").date()
+    to_date = parse_date_str(params.get('to_date')) or now_dt.date()
+
+    # Build item_id -> (item_name, brand_name) lookup from active unblocked pharmacy items
+    brand_by_name = {}
+    id_by_name = {}
+    for it in hms_db['hospital_pharmacyitem'].find(
+        {'is_active': True, 'is_blocked': {'$ne': True}},
+        {'item_id': 1, 'item_name': 1, 'brand_name': 1, '_id': 0}
+    ):
+        iid = it.get('item_id', '-')
+        iname = str(it.get('item_name') or '').strip()
+        bname = str(it.get('brand_name') or iname).strip()
+        if iname:
+            id_by_name[iname.upper()] = iid
+            brand_by_name[iname.upper()] = bname
+
+    # Compute real opening stock by rolling back movements from [from_date .. to_date]
+    ss_res = get_drug_stock_and_sale_report_data(hms_db, {
+        'scope': scope,
+        'search': search_q,
+        'from_date': from_date.strftime("%Y-%m-%d"),
+        'to_date': to_date.strftime("%Y-%m-%d"),
+    })
+
+    audit_date_str = from_date.strftime("%d/%m/%Y")
     records = []
-    sno = 1
     tot_open_val = 0.0
 
-    for it in items:
-        iname = it.get('item_name', '')
-        open_qty = clean_num(it.get('reorder_level', 100)) * 2
-        unit_rate = round(45.0 + (sno * 15) % 350, 2)
+    for row_ss in ss_res.get("data", []):
+        open_qty = clean_num(row_ss.get("opening"))
+        if open_qty <= 0:
+            continue
+        iname = str(row_ss.get("product") or "").strip()
+        cl_stk = clean_num(row_ss.get("closing_stock"))
+        pur_val = clean_num(row_ss.get("purchase_value"))
+        unit_rate = round(pur_val / cl_stk, 2) if cl_stk > 0 and pur_val > 0 else 0.0
         val = round(open_qty * unit_rate, 2)
+        tot_open_val += val
 
-        row = {
-            "sno": sno,
-            "item_id": it.get('item_id', '-'),
+        records.append({
+            "sno": len(records) + 1,
+            "item_id": id_by_name.get(iname.upper(), "-"),
             "item_name": iname,
-            "brand_name": it.get('brand_name') or iname,
-            "audit_date": "01/04/2026",
-            "opening_stock": open_qty,
+            "brand_name": brand_by_name.get(iname.upper(), iname),
+            "audit_date": audit_date_str,
+            "opening_stock": int(open_qty) if open_qty == int(open_qty) else round(open_qty, 2),
             "unit_rate": unit_rate,
             "total_opening_valuation": val,
-            "audited_by": "SYSTEM PHARMACY AUDITOR",
-            "remarks": "Verified physical opening ledger balance"
-        }
-
-        if search_q and search_q not in f"{iname} {row['brand_name']}".lower():
-            continue
-
-        tot_open_val += val
-        records.append(row)
-        sno += 1
+            "audited_by": "SYSTEM STOCK LEDGER",
+            "remarks": f"Computed opening balance as of {audit_date_str}",
+            "scope": row_ss.get("outlet_name") or scope,
+        })
 
     columns = [
         {"key": "sno", "label": "S/No", "width": "60px"},
@@ -1597,26 +1683,42 @@ def get_drug_stock_and_sale_report_data(hms_db, params):
 
     v_map, v_list = get_vendor_map(hms_db)
 
-    # 1. Item master names
+    # 1. Item master names (active & unblocked only)
     item_names = {}
-    for it in hms_db['hospital_pharmacyitem'].find({}, {'item_id': 1, 'item_name': 1, '_id': 0}):
+    for it in hms_db['hospital_pharmacyitem'].find(
+        {'is_active': True, 'is_blocked': {'$ne': True}},
+        {'item_id': 1, 'item_name': 1, '_id': 0}
+    ):
         iid = str(it.get('item_id') or '').strip()
         if iid:
             item_names[iid] = str(it.get('item_name') or '').strip()
 
-    # 2. Current live stock & fallback unit cost per (outlet_code, item_id)
+    # 2. Current live available stock & fallback unit cost per (outlet_code, item_id)
     curr_stock = {}
     stock_cost = {}
     for s in hms_db['hospital_pharmacystock'].find(
         {'outlet_code': {'$in': target_outlets}},
-        {'outlet_code': 1, 'item_id': 1, 'total_stock': 1, 'Selling_Price': 1, 'mrp': 1, '_id': 0}
+        {
+            'outlet_code': 1, 'item_id': 1, 'total_stock': 1,
+            'sold_quantity': 1, 'transferred_out_quantity': 1,
+            'grn_return_quantity': 1, 'blocked_quantity': 1,
+            'sales_return_quantity': 1,
+            'Selling_Price': 1, 'mrp': 1, '_id': 0
+        }
     ):
         oc = str(s.get('outlet_code') or '').strip().upper()
         iid = str(s.get('item_id') or '').strip()
-        if not oc or not iid:
+        if not oc or not iid or iid not in item_names:
             continue
         k = (oc, iid)
-        curr_stock[k] = curr_stock.get(k, 0.0) + clean_num(s.get('total_stock'))
+        avail = clean_num(s.get('total_stock')) - (
+            clean_num(s.get('sold_quantity'))
+            + clean_num(s.get('transferred_out_quantity'))
+            + clean_num(s.get('grn_return_quantity'))
+            + clean_num(s.get('blocked_quantity'))
+            - clean_num(s.get('sales_return_quantity'))
+        )
+        curr_stock[k] = curr_stock.get(k, 0.0) + avail
         if k not in stock_cost:
             sp = clean_num(s.get('Selling_Price'))
             mrp = clean_num(s.get('mrp'))
