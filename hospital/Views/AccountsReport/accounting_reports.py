@@ -3535,7 +3535,7 @@ def sales_tax_register(request):
                 cat_up = str(lb.get("category") or "").strip().upper()
                 if cat_up == "PHARMACY" and report_type in ("all", "sales", "sale"):
                     ledger_pharm_rows.append(lb)
-                elif cat_up in ("SALES RETURN", "INVESTIGATION REFUND") and report_type in ("all", "returns", "return"):
+                elif cat_up == "SALES RETURN" and report_type in ("all", "returns", "return"):
                     ledger_return_rows.append(lb)
 
             l_pharm_nos = list({str(lb.get("bill_no")) for lb in ledger_pharm_rows if lb.get("bill_no")})
@@ -3879,8 +3879,8 @@ def sales_tax_register(request):
                 else:
                     return_lines.append({
                         "type": "Return", "patient_type": "OP",
-                        "bill_no": bill_no,
-                        "orig_bill_no": bill_no,
+                        "bill_no": getattr(sr, "return_bill_no", None) or bill_no,
+                        "orig_bill_no": getattr(sr, "bill_no", None) or bill_no,
                         "date": dt_fmt,
                         "item_name": "Pharmacy Sales Return",
                         "batch_no": "",
@@ -4062,13 +4062,18 @@ def sales_tax_register(request):
 
             for k in sorted(day_groups.keys(), key=lambda x: (x[0], x[1])):
                 item = day_groups[k]
-                b_list = sorted(list(item["bill_numbers"]))
-                if len(b_list) == 0:
+                b_list = sorted(
+                    list(item["bill_numbers"]),
+                    key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x))
+                )
+                digit_list = [x for x in b_list if str(x).isdigit()]
+                range_src = digit_list if digit_list else b_list
+                if len(range_src) == 0:
                     bills_range = "—"
-                elif len(b_list) == 1:
-                    bills_range = b_list[0]
+                elif len(range_src) == 1:
+                    bills_range = range_src[0]
                 else:
-                    bills_range = f"{b_list[0]} - {b_list[-1]}"
+                    bills_range = f"{range_src[0]} - {range_src[-1]}"
 
                 item["bills"] = bills_range
                 item["bills_count"] = len(b_list)
