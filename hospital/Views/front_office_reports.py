@@ -124,6 +124,44 @@ def _extract_payment_split(doc, total_amt):
     return mode_str, 0.0, round(total_amt, 2)
 
 
+def _resolve_patient_type(doc=None, fallback_doc=None, extra_doc=None, company_map=None):
+    """Return 'Cash' or 'Credit (Company Name)' / 'Credit'."""
+    docs = [d for d in (doc, fallback_doc, extra_doc) if isinstance(d, dict)]
+    cust_type = ""
+    comp_name = ""
+    comp_code = ""
+    is_ins = False
+    for d in docs:
+        if not cust_type:
+            ct = str(d.get("customer_type") or d.get("patient_type") or "").strip()
+            if ct:
+                cust_type = ct
+        if not comp_name:
+            cn = str(
+                d.get("insurance_company")
+                or d.get("company_name")
+                or d.get("scheme")
+                or d.get("credit_type")
+                or ""
+            ).strip()
+            if cn:
+                comp_name = cn
+        if not comp_code:
+            cc = str(d.get("company_code") or "").strip()
+            if cc:
+                comp_code = cc
+        if d.get("is_insurance_bill"):
+            is_ins = True
+
+    if not comp_name and comp_code and company_map:
+        comp_name = company_map.get(comp_code, "")
+
+    ct_up = cust_type.upper()
+    if comp_name or is_ins or ct_up in ("INSURANCE", "CREDIT", "CORPORATE", "TPA"):
+        return f"Credit ({comp_name})" if comp_name else "Credit"
+    return "Cash"
+
+
 def _date_range_or(field_names, start_date, end_date, start_str, end_str):
     clauses = []
     for f in field_names:
@@ -190,6 +228,13 @@ def front_office_report_view(request):
         client = get_mongo_client()
         db = client['HMS']
         doctor_map = get_doctor_mapping()
+        company_map = {}
+        try:
+            for comp in db['hospital_company'].find({}, {"company_code": 1, "company_name": 1, "_id": 0}):
+                if comp.get("company_code") and comp.get("company_name"):
+                    company_map[str(comp["company_code"]).strip()] = str(comp["company_name"]).strip()
+        except Exception:
+            pass
         def resolve_doc_name(val):
             if not val: return val
             return doctor_map.get(str(val).strip(), str(val).strip())
@@ -277,7 +322,8 @@ def front_office_report_view(request):
                     "consulting_fee": _safe_num(b.get('consulting_fee')),
                     "total_fees": _safe_num(b.get('total_fees')),
                     "referredBy": pt.get('referredBy') or 'Direct',
-                    "doctorName": doc_name_resolved or 'N/A'
+                    "doctorName": doc_name_resolved or 'N/A',
+                    "patient_type": _resolve_patient_type(b, pt, company_map=company_map)
                 })
                 if u: seen_bills.add(u)
 
@@ -307,7 +353,8 @@ def front_office_report_view(request):
                         "consulting_fee": 0.0,
                         "total_fees": 0.0,
                         "referredBy": p.get('referredBy') or 'Direct',
-                        "doctorName": doc_name_resolved or 'N/A'
+                        "doctorName": doc_name_resolved or 'N/A',
+                        "patient_type": _resolve_patient_type(p, company_map=company_map)
                     })
 
         elif report_type == 'referred_patients':
@@ -352,11 +399,16 @@ def front_office_report_view(request):
             admissions = list(db['hospital_admission'].find(query).sort("admissionDateTime", -1))
             
             uhids = [a.get('uhid') for a in admissions if a.get('uhid')]
-            patients = {p['uhid']: f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() or p.get('name', '')
-                        for p in db['hospital_patient'].find({"uhid": {"$in": uhids}})}
+            patients_info = {
+                p['uhid']: p
+                for p in db['hospital_patient'].find({"uhid": {"$in": uhids}})
+            }
             
             for a in admissions:
-                a['patient_name'] = patients.get(a.get('uhid')) or a.get('patientName') or 'Unknown'
+                pt_doc = patients_info.get(a.get('uhid'), {})
+                pt_name = f"{pt_doc.get('firstName', '')} {pt_doc.get('lastName', '')}".strip() or pt_doc.get('name', '')
+                a['patient_name'] = pt_name or a.get('patientName') or 'Unknown'
+                a['patient_type'] = _resolve_patient_type(a, pt_doc, company_map=company_map)
                 a['admittingDoctor'] = resolve_doc_name(a.get('admittingDoctor'))
                 a['consultingDoctor'] = resolve_doc_name(a.get('consultingDoctor'))
                 # Extract current active room if present
@@ -411,7 +463,11 @@ def front_office_report_view(request):
                         "name": p_name,
                         "age": pt.get("age"),
                         "gender": pt.get("gender"),
-                        "mobilePhone": pt.get("mobilePhone") or pt.get("mobile_phone") or pt.get("mobile")
+                        "mobilePhone": pt.get("mobilePhone") or pt.get("mobile_phone") or pt.get("mobile"),
+                        "customer_type": pt.get("customer_type"),
+                        "company_name": pt.get("company_name"),
+                        "insurance_company": pt.get("insurance_company"),
+                        "company_code": pt.get("company_code"),
                     }
             
             seen_ips = set()
@@ -447,7 +503,8 @@ def front_office_report_view(request):
                     "dod": b.get("bill_date") or b.get("created_date"),
                     "admitting_doctor": doc_name_resolved,
                     "bill_no": b.get("bill_no"),
-                    "net_amount": _safe_num(b.get("net_amount") or b.get("total_amount") or 0)
+                    "net_amount": _safe_num(b.get("net_amount") or b.get("total_amount") or 0),
+                    "patient_type": _resolve_patient_type(b, adm, pt, company_map=company_map)
                 })
 
         elif report_type == 'new_born_babies':
@@ -541,6 +598,118 @@ def front_office_report_view(request):
                 results.append(doctor_stats[doc])
                 
             results.sort(key=lambda x: x.get("total_collection", 0), reverse=True)
+
+        elif report_type == 'investigation_patient_register':
+            dept_type = request.GET.get('dept_type', 'all').upper()
+            patient_cat = request.GET.get('patient_category', 'all').lower()
+            inv_query = {
+                "hospital_code": {"$in": [hospital_code, None, "system"]},
+                "branch_code": branch_code,
+                "is_active": {"$ne": False},
+                "$or": [
+                    {"investBillDate": {"$gte": start_date, "$lte": end_date}},
+                    {"investBillDate": {"$gte": start_date.isoformat(), "$lte": end_date.isoformat()}},
+                    {"created_date": {"$gte": start_date, "$lte": end_date}},
+                ],
+            }
+
+            def _classify_inv_dept(bt):
+                s = str(bt or '').upper()
+                if 'LAB' in s:
+                    return 'LAB'
+                if any(k in s for k in ('CT', 'MRI', 'USG', 'XRAY', 'PET', 'RAD', 'RDT', 'MAM', 'BMD')):
+                    return 'RADIOLOGY'
+                return 'OTHER'
+
+            inv_bills = list(db['hospital_investbilling'].find(inv_query).sort("investBillDate", 1))
+            inv_uhids = list({b.get('uhid') for b in inv_bills if b.get('uhid')})
+            inv_pt_map = {}
+            if inv_uhids:
+                for p in db['hospital_patient'].find({"uhid": {"$in": inv_uhids}}):
+                    inv_pt_map[p.get('uhid')] = p
+
+            for b in inv_bills:
+                ip_num = str(b.get('ipNumber') or b.get('ip_number') or '').strip()
+                is_ip = bool(ip_num and ip_num not in ('-', 'null', 'undefined', 'N/A'))
+                if patient_cat == 'ip' and not is_ip:
+                    continue
+                if patient_cat == 'op' and is_ip:
+                    continue
+
+                uhid = str(b.get('uhid') or '').strip()
+                pt = inv_pt_map.get(uhid, {})
+                p_name = (
+                    f"{b.get('firstName', '')} {b.get('lastName', '')}".strip()
+                    or f"{pt.get('salutation', '')} {pt.get('firstName', '')} {pt.get('lastName', '')}".strip()
+                    or pt.get('name')
+                    or 'N/A'
+                )
+                age = b.get('age') or pt.get('age') or '-'
+                gender = str(b.get('gender') or pt.get('gender') or '-').upper()
+                addr1 = str(
+                    pt.get('permanent_address')
+                    or pt.get('address')
+                    or b.get('address')
+                    or '-'
+                ).strip() or '-'
+                loc = str(
+                    pt.get('city')
+                    or pt.get('area')
+                    or pt.get('district')
+                    or '-'
+                ).strip() or '-'
+                phone = str(
+                    pt.get('mobilePhone')
+                    or pt.get('mobile_phone')
+                    or b.get('phone')
+                    or b.get('mobile')
+                    or '-'
+                ).strip() or '-'
+                bdt = b.get('investBillDate') or b.get('created_date')
+                num_val = uhid or ip_num or str(b.get('investBillNo') or '-')
+
+                items = b.get('item') if isinstance(b.get('item'), list) else []
+                if items:
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        bt_code = it.get('billTypeNo') or b.get('billTypeNo')
+                        if dept_type != 'ALL' and _classify_inv_dept(bt_code) != dept_type:
+                            continue
+                        results.append({
+                            "number": num_val,
+                            "uhid": uhid or '-',
+                            "ip_number": ip_num or '-',
+                            "bill_no": b.get('investBillNo') or '-',
+                            "patient_name": p_name,
+                            "age": age,
+                            "gender": gender,
+                            "patient_address1": addr1,
+                            "location": loc,
+                            "patient_phone": phone,
+                            "item_name": it.get('itemName') or bt_code or '-',
+                            "bill_date": bdt,
+                            "patient_category": "IP" if is_ip else "OP",
+                        })
+                else:
+                    bt_code = b.get('billTypeNo')
+                    if dept_type != 'ALL' and _classify_inv_dept(bt_code) != dept_type:
+                        continue
+                    results.append({
+                        "number": num_val,
+                        "uhid": uhid or '-',
+                        "ip_number": ip_num or '-',
+                        "bill_no": b.get('investBillNo') or '-',
+                        "patient_name": p_name,
+                        "age": age,
+                        "gender": gender,
+                        "patient_address1": addr1,
+                        "location": loc,
+                        "patient_phone": phone,
+                        "item_name": bt_code or '-',
+                        "bill_date": bdt,
+                        "patient_category": "IP" if is_ip else "OP",
+                    })
 
         elif report_type == 'daily_investigation_count':
             dept_type = request.GET.get('dept_type', 'all').upper()

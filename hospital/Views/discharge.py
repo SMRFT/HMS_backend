@@ -2214,8 +2214,21 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                 except Exception:
                     pass
 
-                # 2. Update approved_quantity in hospital_itemmaster using item_id
+                # 2. Atomically mark each intent as billed first, then increment approved_quantity only once for unapproved qty
                 for intent_doc in matching_intents:
+                    if "_id" not in intent_doc:
+                        continue
+                    claim_res = db["hospital_cathlabintent"].update_one(
+                        {"_id": intent_doc["_id"], "is_billed": {"$ne": True}},
+                        {"$set": {
+                            "is_billed": True,
+                            "lastmodified_by": user_str,
+                            "lastmodified_date": now_dt,
+                        }}
+                    )
+                    if claim_res.modified_count != 1:
+                        continue
+
                     raw_items = intent_doc.get("items") or []
                     if isinstance(raw_items, str):
                         try:
@@ -2229,36 +2242,20 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                         if not item_id:
                             continue
                         qty = _to_float(itm.get("approved_quantity") or itm.get("quantity") or 0)
-                        if qty > 0:
-                            qty_int = int(qty)
+                        already_appr = _to_float(itm.get("approved_quantity") or 0)
+                        is_already_store_approved = (
+                            str(itm.get("status") or "").strip().lower() == "approved"
+                            and already_appr > 0
+                        )
+                        inc_qty = int(max(0, qty - already_appr)) if is_already_store_approved else int(qty)
+                        if inc_qty > 0:
                             try:
                                 db["hospital_itemmaster"].update_one(
                                     {"item_id": str(item_id).strip()},
-                                    {"$inc": {"approved_quantity": qty_int}}
+                                    {"$inc": {"approved_quantity": inc_qty}}
                                 )
                             except Exception as ex:
                                 logger.error(f"Error incrementing hospital_itemmaster approved_quantity for {item_id}: {ex}")
-
-                # 3. Update is_billed: false -> true in hospital_cathlabintent
-                matched_ids = [d["_id"] for d in matching_intents if "_id" in d]
-                if matched_ids:
-                    db["hospital_cathlabintent"].update_many(
-                        {"_id": {"$in": matched_ids}},
-                        {"$set": {
-                            "is_billed": True,
-                            "lastmodified_by": user_str,
-                            "lastmodified_date": now_dt,
-                        }}
-                    )
-                else:
-                    db["hospital_cathlabintent"].update_many(
-                        cathlab_match,
-                        {"$set": {
-                            "is_billed": True,
-                            "lastmodified_by": user_str,
-                            "lastmodified_date": now_dt,
-                        }}
-                    )
             except Exception as e:
                 logger.error(f"Error in updating cathlab intent and itemmaster for IP {ip_number}: {e}")
 
