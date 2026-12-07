@@ -2091,18 +2091,13 @@ def save_pharmacy_bill(request):
                 "medicine_particulars": stored_meds,
             })
 
-            calc_tot = round(sum(float(it.get("total") or it.get("calculated_price") or 0) for it in billed_meds), 2)
-            disc_tot = round(sum(float(it.get("discount_amount") or it.get("discount") or 0) for it in billed_meds), 2)
-            cgst_tot = round(sum(float(it.get("CGST_Amt") or 0) for it in billed_meds), 2)
-            sgst_tot = round(sum(float(it.get("SGST_Amt") or 0) for it in billed_meds), 2)
-            net_tot = round(max(0.0, calc_tot - disc_tot))
-            record_doc["total_cgst_amount"] = cgst_tot
-            record_doc["total_sgst_amount"] = sgst_tot
-            record_doc["total_amount"] = calc_tot
-            record_doc["total_item_discount"] = disc_tot
-            record_doc["discount_amount"] = disc_tot
-            record_doc["net_amount"] = net_tot
-            record_doc["round_off"] = round(net_tot - (calc_tot - disc_tot), 2)
+            recalc_totals = _recalculate_bill_totals(
+                billed_meds,
+                data.get("overall_discount_type"),
+                data.get("overall_discount_value", 0),
+                data.get("overall_discount_amount", 0),
+            )
+            record_doc.update(recalc_totals)
 
             # Verify if Bill_id is already present. If present, create new Bill_id!
             next_Bill_id = record_doc["Bill_id"]
