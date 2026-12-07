@@ -122,8 +122,8 @@ def room_occupancy_report_view(request):
         admissions = [
             adm for adm in admissions
             if getattr(adm, "is_admitted", False) is True
-            and getattr(adm, "is_discharged", True) is False
-            and getattr(adm, "is_cancelled", False) is False
+            and getattr(adm, "is_discharged", False) in (False, None)
+            and getattr(adm, "is_cancelled", False) in (False, None)
         ]
 
         uhids = list(set(adm.uhid for adm in admissions if adm.uhid))
@@ -291,8 +291,8 @@ def previous_day_room_occupancy_view(request):
             # Still active (not yet discharged, not cancelled)
             is_currently_active = (
                 getattr(adm, "is_admitted", False) is True
-                and getattr(adm, "is_discharged", True) is False
-                and getattr(adm, "is_cancelled", False) is False
+                and getattr(adm, "is_discharged", False) in (False, None)
+                and getattr(adm, "is_cancelled", False) in (False, None)
             )
             if is_currently_active:
                 candidates.append(adm)
