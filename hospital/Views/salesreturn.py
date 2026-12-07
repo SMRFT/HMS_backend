@@ -456,7 +456,7 @@ def salesreturn_get_patientdetails(request):
             found_bills = bill_col.find(
                 {
                     "uhid": {"$in": uhid_list},
-                    "billing_status": {"$in": ["Paid", "Billed"]},
+                    "billing_status": {"$in": ["Paid", "paid", "Billed", "billed", "Completed", "completed"]},
                     "bill_date": {"$gte": cutoff_date}
                 },
                 {"uhid": 1}
@@ -584,7 +584,7 @@ def salesreturn_get_uhid_bills(request):
 
         query = {
             "$or": or_clauses,
-            "billing_status":  {"$in": ["Paid", "Billed"]},
+            "billing_status":  {"$in": ["Paid", "paid", "Billed", "billed", "Completed", "completed"]},
             "bill_date":       {"$gte": cutoff_date},
         }
  
@@ -686,7 +686,7 @@ def get_salesreturn_billdetails(request):
         # =========================
         bill_query = {
             "bill_no": str(bill_no).strip(),
-            "billing_status": {"$in": ["Paid", "Billed"]}
+            "billing_status": {"$in": ["Paid", "paid", "Billed", "billed", "Completed", "completed"]}
         }
         if hospital_code:
             bill_query["hospital_code"] = hospital_code
