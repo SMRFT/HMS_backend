@@ -1932,7 +1932,6 @@ def get_medicine_ward_requests(request):
                 {"inpatient_number": clean_ip},
                 {"ipNumber": clean_ip},
                 {"admission_mrn": clean_ip},
-                {"is_ward_request": True},
             ]
         else:
             wr_query["is_ward_request"] = True
