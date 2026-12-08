@@ -1932,7 +1932,6 @@ def get_medicine_ward_requests(request):
                 {"inpatient_number": clean_ip},
                 {"ipNumber": clean_ip},
                 {"admission_mrn": clean_ip},
-                {"is_ward_request": True},
             ]
         else:
             wr_query["is_ward_request"] = True
@@ -2150,23 +2149,29 @@ def get_medicine_ward_requests(request):
                 )
                 orig_qty = float(itm.get("requested_qty") if itm.get("requested_qty") is not None else (itm.get("quantity") or itm.get("qty") or 0))
                 is_billed_or_paid = (raw_st == "Billed" or doc.get("paymentStatus") == "Paid")
-                disp_qty = float(itm.get("dispatched_qty") if itm.get("dispatched_qty") is not None else (orig_qty if is_billed_or_paid else 0))
                 sub_qty = float(itm.get("substituted_qty") or 0)
                 del_qty = float(itm.get("deleted_qty") or 0)
                 trans_qty = float(itm.get("transferred_qty") or 0)
+                raw_disp_val = itm.get("dispatched_qty")
+                prelim_disp = float(raw_disp_val) if raw_disp_val is not None else (max(0.0, orig_qty - sub_qty - trans_qty - del_qty) if is_billed_or_paid else 0.0)
                 item_disp_status = itm.get("dispatch_status") or (
                     "deleted" if (orig_qty > 0 and orig_qty - del_qty <= 0)
                     else (
-                        "transferred" if (orig_qty > 0 and orig_qty - trans_qty <= 0 and disp_qty <= 0 and sub_qty <= 0 and del_qty <= 0)
+                        "transferred" if (orig_qty > 0 and orig_qty - trans_qty <= 0 and prelim_disp <= 0 and sub_qty <= 0 and del_qty <= 0)
                         else (
-                            "substituted" if (orig_qty > 0 and orig_qty - sub_qty <= 0 and disp_qty <= 0 and del_qty <= 0 and trans_qty <= 0)
+                            "substituted" if (orig_qty > 0 and orig_qty - sub_qty <= 0 and prelim_disp <= 0 and del_qty <= 0 and trans_qty <= 0)
                             else (
-                                "dispatched" if (orig_qty > 0 and (orig_qty - del_qty) <= (disp_qty + sub_qty + trans_qty))
-                                else ("partial" if (disp_qty + sub_qty + trans_qty) > 0 else "pending")
+                                "dispatched" if (orig_qty > 0 and (orig_qty - del_qty) <= (prelim_disp + sub_qty + trans_qty))
+                                else ("partial" if (prelim_disp + sub_qty + trans_qty) > 0 else "pending")
                             )
                         )
                     )
                 )
+                status_lc = str(item_disp_status or "").strip().lower()
+                if status_lc in ("substituted", "transferred", "deleted", "cancelled"):
+                    disp_qty = 0.0
+                else:
+                    disp_qty = prelim_disp
 
                 iid_str_key = str(itm.get("item_id") or itm.get("item_code") or "").strip()
                 item_bills_list = [str(b).strip() for b in (itm.get("pharmacy_bills") or []) if b]
@@ -2195,7 +2200,10 @@ def get_medicine_ward_requests(request):
                         for pri in (pr.get("items") or []):
                             if isinstance(pri, dict) and str(pri.get("item_id") or "").strip() == iid_str_key:
                                 already_returned += float(pri.get("return_qty") or pri.get("returned_qty") or 0)
-                returnable_qty = max(0.0, round(disp_qty - already_returned, 3))
+                if status_lc in ("substituted", "transferred", "deleted", "cancelled", "pending"):
+                    returnable_qty = 0.0
+                else:
+                    returnable_qty = max(0.0, round(disp_qty - already_returned, 3))
 
                 medicines.append({
                     "item_id": itm.get("item_id") or itm.get("item_code", ""),
@@ -4763,7 +4771,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
     Evaluates inpatient clearance across 6 streams:
     1. Lab: hospital_investbilling (is_ward_request=True, ward_request_type='LAB', is_active=True, status in ['Result Pending', 'Pending'])
     2. Radiology: hospital_investbilling (is_ward_request=True, ward_request_type='RADIOLOGY', is_active=True, status in ['Result Pending', 'Pending'])
-    3. Pharmacy: hospital_pharmacybilling (is_ward_request=True, is_deleted!=True, billing_status in ['Pending', 'Draft'] or unapproved pending_returns)
+    3. Pharmacy: hospital_wardrequest (is_active=True, is_deleted!=True, ward_request_status in ['Pending', 'Processing'] or unapproved pending_returns; plus legacy hospital_pharmacybilling fallback)
     4. Implants: hospital_implant_request (is_active=True and no paid bill in hospital_velavansalesbill)
     5. Diet: hospital_patientdietorder (status in ['Ordered', 'Received'])
     6. Laundry: hospital_laundrywardrequest (status in ['Pending'])
@@ -4902,7 +4910,46 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
             items_summary = f"{bill_no}: {', '.join(item_details)}"
             rad_pending_items.append(items_summary)
 
-    # --- 3. Pharmacy ---
+    # --- 3. Pharmacy (New hospital_wardrequest + legacy fallback) ---
+    wr_pending_query = {
+        "$and": [
+            match_ip,
+            {
+                "is_active": True,
+                "is_deleted": {"$ne": True},
+                "ward_request_status": {"$in": ["Pending", "Processing", "pending", "processing"]},
+            }
+        ]
+    }
+    wr_pending_docs = list(mongo_db["hospital_wardrequest"].find(
+        wr_pending_query,
+        {
+            "ward_request_id": 1,
+            "request_no": 1,
+            "ward_request_status": 1,
+            "dispatch_status": 1,
+            "ward_request_date": 1,
+            "created_date": 1,
+            "medicine_particulars": 1,
+        }
+    ))
+
+    wr_return_query = {
+        "$and": [
+            match_ip,
+            {
+                "is_active": True,
+                "is_deleted": {"$ne": True},
+                "pending_returns": {"$exists": True, "$not": {"$size": 0}},
+            }
+        ]
+    }
+    wr_return_docs = list(mongo_db["hospital_wardrequest"].find(
+        wr_return_query,
+        {"ward_request_id": 1, "request_no": 1, "ward_request_date": 1, "created_date": 1, "pending_returns": 1}
+    ))
+
+    # Legacy fallback (in case any unmigrated rows remain in hospital_pharmacybilling)
     pharm_pending_query = {
         "$and": [
             match_ip,
@@ -4917,16 +4964,6 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         pharm_pending_query,
         {"Bill_id": 1, "bill_no": 1, "billing_status": 1, "net_amount": 1, "total_amount": 1, "bill_date": 1, "created_date": 1, "ward_request_date": 1, "medicine_particulars": 1}
     ))
-    pharm_item_ids = set()
-    for d in pharm_pending_docs:
-        for m in d.get("medicine_particulars", []):
-            if isinstance(m, dict) and m.get("item_id"):
-                try:
-                    pharm_item_ids.add(int(m.get("item_id")))
-                except (ValueError, TypeError):
-                    pharm_item_ids.add(m.get("item_id"))
-
-    # Also collect items from return docs for name resolution
     pharm_return_query = {
         "$and": [
             match_ip,
@@ -4939,10 +4976,21 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
     }
     pharm_return_docs = list(mongo_db["hospital_pharmacybilling"].find(
         pharm_return_query,
-        {"Bill_id": 1, "bill_no": 1, "pending_returns": 1}
+        {"Bill_id": 1, "bill_no": 1, "bill_date": 1, "created_date": 1, "ward_request_date": 1, "pending_returns": 1}
     ))
-    for d in pharm_return_docs:
-        for r in d.get("pending_returns", []):
+
+    pharm_item_ids = set()
+    for d in wr_pending_docs + pharm_pending_docs:
+        raw_meds = _parse_ward_particulars(d.get("medicine_particulars"))
+        for m in raw_meds:
+            if isinstance(m, dict) and m.get("item_id"):
+                try:
+                    pharm_item_ids.add(int(m.get("item_id")))
+                except (ValueError, TypeError):
+                    pharm_item_ids.add(m.get("item_id"))
+
+    for d in wr_return_docs + pharm_return_docs:
+        for r in (d.get("pending_returns") or []):
             if isinstance(r, dict):
                 ret_items = r.get("items") if isinstance(r.get("items"), list) else [r]
                 for it in ret_items:
@@ -4961,10 +5009,67 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         except Exception:
             pass
 
+    def _to_float_safe(val, default=0.0):
+        try:
+            return float(val) if val is not None and val != "" else default
+        except (ValueError, TypeError):
+            return default
+
+    def _fmt_qty(val):
+        f = _to_float_safe(val)
+        return int(f) if f.is_integer() else round(f, 2)
+
     pharm_bills = []
     pharm_pending_items = []
+    seen_req_labels = set()
+
+    for d in wr_pending_docs:
+        req_no = d.get("request_no") or f"WR-{d.get('ward_request_id') or ''}".strip("-")
+        b_label = f"Req #{req_no}" if req_no and not str(req_no).startswith("Req") else (str(req_no) or "Ward Req")
+        seen_req_labels.add(str(req_no).strip().upper())
+        dt_raw = d.get("ward_request_date") or d.get("created_date")
+        dt_str = format_dt_to_ist(dt_raw)
+        wr_st = str(d.get("ward_request_status") or "Pending").strip()
+        disp_st = str(d.get("dispatch_status") or "").strip().lower()
+        st_str = f"{wr_st} (Partial)" if (disp_st == "partial" and wr_st.lower() == "processing") else wr_st
+
+        item_details = []
+        raw_meds = _parse_ward_particulars(d.get("medicine_particulars"))
+        for m in raw_meds:
+            if not isinstance(m, dict):
+                continue
+            item_st = str(m.get("dispatch_status") or m.get("item_status") or "").strip().lower()
+            if item_st in ("dispatched", "substituted", "cancelled", "billed"):
+                continue
+            m_name = m.get("item_name") or pharm_map.get(m.get("item_id")) or pharm_map.get(str(m.get("item_id"))) or f"Medicine #{m.get('item_id')}"
+            req_qty = _to_float_safe(m.get("requested_qty") if m.get("requested_qty") is not None else (m.get("qty") or m.get("quantity") or 1))
+            disp_qty = _to_float_safe(m.get("dispatched_qty") or 0)
+            if item_st == "transferred":
+                st_tag = f"Transferred -> {m.get('transferred_to')}" if m.get("transferred_to") else "Transferred"
+            elif item_st == "partial" or disp_qty > 0:
+                st_tag = "Partial"
+            else:
+                st_tag = "Pending"
+            qty_txt = f"Req: {_fmt_qty(req_qty)}, Disp: {_fmt_qty(disp_qty)}" if disp_qty > 0 else f"Qty: {_fmt_qty(req_qty)}"
+            item_details.append(f"{m_name} ({qty_txt}) [{st_tag}]")
+
+        if not item_details and raw_meds:
+            # Fallback if request is still Processing/Pending even though items look handled
+            item_details.append(f"{len(raw_meds)} item(s) [{st_str}]")
+
+        pharm_bills.append({
+            "bill_no": b_label,
+            "date": dt_str,
+            "status": st_str,
+            "total": None,
+            "items": item_details
+        })
+        pharm_pending_items.append(f"{b_label} ({st_str}): {', '.join(item_details[:3])}" if item_details else f"{b_label} (Status: {st_str})")
+
     for d in pharm_pending_docs:
         b_num = d.get("bill_no") or d.get("Bill_id") or "Req"
+        if str(b_num).strip().upper() in seen_req_labels:
+            continue
         b_label = f"Bill #{b_num}" if not str(b_num).startswith("Bill") else str(b_num)
         dt_raw = d.get("bill_date") or d.get("created_date") or d.get("ward_request_date")
         dt_str = format_dt_to_ist(dt_raw)
@@ -4988,9 +5093,10 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         })
         pharm_pending_items.append(f"{b_label} ({st_str}): {', '.join(item_details[:3])}" if item_details else f"{b_label} (Status: {st_str})")
 
-    # Check unapproved returns in pharmacy
+    # Check unapproved returns in pharmacy (new hospital_wardrequest + legacy fallback)
     pharm_returns_pending_count = 0
-    for d in pharm_return_docs:
+    seen_return_labels = set()
+    for d in wr_return_docs + pharm_return_docs:
         rets = d.get("pending_returns", [])
         unapproved = []
         for r in rets:
@@ -5002,8 +5108,15 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
                 unapproved.append(r)
 
         if unapproved:
-            b_num = d.get("bill_no") or d.get("Bill_id") or "Req"
-            b_label = f"Bill #{b_num}" if not str(b_num).startswith("Bill") else str(b_num)
+            is_wr = "ward_request_id" in d or "request_no" in d
+            b_num = (d.get("request_no") or f"WR-{d.get('ward_request_id')}") if is_wr else (d.get("bill_no") or d.get("Bill_id") or "Req")
+            if str(b_num).strip().upper() in seen_return_labels:
+                continue
+            seen_return_labels.add(str(b_num).strip().upper())
+            if is_wr:
+                b_label = f"Req #{b_num}" if not str(b_num).startswith("Req") else str(b_num)
+            else:
+                b_label = f"Bill #{b_num}" if not str(b_num).startswith("Bill") else str(b_num)
             return_details = []
             for r in unapproved:
                 ret_items = r.get("items") if isinstance(r.get("items"), list) else [r]
@@ -5015,11 +5128,11 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
                     it_qty = it.get("return_qty") or it.get("returned_qty") or it.get("qty") or 1
                     it_batch = f" ({it.get('batch_number')})" if it.get("batch_number") else ""
                     it_reason = f" - Reason: {it.get('reason')}" if it.get("reason") else ""
-                    return_details.append(f"{it_name}{it_batch} (Return Qty: {it_qty}){it_reason}")
+                    return_details.append(f"{it_name}{it_batch} (Return Qty: {it_qty}){it_reason} [Return Pending]")
 
             if return_details:
                 pharm_returns_pending_count += len(return_details)
-                ret_dt_raw = d.get("bill_date") or d.get("created_date") or d.get("ward_request_date")
+                ret_dt_raw = d.get("ward_request_date") or d.get("bill_date") or d.get("created_date")
                 pharm_bills.append({
                     "bill_no": f"{b_label} - Return Request",
                     "date": format_dt_to_ist(ret_dt_raw),
@@ -5183,7 +5296,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
                 "icon": "bi-capsule",
                 "is_cleared": pharm_count == 0,
                 "pending_count": pharm_count,
-                "pending_bills_count": len(pharm_pending_docs),
+                "pending_bills_count": len(wr_pending_docs) + len(pharm_pending_docs),
                 "pending_returns_count": pharm_returns_pending_count,
                 "bills": pharm_bills,
                 "items": pharm_pending_items,
@@ -5415,8 +5528,14 @@ def return_medicine_ward_request(request):
                 continue
 
             if is_wr_doc:
+                cur_status_lc = str(current.get("dispatch_status") or "").strip().lower()
+                if cur_status_lc in ("substituted", "transferred", "deleted", "cancelled", "pending"):
+                    return Response(
+                        {"success": False, "error": f"Cannot return item {iid_str} with status '{cur_status_lc}'"},
+                        status=400,
+                    )
                 disp_qty = float(current.get("dispatched_qty") or 0)
-                if return_qty > disp_qty:
+                if disp_qty <= 0 or return_qty > disp_qty:
                     return Response(
                         {"success": False, "error": f"Return qty ({return_qty}) cannot exceed dispatched qty ({disp_qty}) for item {iid_str}"},
                         status=400,
@@ -6064,7 +6183,7 @@ def approve_ward_return(request):
 
                     {
 
-                        "$inc": {"sales_return_quantity": return_qty_val},
+                        "$inc": {"sales_return_quantity": return_qty},
 
                         "$set": {
 
@@ -6091,7 +6210,7 @@ def approve_ward_return(request):
 
                             Q(stock_id=stock_id_to_sync) | Q(id=stock_id_to_sync)
 
-                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty)
 
                     else:
 
@@ -6107,7 +6226,7 @@ def approve_ward_return(request):
 
                             p_filter = p_filter.filter(outlet_code=str(item_outlet).strip())
 
-                        p_filter.update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                        p_filter.update(sales_return_quantity=F("sales_return_quantity") + return_qty)
 
                 except Exception as sync_err:
 
@@ -6995,22 +7114,18 @@ def get_nursing_station_pharmacy_stock(request):
             or "SHB001"
         )
 
-        # Target pharmacy outlet resolution
+        # Target pharmacy outlet resolution (bill_type -> hospital_billtype.outlet_code takes precedence)
+        raw_bill_type = (
+            request.GET.get("bill_type")
+            or data.get("bill_type")
+            or ""
+        )
         raw_outlet = (
             request.GET.get("outlet_code")
             or request.GET.get("outlet")
             or data.get("outlet_code")
             or ""
         ).strip()
-
-        # Non-stock ward/station outlets
-        non_stock_outlets = {"OLET003", "OLET004", "OLET005"}
-        if not raw_outlet or raw_outlet.upper() in non_stock_outlets:
-            target_outlet = "OLET001"
-        elif raw_outlet.upper() == "ALL":
-            target_outlet = None  # Match all active stock outlets
-        else:
-            target_outlet = raw_outlet
 
         search_query = (
             request.GET.get("search")
@@ -7030,6 +7145,36 @@ def get_nursing_station_pharmacy_stock(request):
         mongo_uri = os.getenv("GLOBAL_DB_HOST")
         client = MongoClient(mongo_uri)
         db = client["HMS"]
+
+        resolved_bill_outlet = ""
+        if str(raw_bill_type).strip() != "":
+            bt_candidates = [str(raw_bill_type).strip()]
+            try:
+                bt_candidates.append(int(str(raw_bill_type).strip()))
+            except (ValueError, TypeError):
+                pass
+            bt_doc = db["hospital_billtype"].find_one(
+                {"bill_type": {"$in": bt_candidates}, "is_active": True},
+                {"outlet_code": 1, "_id": 0}
+            )
+            if bt_doc and bt_doc.get("outlet_code"):
+                resolved_bill_outlet = str(bt_doc.get("outlet_code")).strip()
+
+        effective_outlet = resolved_bill_outlet or raw_outlet
+        if not effective_outlet:
+            target_outlet = "OLET001"
+        elif effective_outlet.upper() == "ALL":
+            target_outlet = None  # Match all active stock outlets
+        else:
+            target_outlet = effective_outlet
+
+        outlet_name = "ALL OUTLETS"
+        if target_outlet:
+            outlet_doc = db["hospital_outlets"].find_one(
+                {"outlet_code": target_outlet},
+                {"outlet_name": 1, "_id": 0}
+            )
+            outlet_name = (outlet_doc or {}).get("outlet_name") or target_outlet
 
         def to_num(val, default=0.0):
             if val is None:
@@ -7055,10 +7200,37 @@ def get_nursing_station_pharmacy_stock(request):
         item_priority_map = {}
 
         if search_query:
+            pre_stock_scope = {}
+            if hospital_code and hospital_code != "system":
+                pre_stock_scope["hospital_code"] = hospital_code
+            if branch_code and branch_code != "system":
+                pre_stock_scope["branch_code"] = branch_code
+            if target_outlet:
+                pre_stock_scope["outlet_code"] = target_outlet
+            else:
+                pre_stock_scope["outlet_code"] = {"$in": ["OLET001", "OLET002"]}
+            if not include_zero:
+                pre_stock_scope["total_stock"] = {"$gt": 0}
+
+            outlet_item_ids = db["hospital_pharmacystock"].distinct("item_id", pre_stock_scope)
+            if not outlet_item_ids:
+                return Response({
+                    "success": True,
+                    "count": 0,
+                    "target_outlet": target_outlet or "ALL",
+                    "outlet_name": outlet_name,
+                    "data": []
+                }, status=200)
+
             item_match_base = {
                 "is_active": True,
-                "is_blocked": False
+                "is_blocked": False,
+                "item_id": {"$in": outlet_item_ids}
             }
+            if target_outlet == "OLET001":
+                item_match_base["IP_available"] = True
+            elif target_outlet == "OLET002":
+                item_match_base["OP_available"] = True
             if hospital_code and hospital_code != "system":
                 item_match_base["hospital_code"] = hospital_code
             if branch_code and branch_code != "system":
@@ -7115,6 +7287,7 @@ def get_nursing_station_pharmacy_stock(request):
                     "success": True,
                     "count": 0,
                     "target_outlet": target_outlet or "ALL",
+                    "outlet_name": outlet_name,
                     "data": []
                 }, status=200)
 
@@ -7178,6 +7351,10 @@ def get_nursing_station_pharmacy_stock(request):
                 "is_blocked": False,
                 "item_id": {"$in": stock_item_ids}
             }
+            if target_outlet == "OLET001":
+                item_match_base["IP_available"] = True
+            elif target_outlet == "OLET002":
+                item_match_base["OP_available"] = True
             if hospital_code and hospital_code != "system":
                 item_match_base["hospital_code"] = hospital_code
             if branch_code and branch_code != "system":
@@ -7266,6 +7443,7 @@ def get_nursing_station_pharmacy_stock(request):
             "success": True,
             "count": len(results),
             "target_outlet": target_outlet or "ALL",
+            "outlet_name": outlet_name,
             "data": results
         }, status=200)
 

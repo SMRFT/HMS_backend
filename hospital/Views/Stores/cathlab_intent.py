@@ -332,11 +332,36 @@ def create_cathlab_intent(request):
         if not raw_items:
             return Response({"error": "Items list cannot be empty"}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Validate stock availability for every requested item
+        item_ids_req = [str(it.get("item_id", "")).strip() for it in raw_items if it.get("item_id")]
+        stock_docs = {
+            str(d.get("item_id", "")).strip(): d
+            for d in hms_db["hospital_itemmaster"].find(
+                {"item_id": {"$in": item_ids_req}, "is_active": True},
+                {"item_id": 1, "itemName": 1, "total_quantity": 1, "approved_quantity": 1}
+            )
+        }
+
         clean_items = []
         for it in raw_items:
+            iid = str(it.get("item_id", "")).strip()
             qty = int(it.get("quantity") or 1)
+            sdoc = stock_docs.get(iid)
+            if not sdoc:
+                return Response(
+                    {"error": f"Item '{it.get('name') or iid}' not found or inactive in Item Master."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            tot = int(float(str(sdoc.get("total_quantity") or 0)))
+            appr = int(float(str(sdoc.get("approved_quantity") or 0)))
+            avail = max(0, tot - appr)
+            if avail <= 0 or qty > avail:
+                return Response(
+                    {"error": f"Insufficient stock for '{sdoc.get('itemName') or it.get('name') or iid}' (Available: {avail}, Requested: {qty})."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             clean_items.append({
-                "item_id": str(it.get("item_id", "")),
+                "item_id": iid,
                 "name": str(it.get("name") or it.get("itemName") or ""),
                 "hsn": str(it.get("hsn") or "-"),
                 "batch": str(it.get("batch") or ""),
@@ -584,11 +609,35 @@ def update_cathlab_intent(request, pk=None):
         if not raw_items:
             return Response({"error": "Items list cannot be empty"}, status=status.HTTP_400_BAD_REQUEST)
 
+        item_ids_req = [str(it.get("item_id", "")).strip() for it in raw_items if it.get("item_id")]
+        stock_docs = {
+            str(d.get("item_id", "")).strip(): d
+            for d in hms_db["hospital_itemmaster"].find(
+                {"item_id": {"$in": item_ids_req}, "is_active": True},
+                {"item_id": 1, "itemName": 1, "total_quantity": 1, "approved_quantity": 1}
+            )
+        }
+
         clean_items = []
         for it in raw_items:
+            iid = str(it.get("item_id", "")).strip()
             qty = int(it.get("quantity") or 1)
+            sdoc = stock_docs.get(iid)
+            if not sdoc:
+                return Response(
+                    {"error": f"Item '{it.get('name') or iid}' not found or inactive in Item Master."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            tot = int(float(str(sdoc.get("total_quantity") or 0)))
+            appr = int(float(str(sdoc.get("approved_quantity") or 0)))
+            avail = max(0, tot - appr)
+            if avail <= 0 or qty > avail:
+                return Response(
+                    {"error": f"Insufficient stock for '{sdoc.get('itemName') or it.get('name') or iid}' (Available: {avail}, Requested: {qty})."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             clean_items.append({
-                "item_id": str(it.get("item_id", "")),
+                "item_id": iid,
                 "name": str(it.get("name") or it.get("itemName") or ""),
                 "hsn": str(it.get("hsn") or "-"),
                 "batch": str(it.get("batch") or ""),
@@ -727,37 +776,75 @@ def get_cathlab_stock_report(request):
             }
         ).sort("itemName", 1))
 
-        item_map = {str(it.get("item_id", "")).strip(): it for it in items if it.get("item_id")}
+        # Optional filters (apply in_stock_only before querying GRNs to avoid scanning unneeded items)
+        search = (request.data.get("search") or request.GET.get("search") or "").strip().lower()
+        in_stock_only = request.data.get("in_stock_only") or request.GET.get("in_stock_only")
+        if isinstance(in_stock_only, str):
+            in_stock_only = in_stock_only.lower() in ["true", "1", "yes"]
+
+        total_items_count = len(items)
+        item_map = {}
+        for it in items:
+            iid = str(it.get("item_id", "")).strip()
+            if not iid:
+                continue
+            tot_stock = it.get("total_quantity", 0) or 0
+            appr_stock = it.get("approved_quantity", 0) or 0
+            if in_stock_only and max(0, tot_stock - appr_stock) <= 0:
+                continue
+            item_map[iid] = it
+
         all_item_ids = list(item_map.keys())
-
-        # Fetch GRNs containing these items
-        grns = list(grn_col.find(
-            {
-                "items.item_id": {"$in": all_item_ids},
-                "is_cancelled": {"$ne": True}
-            },
-            {
-                "grn_number": 1,
-                "date": 1,
-                "items": 1
-            }
-        ).sort("date", -1))
-
-        # Group batches by item_id
+        MAX_BATCHES_PER_ITEM = 5
         item_batches = {}
-        for g in grns:
-            grn_no = g.get("grn_number") or ""
-            grn_date = g.get("date")
-            formatted_date = (
-                grn_date.strftime("%Y-%m-%d")
-                if hasattr(grn_date, "strftime")
-                else str(grn_date)[:10] if grn_date else ""
-            )
 
-            for gi in (g.get("items") or []):
-                iid = str(gi.get("item_id", "")).strip()
-                if iid in item_map:
+        if all_item_ids:
+            # Stream GRNs newest-first with minimal projection and stop per item at 5 unique batches
+            grn_cursor = grn_col.find(
+                {
+                    "items.item_id": {"$in": all_item_ids},
+                    "is_cancelled": {"$ne": True}
+                },
+                {
+                    "_id": 0,
+                    "grn_number": 1,
+                    "date": 1,
+                    "items.item_id": 1,
+                    "items.batch": 1,
+                    "items.mrp": 1,
+                    "items.unitPrice": 1,
+                    "items.purchaseRate": 1,
+                    "items.purchaseCost": 1,
+                    "items.quantity": 1,
+                    "items.expiry": 1
+                }
+            ).sort("date", -1)
+
+            completed_items = set()
+            for g in grn_cursor:
+                if len(completed_items) >= len(all_item_ids):
+                    break
+
+                grn_no = g.get("grn_number") or ""
+                grn_date = g.get("date")
+                formatted_date = (
+                    grn_date.strftime("%Y-%m-%d")
+                    if hasattr(grn_date, "strftime")
+                    else str(grn_date)[:10] if grn_date else ""
+                )
+
+                for gi in (g.get("items") or []):
+                    iid = str(gi.get("item_id", "")).strip()
+                    if iid not in item_map or iid in completed_items:
+                        continue
                     b_val = str(gi.get("batch") or "").strip()
+                    if not b_val:
+                        continue
+
+                    batches_for_item = item_batches.setdefault(iid, [])
+                    if any(b["batch"] == b_val for b in batches_for_item):
+                        continue
+
                     mrp_val = gi.get("mrp")
                     if mrp_val is None or mrp_val == "":
                         mrp_val = gi.get("unitPrice") or 0
@@ -765,24 +852,20 @@ def get_cathlab_stock_report(request):
                     p_cost = gi.get("purchaseCost") or 0
                     qty_val = gi.get("quantity") or 0
 
-                    if iid not in item_batches:
-                        item_batches[iid] = []
+                    batches_for_item.append({
+                        "batch": b_val,
+                        "grn_number": grn_no,
+                        "grn_date": formatted_date,
+                        "mrp": float(str(mrp_val)) if mrp_val else 0,
+                        "purchase_rate": float(str(p_rate)) if p_rate else 0,
+                        "purchase_cost": float(str(p_cost)) if p_cost else 0,
+                        "quantity": float(str(qty_val)) if qty_val else 0,
+                        "expiry": gi.get("expiry") or ""
+                    })
+                    if len(batches_for_item) >= MAX_BATCHES_PER_ITEM:
+                        completed_items.add(iid)
 
-                    # Keep unique batches (most recent GRN date first)
-                    existing = next((b for b in item_batches[iid] if b["batch"] == b_val), None)
-                    if not existing and b_val:
-                        item_batches[iid].append({
-                            "batch": b_val,
-                            "grn_number": grn_no,
-                            "grn_date": formatted_date,
-                            "mrp": float(str(mrp_val)) if mrp_val else 0,
-                            "purchase_rate": float(str(p_rate)) if p_rate else 0,
-                            "purchase_cost": float(str(p_cost)) if p_cost else 0,
-                            "quantity": float(str(qty_val)) if qty_val else 0,
-                            "expiry": gi.get("expiry") or ""
-                        })
-
-        # Build clean item-wise report rows with multiple batches
+        # Build clean item-wise report rows with up to last 5 batches
         report_data = []
         for iid, it in item_map.items():
             tot_stock = it.get("total_quantity", 0) or 0
@@ -792,7 +875,7 @@ def get_cathlab_stock_report(request):
             hsn = it.get("hsn") or "-"
             unit_price = it.get("unit_price") or 0
 
-            batches = item_batches.get(iid, [])
+            batches = item_batches.get(iid, [])[:MAX_BATCHES_PER_ITEM]
             latest_b = batches[0] if batches else None
             
             top_mrp = latest_b["mrp"] if (latest_b and latest_b.get("mrp")) else (float(str(unit_price)) if unit_price else 0)
@@ -819,15 +902,7 @@ def get_cathlab_stock_report(request):
                 "batch_count": len(batches)
             })
 
-        # Optional filters
-        search = (request.data.get("search") or request.GET.get("search") or "").strip().lower()
-        in_stock_only = request.data.get("in_stock_only") or request.GET.get("in_stock_only")
-        if isinstance(in_stock_only, str):
-            in_stock_only = in_stock_only.lower() in ["true", "1", "yes"]
-
         filtered = report_data
-        if in_stock_only:
-            filtered = [r for r in filtered if r["stock"] > 0]
 
         if search:
             filtered = [
@@ -841,7 +916,7 @@ def get_cathlab_stock_report(request):
         return Response(clean_mongo_value({
             "status": "success",
             "count": len(filtered),
-            "total_items": len(item_map),
+            "total_items": total_items_count,
             "data": filtered
         }), status=status.HTTP_200_OK)
 

@@ -979,7 +979,7 @@ def all_consolidated_bill_report_api(request):
                 if not nm:
                     continue
                 if bt.get("billTypeNo"):
-                    by_no[str(bt["billTypeNo"]).strip()] = nm
+                    by_no[str(bt["billTypeNo"]).strip().upper()] = nm
                 if bt.get("bill_type") is not None:
                     by_id[str(bt["bill_type"]).strip()] = nm
             return by_no, by_id
@@ -993,7 +993,7 @@ def all_consolidated_bill_report_api(request):
             q = _outlet_q({"billed_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}})
             return list(db["hospital_billing"].find(q, {
                 "bill_number": 1, "bill_no": 1, "billed_date": 1, "created_date": 1,
-                "uhid": 1, "patient_name": 1, "patientname": 1, "bill_type": 1,
+                "uhid": 1, "patient_name": 1, "patientname": 1, "bill_type": 1, "billTypeNo": 1,
                 "total_fees": 1, "net_amount": 1, "discount_amount": 1, "discount": 1,
                 "payment_method": 1, "payment_mode": 1, "payment_status": 1,
                 "is_cancelled": 1, "is_active": 1, "cancelled_reason": 1, "outlet_code": 1
@@ -1004,7 +1004,7 @@ def all_consolidated_bill_report_api(request):
             return list(db["hospital_investbilling"].find(q, {
                 "investBillNo": 1, "bill_no": 1, "investBillDate": 1, "created_date": 1,
                 "uhid": 1, "ipNumber": 1, "patient_name": 1, "patientname": 1,
-                "billTypeNo": 1, "bill_type": 1, "finalPrice": 1, "total": 1, "discount": 1,
+                "billTypeNo": 1, "bill_type": 1, "item.billTypeNo": 1, "finalPrice": 1, "total": 1, "discount": 1,
                 "paymentMethod": 1, "payment_mode": 1, "paymentStatus": 1,
                 "is_cancelled": 1, "is_active": 1, "cancelled_reason": 1, "outlet_code": 1
             }))
@@ -1017,7 +1017,8 @@ def all_consolidated_bill_report_api(request):
             return list(db["hospital_dischargebilling"].find(q, {
                 "bill_no": 1, "bill_number": 1, "insurance_bill_number": 1,
                 "bill_date": 1, "discharge_date": 1, "uhid": 1, "ipNumber": 1, "ip_number": 1,
-                "patient_name": 1, "patientname": 1, "total_amount": 1, "net_amount": 1,
+                "patient_name": 1, "patientname": 1, "bill_type": 1, "billTypeNo": 1,
+                "total_amount": 1, "net_amount": 1,
                 "discount_amount": 1, "payment_method": 1, "payment_mode": 1,
                 "company_name": 1, "is_insurance_bill": 1, "status": 1,
                 "is_cancelled": 1, "cancelled_reason": 1, "outlet_code": 1
@@ -1031,7 +1032,8 @@ def all_consolidated_bill_report_api(request):
             })
             return list(db["hospital_pharmacybilling"].find(q, {
                 "bill_no": 1, "bill_date": 1, "uhid": 1, "inpatient_number": 1,
-                "patientname": 1, "patient_name": 1, "total_amount": 1, "net_amount": 1,
+                "patientname": 1, "patient_name": 1, "bill_type": 1, "billTypeNo": 1,
+                "total_amount": 1, "net_amount": 1,
                 "overall_discount_amount": 1, "discount_amount": 1,
                 "payment_mode": 1, "billing_mode": 1, "billing_status": 1,
                 "is_deleted": 1, "delete_reason": 1, "outlet_code": 1
@@ -1104,6 +1106,19 @@ def all_consolidated_bill_report_api(request):
                 return dt.strftime("%d/%m/%Y %I:%M %p"), dt.strftime("%Y-%m-%d %H:%M:%S")
             return str(raw or ""), str(raw or "")
 
+        def _resolve_bill_type(doc, fallback):
+            bt_id = doc.get("bill_type")
+            if bt_id is not None and str(bt_id).strip() in bt_id_map:
+                return bt_id_map[str(bt_id).strip()]
+            bt_no = str(doc.get("billTypeNo") or "").strip().upper()
+            if not bt_no and isinstance(doc.get("item"), list) and doc["item"]:
+                first_it = doc["item"][0]
+                if isinstance(first_it, dict):
+                    bt_no = str(first_it.get("billTypeNo") or "").strip().upper()
+            if bt_no and bt_no in bt_no_map:
+                return bt_no_map[bt_no]
+            return fallback
+
         rows = []
 
         # 1. Billing / Consultation
@@ -1127,13 +1142,14 @@ def all_consolidated_bill_report_api(request):
             uhid = str(b.get("uhid") or "").strip()
             pname = str(b.get("patient_name") or b.get("patientname") or p_map.get(uhid) or "Patient").strip()
             dt_disp, dt_sort = _fmt_dt(b.get("billed_date") or b.get("created_date"))
-            cat = bt_id_map.get(str(b.get("bill_type") or "").strip()) or "Consultation / Registration"
+            cat = _resolve_bill_type(b, "Consultation / Registration")
             rows.append({
                 "bill_no": bno,
                 "date": dt_disp,
                 "_sort": dt_sort,
                 "module": "Billing",
                 "category": cat,
+                "bill_type": cat,
                 "uhid": uhid or "—",
                 "ip_number": "—",
                 "patient_name": pname,
@@ -1167,13 +1183,14 @@ def all_consolidated_bill_report_api(request):
             uhid = str(inv.get("uhid") or "").strip()
             pname = str(inv.get("patient_name") or inv.get("patientname") or p_map.get(uhid) or "Patient").strip()
             dt_disp, dt_sort = _fmt_dt(inv.get("investBillDate") or inv.get("created_date"))
-            cat = bt_no_map.get(str(inv.get("billTypeNo") or "").strip()) or bt_id_map.get(str(inv.get("bill_type") or "").strip()) or "Investigation"
+            cat = _resolve_bill_type(inv, "Investigation")
             rows.append({
                 "bill_no": bno,
                 "date": dt_disp,
                 "_sort": dt_sort,
                 "module": "Investigation",
                 "category": cat,
+                "bill_type": cat,
                 "uhid": uhid or "—",
                 "ip_number": str(inv.get("ipNumber") or "—").strip() or "—",
                 "patient_name": pname,
@@ -1213,12 +1230,14 @@ def all_consolidated_bill_report_api(request):
             dt_disp, dt_sort = _fmt_dt(dis.get("bill_date") or dis.get("discharge_date"))
             comp = str(dis.get("company_name") or "").strip()
             pm_disp = f"{p_meth} ({comp})" if comp else p_meth
+            cat = _resolve_bill_type(dis, "DISCHARGE")
             rows.append({
                 "bill_no": bno,
                 "date": dt_disp,
                 "_sort": dt_sort,
                 "module": "Discharge",
-                "category": "DISCHARGE",
+                "category": cat,
+                "bill_type": cat,
                 "uhid": uhid or "—",
                 "ip_number": str(dis.get("ipNumber") or dis.get("ip_number") or "—").strip() or "—",
                 "patient_name": pname,
@@ -1253,12 +1272,14 @@ def all_consolidated_bill_report_api(request):
             uhid = str(pb.get("uhid") or "").strip()
             pname = str(pb.get("patientname") or pb.get("patient_name") or p_map.get(uhid) or "Pharmacy Patient").strip()
             dt_disp, dt_sort = _fmt_dt(pb.get("bill_date"))
+            cat = _resolve_bill_type(pb, f"PHARMACY ({pb.get('billing_mode') or 'DIRECT'})")
             rows.append({
                 "bill_no": bno,
                 "date": dt_disp,
                 "_sort": dt_sort,
                 "module": "Pharmacy",
-                "category": f"PHARMACY ({pb.get('billing_mode') or 'DIRECT'})",
+                "category": cat,
+                "bill_type": cat,
                 "uhid": uhid or "—",
                 "ip_number": str(pb.get("inpatient_number") or "—").strip() or "—",
                 "patient_name": pname,

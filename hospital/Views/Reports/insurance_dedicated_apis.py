@@ -1278,8 +1278,10 @@ def insurance_bills_status_api(request):
         dt_end = parse_date(to_date_str, is_end=True)
 
         query = {
-            "is_cancelled": {"$ne": True},
-            "status": {"$nin": ["Estimate", "Cancelled"]},
+            "$or": [
+                {"status": {"$ne": "Estimate"}},
+                {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+            ]
         }
         if dt_start and dt_end:
             dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
@@ -1295,7 +1297,8 @@ def insurance_bills_status_api(request):
             "advance_amount": 1, "paid_amount": 1, "settled_amount": 1, "disallowed_amount": 1, "due_amount": 1,
             "tds": 1, "tds_amount": 1, "paid_by_patient": 1, "despatch_date": 1, "settlement_date": 1,
             "settlement_duration": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1,
-            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "admissionDateTime": 1, "admission_date": 1,
+            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "sh_bill_number": 1, "bill_number": 1,
+            "is_insurance_bill": 1, "customer_type": 1, "payment_method": 1, "admissionDateTime": 1, "admission_date": 1,
             "dischargeDateTime": 1, "discharge_date": 1, "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
         }
         bills = list(hms_db['hospital_dischargebilling'].find(query, proj_dbill).sort([("bill_date", -1), ("_id", -1)]))
@@ -1376,16 +1379,52 @@ def insurance_bills_status_api(request):
         for b in bills:
             uhid = str(b.get('uhid') or '').strip()
             ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
-            raw_bill_no = str(b.get('bill_no') or b.get('bill_id') or '').strip()
-            bill_id = str(b.get('insurance_bill_number') or raw_bill_no).strip()
-
+            raw_bill_no = _valid_str(b.get('bill_no'), b.get('bill_number'), b.get('bill_id'), b.get('old_billno'))
             pat = pat_map.get(uhid, {})
             adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
-            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_uhid.get(uhid) or {}
+            sh_bill_no = _valid_str(
+                b.get('insurance_bill_number'),
+                b.get('sh_bill_number'),
+                b.get('sh_bill_no'),
+                ins_visit.get('insurance_bill_no'),
+                ins_visit.get('sh_bill_no'),
+                ins_visit.get('bill_number'),
+                raw_bill_no,
+            )
+            bill_id = sh_bill_no or raw_bill_no
+            if not bill_id and str(b.get('status') or '').strip().lower() == 'estimate':
+                continue
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or ins_visit
             ins_mem = mem_by_uhid.get(uhid) or {}
             ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
 
+            # Exclude explicit cash/general bills even if patient master has an insurance company
+            is_explicit_cash = (
+                b.get('is_insurance_bill') is False
+                and not _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), b.get('company_name'), b.get('insurance_company'))
+                and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                and not ins_claim
+                and not ins_visit
+                and not _valid_str(adm.get('insurance_company'), adm.get('company_name'), adm.get('company_code'))
+            )
+            if is_explicit_cash:
+                continue
+
             # Resolve Company Name cleanly
+            is_explicit_cash = (
+                b.get('is_insurance_bill') is False
+                and not _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), b.get('company_name'), b.get('insurance_company'))
+                and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                and not ins_claim
+                and not ins_visit
+                and not _valid_str(adm.get('insurance_company'), adm.get('company_name'), adm.get('company_code'))
+            )
+            if is_explicit_cash:
+                continue
+
             raw_comp = _valid_str(
                 ins_claim.get('insurance_company'),
                 b.get('company_name'),
@@ -1418,7 +1457,9 @@ def insurance_bills_status_api(request):
             comp = (comp or 'INSURANCE / CREDIT').strip().upper()
 
             if company_filter and company_filter.upper() != 'ALL':
-                if company_filter.upper() not in comp:
+                cf_up = company_filter.strip().upper()
+                resolved_cf = (resolve_insurance_company_name(hms_db, company_filter) or '').strip().upper()
+                if comp != cf_up and (not resolved_cf or comp != resolved_cf):
                     continue
 
             if comp not in grouped:
@@ -1466,12 +1507,16 @@ def insurance_bills_status_api(request):
                 ins_visit.get('referral_number'),
             ) or '-'
 
+            is_cancelled = bool(b.get('is_cancelled')) or str(b.get('status') or '').strip().lower() == 'cancelled'
+            is_estimate = (not is_cancelled) and (str(b.get('status') or '').strip().lower() == 'estimate')
+            status_val = 'CANCELLED' if is_cancelled else ('ESTIMATE / UNBILLED' if is_estimate else (_valid_str(ins_claim.get('claim_status'), b.get('status')) or 'BILLED').upper())
+
             b_amt = clean_num(b.get('total_amount') or b.get('bill_amount') or b.get('net_amount'))
             s_amt = clean_num(b.get('settled_amount') or ins_claim.get('approved_amount') or 0.0)
             tds_amt = clean_num(b.get('tds') or 0.0)
             paid_pat = clean_num(b.get('advance_amount') or b.get('paid_by_patient') or 0.0)
             d_amt = clean_num(b.get('disallowed_amount') or 0.0)
-            due_amt = clean_num(b.get('due_amount') if b.get('due_amount') is not None else max(0.0, b_amt - s_amt - d_amt - paid_pat))
+            due_amt = 0.0 if is_cancelled else clean_num(b.get('due_amount') if b.get('due_amount') is not None else max(0.0, b_amt - s_amt - d_amt - paid_pat))
 
             desp_dt = b.get('despatch_date')
             desp_str = desp_dt.strftime("%d/%m/%Y") if isinstance(desp_dt, datetime) else (_valid_str(desp_dt) or '-')
@@ -1500,6 +1545,7 @@ def insurance_bills_status_api(request):
                 "op_number": uhid,
                 "ip_number": ip_no,
                 "bill_id": bill_id,
+                "sh_bill_number": sh_bill_no or '-',
                 "patient_name": pname,
                 "card_number": card_no,
                 "service_no": service_no,
@@ -1513,7 +1559,9 @@ def insurance_bills_status_api(request):
                 "paid_by_patient": round(paid_pat, 2),
                 "disallowed_amount": round(d_amt, 2),
                 "due_amount": round(due_amt, 2),
-                "settlement_duration": _valid_str(b.get('settlement_duration')) or '-'
+                "settlement_duration": _valid_str(b.get('settlement_duration')) or '-',
+                "status": status_val,
+                "is_cancelled": is_cancelled,
             })
 
         for comp_items in grouped.values():
@@ -1575,8 +1623,10 @@ def insurance_branch_dues_api(request):
         dt_end = parse_date(to_date_str, is_end=True)
 
         query = {
-            "is_cancelled": {"$ne": True},
-            "status": {"$nin": ["Estimate", "Cancelled"]},
+            "$or": [
+                {"status": {"$ne": "Estimate"}},
+                {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+            ]
         }
         if dt_start and dt_end:
             dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
@@ -1592,7 +1642,8 @@ def insurance_branch_dues_api(request):
             "advance_amount": 1, "paid_amount": 1, "settled_amount": 1, "disallowed_amount": 1, "due_amount": 1,
             "tds": 1, "tds_amount": 1, "paid_by_patient": 1, "despatch_date": 1, "settlement_date": 1,
             "settlement_duration": 1, "id_card_number": 1, "service_number": 1, "claim_number": 1,
-            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "admissionDateTime": 1, "admission_date": 1,
+            "place": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "sh_bill_number": 1, "bill_number": 1,
+            "is_insurance_bill": 1, "customer_type": 1, "payment_method": 1, "admissionDateTime": 1, "admission_date": 1,
             "dischargeDateTime": 1, "discharge_date": 1, "status": 1, "old_billno": 1, "is_cancelled": 1, "_id": 0
         }
         bills = list(hms_db['hospital_dischargebilling'].find(query, proj_dbill).sort([("bill_date", -1), ("_id", -1)]))
@@ -1681,14 +1732,37 @@ def insurance_branch_dues_api(request):
         for b in bills:
             uhid = str(b.get('uhid') or '').strip()
             ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
-            raw_bill_no = str(b.get('bill_no') or b.get('bill_id') or '').strip()
-            bill_id = str(b.get('insurance_bill_number') or raw_bill_no).strip()
-
+            raw_bill_no = _valid_str(b.get('bill_no'), b.get('bill_number'), b.get('bill_id'), b.get('old_billno'))
             pat = pat_map.get(uhid, {})
             adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
-            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or visit_by_uhid.get(uhid) or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_uhid.get(uhid) or {}
+            sh_bill_no = _valid_str(
+                b.get('insurance_bill_number'),
+                b.get('sh_bill_number'),
+                b.get('sh_bill_no'),
+                ins_visit.get('insurance_bill_no'),
+                ins_visit.get('sh_bill_no'),
+                ins_visit.get('bill_number'),
+                raw_bill_no,
+            )
+            bill_id = sh_bill_no or raw_bill_no
+            if not bill_id and str(b.get('status') or '').strip().lower() == 'estimate':
+                continue
+            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or ins_visit
             ins_mem = mem_by_uhid.get(uhid) or {}
             ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
+
+            is_explicit_cash = (
+                b.get('is_insurance_bill') is False
+                and not _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), b.get('company_name'), b.get('insurance_company'))
+                and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                and not ins_claim
+                and not ins_visit
+                and not _valid_str(adm.get('insurance_company'), adm.get('company_name'), adm.get('company_code'))
+            )
+            if is_explicit_cash:
+                continue
 
             raw_comp = _valid_str(
                 ins_claim.get('insurance_company'),
@@ -1723,7 +1797,9 @@ def insurance_branch_dues_api(request):
             branch = _valid_str(b.get('branch_code'), b.get('branch'), adm.get('branch_code')) or 'SHB001'
 
             if company_filter and company_filter.upper() != 'ALL':
-                if company_filter.upper() not in comp:
+                cf_up = company_filter.strip().upper()
+                resolved_cf = (resolve_insurance_company_name(hms_db, company_filter) or '').strip().upper()
+                if comp != cf_up and (not resolved_cf or comp != resolved_cf):
                     continue
 
             if comp not in grouped:
@@ -1731,13 +1807,14 @@ def insurance_branch_dues_api(request):
             if branch not in grouped[comp]:
                 grouped[comp][branch] = []
 
+            is_cancelled = bool(b.get('is_cancelled')) or str(b.get('status') or '').strip().lower() == 'cancelled'
             b_amt = clean_num(b.get('total_amount') or b.get('bill_amount') or b.get('net_amount'))
             adv = clean_num(b.get('advance_amount') or 0.0)
             s_amt = clean_num(b.get('settled_amount') or ins_claim.get('approved_amount') or 0.0)
             tds_amt = clean_num(b.get('tds') or 0.0)
             paid_pat = clean_num(b.get('paid_by_patient') or adv or 0.0)
             d_amt = clean_num(b.get('disallowed_amount') or 0.0)
-            due_amt = clean_num(b.get('due_amount') if b.get('due_amount') is not None else max(0.0, b_amt - s_amt - d_amt - adv))
+            due_amt = 0.0 if is_cancelled else clean_num(b.get('due_amount') if b.get('due_amount') is not None else max(0.0, b_amt - s_amt - d_amt - adv))
 
             tot_bill += b_amt
             tot_advance += adv
@@ -1792,12 +1869,15 @@ def insurance_branch_dues_api(request):
                 b.get('sh_bill_number'),
                 b.get('sh_bill_no'),
                 b.get('insurance_bill_number'),
+                ins_visit.get('sh_bill_no'),
+                ins_visit.get('insurance_bill_no'),
+                raw_bill_no,
             ) or '-'
 
-            status_val = _valid_str(
+            status_val = 'CANCELLED' if is_cancelled else ('ESTIMATE / UNBILLED' if str(b.get('status') or '').strip().lower() == 'estimate' else (_valid_str(
                 ins_claim.get('claim_status'),
                 b.get('status'),
-            ) or 'BILLED'
+            ) or 'BILLED'))
 
             old_bno = _valid_str(
                 b.get('old_billno'),
@@ -1830,6 +1910,7 @@ def insurance_branch_dues_api(request):
                 "due_amount": round(due_amt, 2),
                 "settlement_duration": _valid_str(b.get('settlement_duration')) or '-',
                 "status": status_val.upper(),
+                "is_cancelled": is_cancelled,
                 "old_billno": old_bno,
             })
 

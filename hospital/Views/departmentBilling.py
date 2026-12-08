@@ -137,6 +137,58 @@ def _build_ip_search_query(ip_str):
         )
 
 
+def _get_insurance_member_uhids(uhid_list):
+    """
+    Return the uppercase set of UHIDs that exist in hospital_insurancemember or
+    hospital_insurancememberdependent (excluding soft-deleted records).
+    Uses a pooled MongoClient, background-created indexes, and batched $in queries
+    with minimal projection to keep op_patient_detail_by_uhid fast.
+    """
+    clean_uhids = [str(u).strip() for u in (uhid_list or []) if u and str(u).strip()]
+    if not clean_uhids:
+        return set()
+
+    variants = list({
+        v
+        for u in clean_uhids
+        for v in (u, u.upper(), u.lower())
+    })
+    try:
+        client = _get_report_mongo_client()
+        _ensure_report_indexes(client)
+        hms_db = client['HMS']
+        matched = set()
+        proj = {"uhid": 1, "_id": 0}
+
+        for doc in hms_db['hospital_insurancemember'].find(
+            {"uhid": {"$in": variants}, "is_active": {"$ne": False}},
+            proj,
+        ):
+            u_val = str(doc.get('uhid') or '').strip().upper()
+            if u_val:
+                matched.add(u_val)
+
+        remaining = [u for u in clean_uhids if u.upper() not in matched]
+        if remaining:
+            rem_variants = list({
+                v
+                for u in remaining
+                for v in (u, u.upper(), u.lower())
+            })
+            for doc in hms_db['hospital_insurancememberdependent'].find(
+                {"uhid": {"$in": rem_variants}, "is_active": {"$ne": False}},
+                proj,
+            ):
+                u_val = str(doc.get('uhid') or '').strip().upper()
+                if u_val:
+                    matched.add(u_val)
+
+        return matched
+    except Exception as ex:
+        print("Insurance member check error:", ex)
+        return set()
+
+
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
 def op_patient_detail_by_uhid(request, uhid):
@@ -203,6 +255,8 @@ def op_patient_detail_by_uhid(request, uhid):
                 except Exception:
                     pass
 
+            member_uhids = _get_insurance_member_uhids(uhid_list)
+
             for p in patient_data:
                 p_uhid = str(p.get("uhid") or "").strip()
                 if p_uhid in active_admissions or p_uhid.upper() in active_admissions:
@@ -218,6 +272,8 @@ def op_patient_detail_by_uhid(request, uhid):
                     p["admitted"] = False
                     p["is_admitted"] = False
                     p["is_discharged"] = True
+
+                p["member"] = p_uhid.upper() in member_uhids if p_uhid else False
 
                 cc = (p.get('company_code') or '').strip()
                 if cc and cc in insurance_map:
@@ -263,6 +319,10 @@ def op_patient_detail_by_uhid(request, uhid):
             data['company_name'] = insurance.company_name if insurance else None
         else:
             data['company_name'] = None
+
+        p_uhid_single = str(data.get('uhid') or getattr(patient, 'uhid', '') or '').strip()
+        member_uhids = _get_insurance_member_uhids([p_uhid_single]) if p_uhid_single else set()
+        data['member'] = p_uhid_single.upper() in member_uhids if p_uhid_single else False
 
         return Response(data)
 
@@ -313,6 +373,8 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                         insurance_map[ins.company_code] = ins.company_name
                 except Exception:
                     pass
+
+            member_uhids = _get_insurance_member_uhids(adm_uhids)
 
             results_list = []
             for adm in admissions:
@@ -372,6 +434,7 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                     'is_admitted': getattr(adm, 'is_admitted', False),
                     'is_discharged': adm.is_discharged,
                     'admitted': getattr(adm, 'is_admitted', False) and not adm.is_discharged,
+                    'member': str(adm.uhid or '').strip().upper() in member_uhids,
                     'is_high_risk': bool(getattr(adm, 'is_high_risk', False)),
                     'high_risk_reason': getattr(adm, 'high_risk_reason', '') or '',
                     'high_risk_date': getattr(adm, 'high_risk_date', None).isoformat() if hasattr(getattr(adm, 'high_risk_date', None), 'isoformat') else (str(getattr(adm, 'high_risk_date', '')) if getattr(adm, 'high_risk_date', None) else None),
@@ -470,6 +533,9 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                 adm_date = dt_ist.strftime("%Y-%m-%d")
                 adm_time = dt_ist.strftime("%H:%M")
 
+        adm_uhid_single = str(admission.uhid or '').strip()
+        member_uhids = _get_insurance_member_uhids([adm_uhid_single]) if adm_uhid_single else set()
+
         response_data = {
             'ipNumber': admission.ipNumber,
             'ipserial_number': admission.ipserial_number,
@@ -486,6 +552,8 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
             'reasonForAdmission': admission.reasonForAdmission,
             'is_discharged': admission.is_discharged,
             'is_admitted': getattr(admission, 'is_admitted', False),
+            'admitted': bool(getattr(admission, 'is_admitted', False) and not admission.is_discharged and not getattr(admission, 'is_cancelled', False)),
+            'member': adm_uhid_single.upper() in member_uhids if adm_uhid_single else False,
             'is_high_risk': bool(getattr(admission, 'is_high_risk', False)),
             'high_risk_reason': getattr(admission, 'high_risk_reason', '') or '',
             'high_risk_date': getattr(admission, 'high_risk_date', None).isoformat() if hasattr(getattr(admission, 'high_risk_date', None), 'isoformat') else (str(getattr(admission, 'high_risk_date', '')) if getattr(admission, 'high_risk_date', None) else None),
@@ -1712,6 +1780,8 @@ def _ensure_report_indexes(client):
         ('HMS', 'hospital_investrefund', [("investBillNo", 1), ("is_active", 1)], 'rpt_refund_billno_active'),
         ('HMS', 'hospital_patient', [("uhid", 1)], 'rpt_patient_uhid'),
         ('HMS', 'hospital_billtype', [("bill_type", 1)], 'rpt_billtype'),
+        ('HMS', 'hospital_insurancemember', [("uhid", 1)], 'idx_ins_member_uhid'),
+        ('HMS', 'hospital_insurancememberdependent', [("uhid", 1)], 'idx_ins_member_dep_uhid'),
         ('Global', 'backend_diagnostics_profile', [("employeeId", 1)], 'rpt_profile_empid'),
     ]
 
