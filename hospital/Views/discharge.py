@@ -588,6 +588,8 @@ def _sync_mongo_items_array(obj_or_id, raw_items=None):
             update_dict["bill_type"] = int(getattr(obj, "bill_type")) if getattr(obj, "bill_type", None) is not None else 2
             if getattr(obj, "pharmacy_medicines", None) is not None:
                 update_dict["pharmacy_medicines"] = obj.pharmacy_medicines
+            if getattr(obj, "lab_investigations", None) is not None:
+                update_dict["lab_investigations"] = obj.lab_investigations
 
             if getattr(obj, "bill_no", None) is not None:
                 update_dict["bill_no"] = str(obj.bill_no).replace("/", "") if obj.bill_no else None
@@ -1342,6 +1344,7 @@ def _format_raw_bill_doc(doc, patient_map=None, adm_map=None, ins_map=None, emp_
         "sales_return":      _to_float(doc.get("sales_return")),
         "medicines_amount":  _to_float(doc.get("medicines_amount")),
         "pharmacy_medicines": doc.get("pharmacy_medicines") or [],
+        "lab_investigations": doc.get("lab_investigations") or [],
         "implant_amount":    _to_float(doc.get("implant_amount")),
         "taxable_amount":    _to_float(doc.get("taxable_amount")),
         "non_tax_amount":    _to_float(doc.get("non_tax_amount")),
@@ -1427,6 +1430,7 @@ def _obj_to_dict(obj):
         "sales_return": getattr(obj, "sales_return", None),
         "medicines_amount": getattr(obj, "medicines_amount", None),
         "pharmacy_medicines": getattr(obj, "pharmacy_medicines", None) or [],
+        "lab_investigations": getattr(obj, "lab_investigations", None) or [],
         "implant_amount": getattr(obj, "implant_amount", 0),
         "taxable_amount": getattr(obj, "taxable_amount", None),
         "non_tax_amount": getattr(obj, "non_tax_amount", None),
@@ -1504,6 +1508,12 @@ def _apply_fields(obj, data, existing=None, request=None):
         obj.pharmacy_medicines = raw_pm
     elif existing and getattr(existing, "pharmacy_medicines", None):
         obj.pharmacy_medicines = existing.pharmacy_medicines
+
+    raw_li = data.get("lab_investigations")
+    if raw_li is not None:
+        obj.lab_investigations = raw_li
+    elif existing and getattr(existing, "lab_investigations", None):
+        obj.lab_investigations = existing.lab_investigations
 
     items_sum = sum(_to_float(it.get("amount", 0)) for it in items)
     meds_val  = flt("medicines_amount")
@@ -3267,6 +3277,7 @@ def search_discharge_patient(request):
                 "patient": patient_info,
                 "invest_items": [],
                 "pharmacy_medicines": pharmacy_medicines,
+                "lab_investigations": [],
             }
         })
 
@@ -3481,6 +3492,8 @@ def search_discharge_patient(request):
                 ]
             }
 
+        lab_investigations = []
+        total_lab_amt = 0.0
         if inv_q:
             bills = list(db["hospital_investbilling"].find(inv_q))
 
@@ -3614,6 +3627,7 @@ def search_discharge_patient(request):
                     print(f"Error querying insurance package collections: {e}")
 
             grouped_invest_map = {}
+            grouped_lab_map = {}
 
             for bill, parsed_items in parsed_bills:
                 bill_no = bill.get("investBillNo", "")
@@ -3691,9 +3705,10 @@ def search_discharge_patient(request):
                         resolved_pkg_name = str(it.get("packageName", "") or bill.get("packageName", "")).strip()
 
                     # Group duplicate investigation items by itemName and price
+                    target_map = grouped_lab_map if is_lab else grouped_invest_map
                     g_key = (item_name.upper(), round(price, 2))
-                    if item_name and g_key in grouped_invest_map:
-                        existing = grouped_invest_map[g_key]
+                    if item_name and g_key in target_map:
+                        existing = target_map[g_key]
                         existing["quantity"] += qty
                         existing["discount"] += disc
                         existing["amount"] = max(0.0, round(existing["price"] * existing["quantity"] - existing["discount"], 2))
@@ -3724,11 +3739,44 @@ def search_discharge_patient(request):
                             "payment_status": bill.get("paymentStatus", ""),
                             "package_name":   resolved_pkg_name,
                             "source":         "hospital_investbilling",
+                            "is_lab":         is_lab,
                         }
                         if item_name:
-                            grouped_invest_map[g_key] = new_inv
+                            target_map[g_key] = new_inv
 
             invest_items.extend(list(grouped_invest_map.values()))
+            lab_investigations = list(grouped_lab_map.values())
+            total_lab_amt = round(sum(_to_float(x.get("amount", 0)) for x in lab_investigations), 2)
+            if total_lab_amt > 0:
+                lab_bill_nos = []
+                for li in lab_investigations:
+                    for bn in str(li.get("invest_bill_no") or "").split(","):
+                        bn_s = bn.strip()
+                        if bn_s and bn_s not in lab_bill_nos:
+                            lab_bill_nos.append(bn_s)
+                invest_items.append({
+                    "invest_bill_no": ", ".join(lab_bill_nos) or "LAB01",
+                    "bill_object_id": "",
+                    "itemName":       "LAB CHARGES",
+                    "name":           "LAB CHARGES",
+                    "code":           "LAB01",
+                    "price":          total_lab_amt,
+                    "rate":           str(total_lab_amt),
+                    "quantity":       1,
+                    "discount":       0,
+                    "amount":         total_lab_amt,
+                    "billTypeNo":     "LAB01",
+                    "bill_type":      16,
+                    "test_id":        None,
+                    "doctor":         "",
+                    "payment_status": "Pending",
+                    "package_name":   "",
+                    "source":         "hospital_investbilling",
+                    "category":       "INVESTIGATIONS / LABORATORY CHARGES",
+                })
+
+        patient_info["lab_amount"] = total_lab_amt
+        patient_info["lab_investigations"] = lab_investigations
 
         # ── 2. hospital_patientdietorder (EXCLUDED) ───────────────────────────
         # Note: Diet food collection is excluded from discharge billing because
@@ -4172,6 +4220,7 @@ def search_discharge_patient(request):
             "patient": patient_info,
             "invest_items": invest_items,
             "pharmacy_medicines": pharmacy_medicines,
+            "lab_investigations": lab_investigations,
         }
     })
 

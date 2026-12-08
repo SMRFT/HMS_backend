@@ -3888,27 +3888,13 @@ def update_mainblock_pendingbills(request):
                         norm_iid = i_id
 
                     stk_filter = {
-                        "outlet_code": m_outlet,
-                        "item_id": norm_iid,
-                        "batch_number": b_num
+                        "outlet_code": str(m_outlet).strip(),
+                        "hospital_code": str(hospital_code).strip(),
+                        "branch_code": str(branch_code).strip(),
+                        "item_id": {"$in": [norm_iid, str(norm_iid)]},
+                        "batch_number": b_num,
                     }
-                    if hospital_code:
-                        stk_filter["hospital_code"] = hospital_code
-                    if branch_code:
-                        stk_filter["branch_code"] = branch_code
-
-                    stock = stock_col.find_one(stk_filter)
-                    if not stock:
-                        stock = stock_col.find_one({
-                            "outlet_code": m_outlet,
-                            "item_id": {"$in": [norm_iid, str(norm_iid)]},
-                            "batch_number": b_num
-                        })
-                    if not stock:
-                        stock = stock_col.find_one({
-                            "item_id": {"$in": [norm_iid, str(norm_iid)]},
-                            "batch_number": b_num
-                        })
+                    stock = stock_col.find_one(stk_filter) if (hospital_code and branch_code and m_outlet) else None
 
                     if stock:
                         curr_blocked = float(stock.get("blocked_quantity", 0) or 0)
@@ -3919,11 +3905,6 @@ def update_mainblock_pendingbills(request):
                         stock_col.update_one(
                             {"_id": stock["_id"]},
                             {"$inc": inc_data}
-                        )
-                    else:
-                        stock_col.update_one(
-                            stk_filter,
-                            {"$inc": {"sold_quantity": qty_to_deduct, "blocked_quantity": -qty_to_deduct}}
                         )
 
                 discharge_col.update_one(
