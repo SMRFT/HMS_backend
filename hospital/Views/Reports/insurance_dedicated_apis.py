@@ -926,11 +926,51 @@ def lab_abstract_api(request):
         doc_name = resolve_doctor_display_name(doc_raw, global_db, fallback_name=fallback_doc)
         comp_name = (adm.get('insurance_company') if adm else '') or (pat.get('company_name') if pat else '') or ''
 
+        raw_age = (pat.get('age') if pat else None) if (pat and pat.get('age') is not None) else (adm.get('age') if adm else None)
+        age_str = ""
+        if raw_age is not None and str(raw_age).strip() != "":
+            try:
+                f_age = float(raw_age)
+                age_str = str(int(f_age)) if f_age.is_integer() else str(f_age)
+            except Exception:
+                age_str = str(raw_age).strip()
+        gender_str = str((pat.get('gender') or pat.get('sex') if pat else '') or (adm.get('gender') or adm.get('sex') if adm else '') or '').strip()
+        if age_str and gender_str:
+            age_gender = f"{age_str} / {gender_str}"
+        else:
+            age_gender = age_str or gender_str or ""
+
+        def _fmt_ist_date(val):
+            if not val:
+                return ""
+            if isinstance(val, datetime):
+                return (val + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y")
+            return str(val).strip()[:10]
+
+        adm_dt = adm.get('admissionDateTime') if adm else None
+        dis_dt = adm.get('dischargeDateTime') if adm else None
+        if not dis_dt and target_ip:
+            dis_doc = hms_db['hospital_dischargebilling'].find_one(
+                {"$or": [{"ip_number": target_ip}, {"ipNumber": target_ip}], "is_cancelled": {"$ne": True}},
+                {"dischargeDateTime": 1, "discharge_date": 1, "_id": 0}
+            )
+            if dis_doc:
+                dis_dt = dis_doc.get('dischargeDateTime') or dis_doc.get('discharge_date')
+
+        admitted_date_str = _fmt_ist_date(adm_dt)
+        discharge_date_str = _fmt_ist_date(dis_dt)
+
         patient_info = {
             "patient_name": pname,
             "ip_number": target_ip,
             "op_number": target_uhid,
             "uhid": target_uhid,
+            "age": age_str,
+            "gender": gender_str,
+            "age_gender": age_gender,
+            "admitted_date": admitted_date_str,
+            "admission_date": admitted_date_str,
+            "discharge_date": discharge_date_str,
             "doctor_name": doc_name,
             "doctor": doc_name,
             "company": comp_name,
