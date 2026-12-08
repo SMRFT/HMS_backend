@@ -9678,46 +9678,56 @@ def PharmacyItemPatientAnalysis(request):
             target_item_ids.add(str(selected_item_id).strip())
 
             # Fetch its meta
-            for it in pi_col.find({"item_id": {"$in": list(target_item_ids)}}):
+            for it in pi_col.find({"item_id": {"$in": list(target_item_ids)}}, {"item_id": 1, "item_name": 1}):
                 iid = it.get("item_id")
                 searched_items_meta[iid] = it.get("item_name", "")
                 searched_items_meta[str(iid)] = it.get("item_name", "")
 
-        elif search_item:
-            tokens = [t for t in re.split(r'\s+', search_item) if t]
-            token_regex = ".*".join([re.escape(t) for t in tokens])
+        # Also resolve matching item_ids by search_item (or selected item's name) so duplicate catalog IDs are included
+        effective_search_name = search_item or next((v for v in searched_items_meta.values() if v), "")
+        token_regex = ""
+        if effective_search_name:
+            tokens = [t for t in re.split(r'[\s.,/\-_]+', effective_search_name) if t]
+            token_regex = ".*".join([re.escape(t) for t in tokens]) if tokens else re.escape(effective_search_name)
             cat_query = {
                 "$or": [
-                    {"item_name": {"$regex": re.escape(search_item), "$options": "i"}},
+                    {"item_name": {"$regex": re.escape(effective_search_name), "$options": "i"}},
                     {"item_name": {"$regex": token_regex, "$options": "i"}},
                 ]
             }
-            if search_item.isdigit():
-                cat_query["$or"].append({"item_id": int(search_item)})
+            if effective_search_name.isdigit():
+                cat_query["$or"].append({"item_id": int(effective_search_name)})
 
-            for it in pi_col.find(cat_query, {"item_id": 1, "item_name": 1}).limit(100):
+            for it in pi_col.find(cat_query, {"item_id": 1, "item_name": 1}).limit(500):
                 iid = it.get("item_id")
-                target_item_ids.add(iid)
-                target_item_ids.add(str(iid))
-                searched_items_meta[iid] = it.get("item_name", "")
-                searched_items_meta[str(iid)] = it.get("item_name", "")
+                if iid is not None:
+                    target_item_ids.add(iid)
+                    target_item_ids.add(str(iid))
+                    searched_items_meta[iid] = it.get("item_name", "")
+                    searched_items_meta[str(iid)] = it.get("item_name", "")
 
-            # Also check pharmacystock if few found
-            if len(target_item_ids) < 5:
-                for stk in ps_col.find({"item_name": {"$regex": re.escape(search_item), "$options": "i"}}, {"item_id": 1, "item_name": 1}).limit(50):
-                    iid = stk.get("item_id")
-                    if iid:
-                        target_item_ids.add(iid)
-                        target_item_ids.add(str(iid))
-                        if iid not in searched_items_meta:
-                            searched_items_meta[iid] = stk.get("item_name", "")
-                            searched_items_meta[str(iid)] = stk.get("item_name", "")
+            for stk in ps_col.find(
+                {"$or": [
+                    {"item_name": {"$regex": re.escape(effective_search_name), "$options": "i"}},
+                    {"item_name": {"$regex": token_regex, "$options": "i"}},
+                ]},
+                {"item_id": 1, "item_name": 1},
+            ).limit(200):
+                iid = stk.get("item_id")
+                if iid is not None:
+                    target_item_ids.add(iid)
+                    target_item_ids.add(str(iid))
+                    if iid not in searched_items_meta:
+                        searched_items_meta[iid] = stk.get("item_name", "")
+                        searched_items_meta[str(iid)] = stk.get("item_name", "")
 
-        # If specific items were found from catalog search, add condition to billing query
-        if target_item_ids:
-            query["medicine_particulars.item_id"] = {"$in": list(target_item_ids)}
-        elif is_specific_search and search_item:
-            query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
+        # Only pre-filter MongoDB by item_id when querying All Dates (when a date range is given,
+        # fetch all bills in that range just like the unfiltered view and match in Python so nothing is missed)
+        if from_date_str.lower() == "all" and to_date_str.lower() == "all":
+            if target_item_ids:
+                query["medicine_particulars.item_id"] = {"$in": list(target_item_ids)}
+            elif is_specific_search and search_item:
+                query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
 
         # Fetch Bills (sorted by bill_date desc, created_date desc) with projection for speed
         bill_projection = {
@@ -9790,10 +9800,16 @@ def PharmacyItemPatientAnalysis(request):
 
                 # Check if matches target items if specific search was conducted
                 if is_specific_search:
+                    resolved_name = m_name or searched_items_meta.get(raw_iid) or searched_items_meta.get(str(raw_iid)) or ""
                     matched = False
                     if target_item_ids and (raw_iid in target_item_ids or str(raw_iid) in target_item_ids):
                         matched = True
-                    elif search_item and m_name and re.search(re.escape(search_item), m_name, re.IGNORECASE):
+                    elif effective_search_name and resolved_name and (
+                        re.search(re.escape(effective_search_name), resolved_name, re.IGNORECASE)
+                        or (token_regex and re.search(token_regex, resolved_name, re.IGNORECASE))
+                    ):
+                        matched = True
+                    elif effective_search_name and raw_iid is not None and str(raw_iid) == effective_search_name:
                         matched = True
                     if not matched:
                         continue
