@@ -180,10 +180,10 @@ def get_daily_summary_data(client, from_date_str=None, to_date_str=None):
         adm_dt_iso = adm_dt.isoformat() if isinstance(adm_dt, datetime) else str(adm_dt) if adm_dt else None
         
         room_list = a.get("room_details") or []
-        room_info = room_list[-1] if isinstance(room_list, list) and room_list else {}
+        room_info = next((r for r in room_list if isinstance(r, dict) and r.get("is_roomActive") is True), None) or (room_list[-1] if isinstance(room_list, list) and room_list else {})
         room_no = room_info.get("roomNo") or room_info.get("roomNumber") or room_info.get("room_number") or "—"
         bed_no  = room_info.get("bedNo") or room_info.get("bedNumber") or room_info.get("bed_number") or "—"
-        room_cat= room_info.get("roomCategory") or room_info.get("category") or "General"
+        room_cat= room_info.get("room_category") or room_info.get("roomCategory") or room_info.get("category") or "General"
         
         adv_list = a.get("advance_payments") or []
         adv_total = sum(safe_float(adv.get("amount") or adv.get("advance_amount")) for adv in adv_list if isinstance(adv, dict))
@@ -227,8 +227,18 @@ def get_daily_summary_data(client, from_date_str=None, to_date_str=None):
         "is_discharged": True,
         "is_cancelled": {"$ne": True},
         "$or": [
-            {"lastmodified_date": {"$gte": start_utc, "$lte": end_utc}},
-            {"lastmodified_date": {"$gte": start_ist, "$lte": end_ist}},
+            {"dischargeDateTime": {"$gte": start_utc, "$lte": end_utc}},
+            {"dischargeDateTime": {"$gte": start_ist, "$lte": end_ist}},
+            {"dischargeDateTime": {"$gte": from_str, "$lte": to_str + "T23:59:59"}},
+            {
+                "$and": [
+                    {"$or": [{"dischargeDateTime": None}, {"dischargeDateTime": {"$exists": False}}]},
+                    {"$or": [
+                        {"lastmodified_date": {"$gte": start_utc, "$lte": end_utc}},
+                        {"lastmodified_date": {"$gte": start_ist, "$lte": end_ist}},
+                    ]}
+                ]
+            },
         ]
     }))
     
@@ -284,24 +294,54 @@ def get_daily_summary_data(client, from_date_str=None, to_date_str=None):
         seen_dis_ips.add(ip)
         uhid = a.get("uhid")
         pt_info = pt_map.get(uhid, {})
-        
-        discharges_list.append({
-            "discharge_id": None,
-            "ipNumber": ip,
-            "uhid": uhid,
-            "name": pt_info.get("name") or uhid,
-            "age": pt_info.get("age"),
-            "gender": pt_info.get("gender") or "—",
-            "mobilePhone": pt_info.get("mobilePhone") or "—",
-            "bill_no": "—",
-            "bill_date": from_str,
-            "status": "Discharged",
-            "total_amount": 0,
-            "discount_amount": 0,
-            "advance_amount": 0,
-            "net_amount": 0,
-            "discharged_by": a.get("lastmodified_by") or resolve_doctor(a.get("admittingDoctor")) or "Staff",
-        })
+        linked_dis = discharge_coll.find_one(
+            {
+                "$or": [{"ipNumber": ip}, {"ip_number": ip}],
+                "is_cancelled": {"$ne": True},
+                "status": {"$nin": ["Estimate", "estimate", "Cancelled", "cancelled"]},
+            },
+            sort=[("discharge_id", -1)],
+        )
+        if linked_dis:
+            b_date = linked_dis.get("bill_date") or a.get("dischargeDateTime") or from_str
+            b_date_iso = b_date.isoformat() if isinstance(b_date, datetime) else str(b_date)
+            discharges_list.append({
+                "discharge_id": linked_dis.get("discharge_id"),
+                "ipNumber": ip,
+                "uhid": uhid,
+                "name": pt_info.get("name") or uhid,
+                "age": pt_info.get("age"),
+                "gender": pt_info.get("gender") or "—",
+                "mobilePhone": pt_info.get("mobilePhone") or "—",
+                "bill_no": linked_dis.get("bill_no") or linked_dis.get("estimate_number") or f"DIS-{linked_dis.get('discharge_id')}",
+                "bill_date": b_date_iso,
+                "status": linked_dis.get("status") or "Billed",
+                "total_amount": safe_float(linked_dis.get("total_amount")),
+                "discount_amount": safe_float(linked_dis.get("discount_amount")),
+                "advance_amount": safe_float(linked_dis.get("advance_amount")),
+                "net_amount": safe_float(linked_dis.get("net_amount")),
+                "discharged_by": linked_dis.get("created_by") or a.get("lastmodified_by") or "Staff",
+            })
+        else:
+            d_dt = a.get("dischargeDateTime")
+            d_dt_iso = d_dt.isoformat() if isinstance(d_dt, datetime) else (str(d_dt) if d_dt else from_str)
+            discharges_list.append({
+                "discharge_id": None,
+                "ipNumber": ip,
+                "uhid": uhid,
+                "name": pt_info.get("name") or uhid,
+                "age": pt_info.get("age"),
+                "gender": pt_info.get("gender") or "—",
+                "mobilePhone": pt_info.get("mobilePhone") or "—",
+                "bill_no": "—",
+                "bill_date": d_dt_iso,
+                "status": "Discharged",
+                "total_amount": 0,
+                "discount_amount": 0,
+                "advance_amount": 0,
+                "net_amount": 0,
+                "discharged_by": a.get("lastmodified_by") or resolve_doctor(a.get("admittingDoctor")) or "Staff",
+            })
 
     # Recent previews (10 most recent of each for quick reference)
     recent_reg = []
@@ -328,7 +368,7 @@ def get_daily_summary_data(client, from_date_str=None, to_date_str=None):
         pt_info = pt_map.get(u, {})
         adm_dt = a.get("admissionDateTime")
         room_list = a.get("room_details") or []
-        room_info = room_list[-1] if isinstance(room_list, list) and room_list else {}
+        room_info = next((r for r in room_list if isinstance(r, dict) and r.get("is_roomActive") is True), None) or (room_list[-1] if isinstance(room_list, list) and room_list else {})
         recent_adm.append({
             "ipNumber": ip,
             "uhid": u,
@@ -449,6 +489,17 @@ def patient_inquiry_view(request):
                     ])
 
             matched_docs = list(patient_coll.find({"$or": mongo_match_or}).sort("created_date", -1).limit(100))
+            if not is_mobile_like and len(matched_docs) < 100:
+                ip_adm_uhids = [
+                    ad.get("uhid")
+                    for ad in admission_coll.find(
+                        {"ipNumber": {"$regex": re.escape(raw_query), "$options": "i"}, "is_cancelled": {"$ne": True}},
+                        {"uhid": 1}
+                    ).limit(50)
+                    if ad.get("uhid")
+                ]
+                if ip_adm_uhids:
+                    matched_docs.extend(list(patient_coll.find({"uhid": {"$in": ip_adm_uhids}})))
             seen_m_uhids = set()
             unique_docs = []
             for pd in matched_docs:
@@ -667,8 +718,10 @@ def patient_inquiry_view(request):
         invest_docs = list(invest_coll.find({
             "$and": [
                 {"$or": invest_or_clauses},
+                {"is_active": {"$ne": False}},
                 {"is_deleted": {"$ne": True}},
                 {"is_cancelled": {"$ne": True}},
+                {"status": {"$nin": ["Cancelled", "cancelled", "CANCELLED"]}},
                 {"paymentStatus": {"$nin": ["Cancelled", "cancelled", "CANCELLED"]}},
             ]
         }).sort("investBillDate", -1))
@@ -724,7 +777,8 @@ def patient_inquiry_view(request):
                     "patientType": "IP" if inv.get("ipNumber") else "OP",
                 })
 
-            final_total = safe_float(inv.get("finalPrice") or inv.get("netAmount") or inv.get("totalAmount") or inv.get("total"))
+            raw_final = next((inv.get(k) for k in ("finalPrice", "netAmount", "totalAmount", "total") if inv.get(k) is not None), 0)
+            final_total = safe_float(raw_final)
             invest_bills_list.append({
                 "investBillNo": b_no,
                 "investBillDate": inv.get("investBillDate").isoformat() if isinstance(inv.get("investBillDate"), datetime) else inv.get("investBillDate"),
@@ -830,11 +884,82 @@ def patient_inquiry_view(request):
                 "room_no": pb.get("room_no"),
                 "total_amount": safe_float(pb.get("total_amount")),
                 "discount_amount": safe_float(pb.get("overall_discount_amount")),
-                "net_amount": safe_float(pb.get("net_amount") or pb.get("total_amount")),
+                "net_amount": safe_float(pb.get("net_amount") if pb.get("net_amount") is not None else pb.get("total_amount")),
                 "billing_status": pb.get("billing_status") or "Paid",
                 "billing_mode": pb.get("billing_mode") or "PHARMACY",
                 "payment_mode": pb.get("payment_mode") or "Cash",
                 "medicines": medicines,
+            })
+
+        # ── 6B. Ward Requests (hospital_wardrequest) ──
+        wr_or_clauses = [{"uhid": exact_uhid_regex}]
+        for ip in patient_ip_numbers:
+            wr_or_clauses.append({"inpatient_number": ip})
+        wr_docs = list(hms_db["hospital_wardrequest"].find({
+            "$and": [
+                {"$or": wr_or_clauses},
+                {"is_deleted": {"$ne": True}},
+                {"ward_request_status": {"$nin": ["Cancelled", "cancelled"]}},
+            ]
+        }).sort("ward_request_date", -1))
+        ward_requests_list = []
+        for wr in wr_docs:
+            wr_meds = wr.get("medicine_particulars") or []
+            if isinstance(wr_meds, str):
+                try:
+                    import json as _json
+                    wr_meds = _json.loads(wr_meds)
+                except Exception:
+                    wr_meds = []
+            ward_requests_list.append({
+                "ward_request_id": wr.get("ward_request_id"),
+                "request_no": wr.get("request_no") or f"WR-{wr.get('ward_request_id')}",
+                "ward_request_date": safe_iso(wr.get("ward_request_date") or wr.get("created_date")),
+                "inpatient_number": wr.get("inpatient_number"),
+                "ward_request_status": wr.get("ward_request_status") or "Pending",
+                "dispatch_status": wr.get("dispatch_status") or "pending",
+                "outlet_code": wr.get("outlet_code"),
+                "items_count": len(wr_meds) if isinstance(wr_meds, list) else 0,
+            })
+
+        # ── 6C. Discharge Billing (hospital_dischargebilling) ──
+        dis_or_clauses = [{"uhid": exact_uhid_regex}]
+        for ip in patient_ip_numbers:
+            dis_or_clauses.append({"ipNumber": ip})
+            dis_or_clauses.append({"ip_number": ip})
+        dis_bill_docs = list(hms_db["hospital_dischargebilling"].find({
+            "$and": [
+                {"$or": dis_or_clauses},
+                {"is_cancelled": {"$ne": True}},
+                {"status": {"$nin": ["Estimate", "estimate", "Cancelled", "cancelled"]}},
+            ]
+        }).sort("discharge_id", -1))
+        discharge_bills_list = []
+        seen_dis_bill_nos = set()
+        total_discharge_adv = 0.0
+        total_discharge_spend = 0.0
+        for dbill in dis_bill_docs:
+            db_key = dbill.get("bill_no") or str(dbill.get("discharge_id") or "")
+            if db_key and db_key in seen_dis_bill_nos:
+                continue
+            if db_key:
+                seen_dis_bill_nos.add(db_key)
+            d_tot = safe_float(dbill.get("total_amount"))
+            d_adv = safe_float(dbill.get("advance_amount"))
+            d_disc = safe_float(dbill.get("discount_amount"))
+            d_net = safe_float(dbill.get("net_amount") if dbill.get("net_amount") is not None else max(0.0, d_tot - d_adv - d_disc))
+            total_discharge_adv += d_adv
+            total_discharge_spend += d_tot
+            discharge_bills_list.append({
+                "discharge_id": dbill.get("discharge_id"),
+                "bill_no": dbill.get("bill_no") or f"DIS-{dbill.get('discharge_id')}",
+                "bill_date": safe_iso(dbill.get("bill_date") or dbill.get("discharge_date") or dbill.get("created_date")),
+                "ipNumber": dbill.get("ipNumber") or dbill.get("ip_number"),
+                "status": dbill.get("status") or "Billed",
+                "total_amount": d_tot,
+                "advance_amount": d_adv,
+                "discount_amount": d_disc,
+                "net_amount": d_net,
             })
 
         # ── 7. Calculate Summary Stats ──
@@ -842,12 +967,13 @@ def patient_inquiry_view(request):
         total_pharm_spend  = sum(b.get("net_amount", 0) for b in pharm_bills_list)
         total_reg_spend    = sum(b.get("total_fees", 0) for b in reg_visits_list)
 
-        total_advance_paid = 0
+        adm_advance_paid = 0.0
         for adm in admissions_list:
             for adv in adm.get("advance_payments", []):
-                total_advance_paid += safe_float(adv.get("amount") or adv.get("advance_amount"))
+                adm_advance_paid += safe_float(adv.get("amount") or adv.get("advance_amount"))
 
-        total_spend = total_invest_spend + total_pharm_spend + total_reg_spend + total_advance_paid
+        total_advance_paid = max(adm_advance_paid, total_discharge_adv)
+        total_spend = total_invest_spend + total_pharm_spend + total_reg_spend
 
         # ── 8. Compile Patient Profile Object ──
         patient_profile = {}
@@ -894,6 +1020,8 @@ def patient_inquiry_view(request):
             "investigation_bills": invest_bills_list,
             "all_tests_list": all_tests_master_list,
             "pharmacy_bills": pharm_bills_list,
+            "ward_requests": ward_requests_list,
+            "discharge_bills": discharge_bills_list,
             "all_medicines_list": all_medicines_master_list,
             "summary_stats": {
                 "total_admissions": len(admissions_list),
@@ -901,10 +1029,13 @@ def patient_inquiry_view(request):
                 "total_invest_bills": len(invest_bills_list),
                 "total_tests_count": len(all_tests_master_list),
                 "total_pharmacy_bills": len(pharm_bills_list),
+                "total_ward_requests": len(ward_requests_list),
+                "total_discharge_bills": len(discharge_bills_list),
                 "total_medicines_count": len(all_medicines_master_list),
                 "total_invest_amount": round(total_invest_spend, 2),
                 "total_pharmacy_amount": round(total_pharm_spend, 2),
                 "total_reg_amount": round(total_reg_spend, 2),
+                "total_discharge_amount": round(total_discharge_spend, 2),
                 "total_advance_amount": round(total_advance_paid, 2),
                 "total_lifetime_spend": round(total_spend, 2),
             }
