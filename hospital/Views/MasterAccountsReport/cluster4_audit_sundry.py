@@ -697,7 +697,9 @@ def miscellaneous_payment_api(request):
 
                 c_id = str(d.get("CashierID") or d.get("created_by") or "")
                 c_name = cashier_map.get(c_id, c_id)
-                v_date = d.get("voucher_date") or d.get("created_date")
+                v_date = d.get("created_date") or d.get("voucher_date")
+                if isinstance(v_date, datetime) and (v_date < f_dt_utc or v_date > t_dt_utc):
+                    continue
                 dt_str = format_ist_datetime(v_date) if v_date else ""
                 d_only = format_ist_date(v_date) if v_date else ""
                 t_only = format_ist_time(v_date) if v_date else ""

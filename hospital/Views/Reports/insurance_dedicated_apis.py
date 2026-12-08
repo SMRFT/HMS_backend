@@ -357,19 +357,25 @@ def patient_wise_pharmacy_ip_bill_api(request):
                 active_r = room_details[-1].get('roomNo')
             room_no = active_r or adm_doc.get('roomNumber', '') or ''
 
-        admitted_date_str = ''
-        adm_dt = adm_doc.get('admissionDateTime') if adm_doc else None
-        if isinstance(adm_dt, datetime):
-            admitted_date_str = adm_dt.strftime("%d/%m/%Y")
-        elif adm_dt:
-            admitted_date_str = str(adm_dt)[:10]
+        def _fmt_ist_date(val):
+            if not val:
+                return ''
+            if isinstance(val, datetime):
+                return (val + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y")
+            return str(val).strip()[:10]
 
-        discharge_date_str = ''
+        adm_dt = adm_doc.get('admissionDateTime') if adm_doc else None
+        admitted_date_str = _fmt_ist_date(adm_dt)
+
         dis_dt = adm_doc.get('dischargeDateTime') if adm_doc else None
-        if isinstance(dis_dt, datetime):
-            discharge_date_str = dis_dt.strftime("%d/%m/%Y")
-        elif dis_dt:
-            discharge_date_str = str(dis_dt)[:10]
+        if not dis_dt and target_ip:
+            dis_doc = hms_db['hospital_dischargebilling'].find_one(
+                {"$or": [{"ip_number": target_ip}, {"ipNumber": target_ip}], "is_cancelled": {"$ne": True}},
+                {"dischargeDateTime": 1, "discharge_date": 1, "_id": 0}
+            )
+            if dis_doc:
+                dis_dt = dis_doc.get('dischargeDateTime') or dis_doc.get('discharge_date')
+        discharge_date_str = _fmt_ist_date(dis_dt)
 
         patient_info = {
             "uhid": target_uhid,
@@ -1062,6 +1068,7 @@ def lab_abstract_api(request):
                 item_name = (it.get('itemName') or it.get('item_name') or "DIAGNOSTIC TEST").strip()
                 if item_name.endswith(' REPORT'):
                     item_name = item_name[:-7].strip()
+                billing_item_name = item_name
 
                 cost = clean_num(it.get('price') or it.get('rate') or 0.0)
                 qty = clean_num(it.get('quantity') or it.get('qty') or 1) or 1
@@ -1106,6 +1113,7 @@ def lab_abstract_api(request):
                     "bill_date": b_date_str,
                     "bill_number": b_no,
                     "itemname": item_name,
+                    "billing_itemname": billing_item_name,
                     "nabh_code": nabh_code,
                     "qty": int(qty) if qty == int(qty) else round(qty, 2),
                     "item_cost": cost,
@@ -3870,19 +3878,25 @@ def medicine_abstract_api(request):
         gender_val = (patient_doc.get('gender') if patient_doc else None) or (adm_doc.get('gender') if adm_doc else '') or ''
         age_gender_str = "/".join([p for p in [str(age_val).strip(), str(gender_val).strip().upper()] if p])
 
-        admitted_date_str = ''
-        adm_dt = adm_doc.get('admissionDateTime') if adm_doc else None
-        if isinstance(adm_dt, datetime):
-            admitted_date_str = adm_dt.strftime("%d/%m/%Y")
-        elif adm_dt:
-            admitted_date_str = str(adm_dt)[:10]
+        def _fmt_ist_date(val):
+            if not val:
+                return ''
+            if isinstance(val, datetime):
+                return (val + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y")
+            return str(val).strip()[:10]
 
-        discharge_date_str = ''
+        adm_dt = adm_doc.get('admissionDateTime') if adm_doc else None
+        admitted_date_str = _fmt_ist_date(adm_dt)
+
         dis_dt = adm_doc.get('dischargeDateTime') if adm_doc else None
-        if isinstance(dis_dt, datetime):
-            discharge_date_str = dis_dt.strftime("%d/%m/%Y")
-        elif dis_dt:
-            discharge_date_str = str(dis_dt)[:10]
+        if not dis_dt and target_ip:
+            dis_doc = hms_db['hospital_dischargebilling'].find_one(
+                {"$or": [{"ip_number": target_ip}, {"ipNumber": target_ip}], "is_cancelled": {"$ne": True}},
+                {"dischargeDateTime": 1, "discharge_date": 1, "_id": 0}
+            )
+            if dis_doc:
+                dis_dt = dis_doc.get('dischargeDateTime') or dis_doc.get('discharge_date')
+        discharge_date_str = _fmt_ist_date(dis_dt)
 
         return Response({
             "success": True,
