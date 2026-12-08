@@ -1793,11 +1793,7 @@ def update_room_cleaned_view(request):
             obj = dict(shift)
             rn  = str(obj.get("newRoomNo") or obj.get("roomNo") or obj.get("room_no") or obj.get("room") or obj.get("roomNumber") or "").strip()
             bn  = str(obj.get("newBedNo") or obj.get("bedNo") or obj.get("bed_no") or obj.get("bed") or obj.get("bedNumber") or "").strip()
-            sid = str(obj.get("shifting_id") or obj.get("room_entry_id") or "").strip()
             if rn.lower() == room_no.lower() and bn.lower() == bed_no.lower():
-                if shifting_id and sid and sid.lower() != shifting_id.lower():
-                    new_sd.append(obj)
-                    continue
                 obj["is_roomCleaned"] = is_cleaned
                 updated = True
             new_sd.append(obj)
@@ -1811,11 +1807,7 @@ def update_room_cleaned_view(request):
             obj = dict(entry)
             rn  = str(obj.get("roomNo") or obj.get("newRoomNo") or obj.get("room_no") or obj.get("room") or obj.get("roomNumber") or "").strip()
             bn  = str(obj.get("bedNo") or obj.get("newBedNo") or obj.get("bed_no") or obj.get("bed") or obj.get("bedNumber") or "").strip()
-            sid = str(obj.get("shifting_id") or obj.get("room_entry_id") or "").strip()
             if rn.lower() == room_no.lower() and bn.lower() == bed_no.lower():
-                if shifting_id and sid and sid.lower() != shifting_id.lower():
-                    new_rd.append(obj)
-                    continue
                 obj["is_roomCleaned"] = is_cleaned
                 updated = True
             new_rd.append(obj)
