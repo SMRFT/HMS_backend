@@ -1400,7 +1400,7 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
     for med in (meds or []):
         if not isinstance(med, dict):
             continue
-        if med.get("is_deleted") or med.get("deleted_is") or med.get("is_out_of_stock"):
+        if med.get("is_deleted") or med.get("deleted_is") or med.get("is_out_of_stock") or med.get("save_later") or med.get("is_save_later"):
             continue
         qty = _item_qty(med, prefer_billed=True)
         if qty <= 0:
@@ -1411,16 +1411,24 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
             continue
 
         stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str)
-        stock = stock_collection.find_one(stock_filter, session=session)
-        if stock:
-            curr_blocked = _to_float(stock.get("blocked_quantity"), 0.0)
-            release_qty = min(qty, curr_blocked) if curr_blocked > 0 else 0.0
-            inc_payload = {"sold_quantity": qty}
-            if release_qty > 0:
-                inc_payload["blocked_quantity"] = -release_qty
+        stock_docs = list(stock_collection.find(stock_filter, session=session))
+        if stock_docs:
+            rem_release = qty
+            for sd in stock_docs:
+                if rem_release <= 0:
+                    break
+                curr_blocked = _to_float(sd.get("blocked_quantity"), 0.0)
+                if curr_blocked > 0:
+                    rel = min(rem_release, curr_blocked)
+                    stock_collection.update_one(
+                        {"_id": sd["_id"]},
+                        {"$inc": {"blocked_quantity": -rel}},
+                        session=session,
+                    )
+                    rem_release = round(rem_release - rel, 4)
             stock_collection.update_one(
-                {"_id": stock["_id"]},
-                {"$inc": inc_payload},
+                {"_id": stock_docs[0]["_id"]},
+                {"$inc": {"sold_quantity": qty}},
                 session=session,
             )
 
@@ -3315,14 +3323,12 @@ def dispatch_pending_items(request):
                 item_id_val = med.get("item_id")
                 batch_number = str(med.get("batch_number") or "").strip()
 
-                # Check stock availability
-                stock_q = {"item_id": item_id_val, "batch_number": batch_number}
-                if bill_outlet:
-                    stock_q["outlet_code"] = bill_outlet
-                stk = stock_collection.find_one(stock_q)
-                if not stk:
-                    stock_q_no_outlet = {"item_id": item_id_val, "batch_number": batch_number}
-                    stk = stock_collection.find_one(stock_q_no_outlet)
+                # Check stock availability strictly by item_id, hospital_code, branch_code, outlet_code, batch_number
+                if bill_hospital and bill_branch and bill_outlet:
+                    stock_q = _build_stock_filter(bill_hospital, bill_branch, bill_outlet, item_id_val, batch_number)
+                    stk = stock_collection.find_one(stock_q)
+                else:
+                    stk = None
 
                 avail = 0.0
                 if stk:
@@ -4301,9 +4307,9 @@ def collect_oppharmacy_payment(request):
                 return None
             _release_blocked_and_mark_sold(
                 claimed_bill.get("medicine_particulars", []),
-                hospital_code,
-                branch_code,
-                resolved_outlet,
+                claimed_bill.get("hospital_code") or hospital_code,
+                claimed_bill.get("branch_code") or branch_code,
+                claimed_bill.get("outlet_code") or resolved_outlet,
                 ref_id=claimed_bill.get("Bill_id"),
                 session=session,
             )
