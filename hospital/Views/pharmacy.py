@@ -8851,7 +8851,7 @@ def PharmacyBillanalysis(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        print(f"[PharmacyItemPatientAnalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
+        print(f"[PharmacyBillanalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
 
         from_date_str = str(data.get("from_date") or "").strip()
         to_date_str   = str(data.get("to_date") or "").strip()
@@ -9568,8 +9568,8 @@ def PharmacyItemPatientAnalysis(request):
     """
     try:
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
-        hospital_code = data.get("auth-hospital-code") or (request.headers.get("Hospital-Code") if hasattr(request, "headers") else None)
-        branch_code   = data.get("auth-branch-code") or (request.headers.get("Branch-Code") if hasattr(request, "headers") else None)
+        hospital_code = data.get("auth-hospital-code") or data.get("hospital_code") or (request.headers.get("Hospital-Code") if hasattr(request, "headers") else None)
+        branch_code   = data.get("auth-branch-code") or data.get("branch_code") or (request.headers.get("Branch-Code") if hasattr(request, "headers") else None)
         outlet_code   = data.get("auth-outlet-code") or resolve_request_outlet(request, data)
         print(f"[PharmacyItemPatientAnalysis] raw auth-outlet-code={outlet_code!r}")
 
@@ -9586,9 +9586,9 @@ def PharmacyItemPatientAnalysis(request):
             if outlet_code.lower() in ("", "null", "undefined", "none", "all"):
                 outlet_code = None
 
-        if not hospital_code or not branch_code or not outlet_code:
+        if not outlet_code:
             return Response(
-                {"success": False, "message": "Missing hospital_code, branch_code, or outlet_code"},
+                {"success": False, "message": "Missing outlet_code"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
