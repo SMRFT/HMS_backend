@@ -1115,36 +1115,45 @@ def OP_salesreturn_billdetails(request):
             billed_qty     = float(item.get("billed_qty", 0))
             return_qty_val = int(return_qty) if return_qty.is_integer() else return_qty
 
-            # ─── 1. STOCK: update sales_return_quantity by outlet_code, item_id, batch_number (or stock_id) ───
+            # ─── 1. STOCK: update sales_return_quantity strictly by item_id, hospital_code, branch_code, outlet_code, batch_number ───
+            if not hospital_code or not branch_code or not outlet_code:
+                return Response({
+                    "status": "error",
+                    "message": "hospital_code, branch_code, and outlet_code are required to update stock"
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            h_clean = str(hospital_code).strip()
+            b_clean = str(branch_code).strip()
+            o_clean = str(outlet_code).strip()
+
             existing_stock = None
             stock_id_val = item.get("stock_id") or item.get("id")
             if stock_id_val:
                 try:
                     s_id_int = int(stock_id_val)
-                    existing_stock = stock_col.find_one({"$or": [{"stock_id": s_id_int}, {"id": s_id_int}], "outlet_code": outlet_code})
+                    existing_stock = stock_col.find_one({
+                        "$or": [{"stock_id": s_id_int}, {"id": s_id_int}],
+                        "hospital_code": h_clean,
+                        "branch_code":   b_clean,
+                        "outlet_code":   o_clean,
+                    })
                 except Exception:
                     pass
 
             if not existing_stock:
                 stock_filter = {
-                    "item_id":      {"$in": [item_id, str(item_id)]},
-                    "batch_number": {"$in": [batch_number, str(item.get("batch_number", "")).strip()]},
-                    "outlet_code":  outlet_code
+                    "item_id":       {"$in": [item_id, str(item_id)]},
+                    "batch_number":  {"$in": [batch_number, str(item.get("batch_number", "")).strip()]},
+                    "hospital_code": h_clean,
+                    "branch_code":   b_clean,
+                    "outlet_code":   o_clean,
                 }
                 existing_stock = stock_col.find_one(stock_filter)
 
             if not existing_stock:
-                # Fallback to direct equality match
-                existing_stock = stock_col.find_one({
-                    "item_id":      item_id,
-                    "batch_number": batch_number,
-                    "outlet_code":  outlet_code
-                })
-
-            if not existing_stock:
                 return Response({
                     "status":  "error",
-                    "message": f"Stock not found for item_id {item_id}, batch {batch_number} in outlet {outlet_code}"
+                    "message": f"Stock not found for item_id {item_id}, batch {batch_number} in {h_clean}/{b_clean}/{o_clean}"
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             # Ensure sales_return_quantity is not null/None in Mongo document before $inc
@@ -1174,13 +1183,18 @@ def OP_salesreturn_billdetails(request):
                 s_id = existing_stock.get("stock_id") or existing_stock.get("id")
                 if s_id:
                     PharmacyStock.objects.filter(
-                        Q(stock_id=s_id) | Q(id=s_id)
+                        Q(stock_id=s_id) | Q(id=s_id),
+                        hospital_code=h_clean,
+                        branch_code=b_clean,
+                        outlet_code=o_clean,
                     ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
                 else:
                     PharmacyStock.objects.filter(
                         item_id=item_id,
                         batch_number=batch_number,
-                        outlet_code=outlet_code
+                        hospital_code=h_clean,
+                        branch_code=b_clean,
+                        outlet_code=o_clean,
                     ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
             except Exception:
                 pass
