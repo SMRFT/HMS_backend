@@ -965,27 +965,101 @@ def lab_abstract_api(request):
         # Sort bills chronologically then by bill number
         bills.sort(key=lambda b: (str(b.get('investBillDate', ''))[:10], str(b.get('investBillNo', ''))))
 
+        # Fetch NABH rate mapping from hospital_lab_nabh_rate (same logic as discharge billing)
+        lab_map_tid = {}
+        lab_map_code = {}
+        lab_map_name = {}
+        try:
+            for n_doc in hms_db['hospital_lab_nabh_rate'].find(
+                {}, {"_id": 0, "test_id": 1, "nabh_code": 1, "nabh_rate": 1, "non_nabh_rate": 1, "test_name": 1, "name": 1}
+            ):
+                tid = n_doc.get("test_id")
+                if isinstance(tid, list):
+                    for t in tid:
+                        if t is not None and str(t).strip():
+                            lab_map_tid[str(t).strip()] = n_doc
+                elif tid is not None and str(tid).strip():
+                    lab_map_tid[str(tid).strip()] = n_doc
+
+                c = str(n_doc.get("nabh_code") or "").strip().upper()
+                if c and c not in lab_map_code:
+                    lab_map_code[c] = n_doc
+
+                tname = str(n_doc.get("test_name") or n_doc.get("name") or "").strip()
+                if tname:
+                    norm_t = re.sub(r"[^a-zA-Z0-9]", "", tname.lower())
+                    if norm_t and norm_t not in lab_map_name:
+                        lab_map_name[norm_t] = n_doc
+        except Exception as e:
+            print(f"Error querying hospital_lab_nabh_rate in lab_abstract_api: {e}")
+
         records = []
         sno = 1
         tot_amt = 0.0
 
         for b in bills:
+            if b.get('is_cancelled') is True or b.get('is_deleted') is True:
+                continue
             b_no = b.get('investBillNo') or b.get('bill_no') or b.get('billTypeNo') or f"INV262700{sno}"
             b_date = b.get('investBillDate') or b.get('bill_date')
             b_date_str = b_date.strftime("%d/%m/%Y") if isinstance(b_date, datetime) else str(b_date)[:10]
 
-            for it in (b.get('item') or b.get('items') or []):
+            raw_items = b.get('item') or b.get('items') or []
+            if isinstance(raw_items, str):
+                try:
+                    raw_items = json.loads(raw_items)
+                except Exception:
+                    raw_items = []
+
+            for it in raw_items:
+                if not isinstance(it, dict) or it.get('is_deleted') is True:
+                    continue
                 btype = str(it.get('billTypeNo') or b.get('billTypeNo') or '').strip().upper()
-                # Filter: Only items prefixed with 'LAB' (e.g. LAB01, LAB03)
-                if not btype.startswith('LAB'):
+                # Filter: All Lab bill types (LAB01, LAB02, LAB03, RLAB01, CLL01)
+                if not (btype.startswith('LAB') or btype in ('RLAB01', 'CLL01')):
                     continue
 
                 item_name = (it.get('itemName') or it.get('item_name') or "DIAGNOSTIC TEST").strip()
                 if item_name.endswith(' REPORT'):
                     item_name = item_name[:-7].strip()
 
-                cost = clean_num(it.get('price') or it.get('rate') or it.get('total') or 0.0)
-                qty = 1
+                cost = clean_num(it.get('price') or it.get('rate') or 0.0)
+                qty = clean_num(it.get('quantity') or it.get('qty') or 1) or 1
+                raw_total = clean_num(it.get('total') or 0.0)
+                if cost <= 0 and raw_total > 0:
+                    cost = round(raw_total / qty, 2)
+
+                # Resolve NABH rate & name from hospital_lab_nabh_rate (matching discharge billing)
+                test_id = it.get('test_id')
+                nabh_code = str(it.get('nabh_code') or '').strip()
+                norm_orig = re.sub(r"[^a-zA-Z0-9]", "", item_name.lower())
+                t_s = str(test_id).strip() if test_id is not None else ""
+
+                matched_rec = None
+                if t_s and t_s in lab_map_tid:
+                    matched_rec = lab_map_tid[t_s]
+                elif nabh_code and nabh_code.upper() in lab_map_code:
+                    matched_rec = lab_map_code[nabh_code.upper()]
+                elif norm_orig in lab_map_name:
+                    matched_rec = lab_map_name[norm_orig]
+                elif "hcv" in norm_orig or "hepatitisc" in norm_orig:
+                    matched_rec = lab_map_code.get("LB043")
+                elif "urea" in norm_orig and "bun" not in norm_orig:
+                    matched_rec = lab_map_code.get("LB057")
+                elif "creatinine" in norm_orig:
+                    matched_rec = lab_map_code.get("LB058")
+                elif "hba1c" in norm_orig:
+                    matched_rec = lab_map_code.get("LB122")
+
+                if matched_rec:
+                    lab_name = matched_rec.get("test_name") or matched_rec.get("name")
+                    if lab_name:
+                        item_name = str(lab_name).strip()
+                    if matched_rec.get("nabh_code"):
+                        nabh_code = str(matched_rec.get("nabh_code")).strip()
+                    if matched_rec.get("nabh_rate") is not None:
+                        cost = clean_num(matched_rec.get("nabh_rate"))
+
                 amt = round(cost * qty, 2)
 
                 records.append({
@@ -993,7 +1067,8 @@ def lab_abstract_api(request):
                     "bill_date": b_date_str,
                     "bill_number": b_no,
                     "itemname": item_name,
-                    "qty": qty,
+                    "nabh_code": nabh_code,
+                    "qty": int(qty) if qty == int(qty) else round(qty, 2),
                     "item_cost": cost,
                     "bill_amount": amt,
                     "billTypeNo": btype
