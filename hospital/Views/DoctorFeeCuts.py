@@ -554,69 +554,7 @@ def get_admitted_doctor_fee_patients(request):
         bills_by_ip = {}
 
         # 2. Initially gather SUR01 surgery schedule IPs
-        if search_query:
-            regex_pat = re.escape(search_query)
-            search_ips = set()
-
-            for s in db['hospital_surgeryschedule'].find(
-                {
-                    **surg_base_filter,
-                    "$or": [
-                        {"ip_number": {"$regex": regex_pat, "$options": "i"}},
-                        {"surgery_name": {"$regex": regex_pat, "$options": "i"}},
-                        {"reference_no": {"$regex": regex_pat, "$options": "i"}},
-                    ]
-                },
-                {"ip_number": 1}
-            ).limit(200):
-                ip = (s.get('ip_number') or '').strip()
-                if ip:
-                    search_ips.add(ip)
-
-            for a in db['hospital_admission'].find(
-                {
-                    "is_cancelled": {"$ne": True},
-                    "$or": [
-                        {"ipNumber": {"$regex": regex_pat, "$options": "i"}},
-                        {"uhid": {"$regex": regex_pat, "$options": "i"}},
-                        {"patient_name": {"$regex": regex_pat, "$options": "i"}}
-                    ]
-                },
-                {"ipNumber": 1}
-            ).limit(200):
-                ip = (a.get('ipNumber') or '').strip()
-                if ip:
-                    search_ips.add(ip)
-
-            for b in db['hospital_dischargebilling'].find(
-                {
-                    "is_active": {"$ne": False},
-                    "is_cancelled": {"$ne": True},
-                    "status": {"$ne": "Estimate"},
-                    "$or": [
-                        {"ip_number": {"$regex": regex_pat, "$options": "i"}},
-                        {"ipNumber": {"$regex": regex_pat, "$options": "i"}},
-                        {"uhid": {"$regex": regex_pat, "$options": "i"}},
-                        {"patient_name": {"$regex": regex_pat, "$options": "i"}}
-                    ]
-                },
-                bill_fields
-            ).sort([("discharge_id", -1), ("_id", -1)]).limit(200):
-                ip = (b.get('ip_number') or b.get('ipNumber') or '').strip()
-                if ip:
-                    search_ips.add(ip)
-                    if ip not in bills_by_ip:
-                        bills_by_ip[ip] = b
-
-            if search_ips:
-                for s in db['hospital_surgeryschedule'].find(
-                    {**surg_base_filter, "ip_number": {"$in": list(search_ips)}},
-                    {"ip_number": 1}
-                ):
-                    ip = (s.get('ip_number') or '').strip()
-                    if ip:
-                        candidate_ips.add(ip)
-        elif date_cond:
+        if date_cond:
             # Surgery schedules (billTypeNo='SUR01') whose effective date falls in range
             date_or_clauses = [
                 {"scheduled_date": date_cond},
@@ -660,6 +598,89 @@ def get_admitted_doctor_fee_patients(request):
             if extra_date_ips:
                 for s in db['hospital_surgeryschedule'].find(
                     {**surg_base_filter, "ip_number": {"$in": list(extra_date_ips)}},
+                    {"ip_number": 1}
+                ):
+                    ip = (s.get('ip_number') or '').strip()
+                    if ip:
+                        candidate_ips.add(ip)
+        elif search_query:
+            regex_pat = re.escape(search_query)
+            search_ips = set()
+
+            for s in db['hospital_surgeryschedule'].find(
+                {
+                    **surg_base_filter,
+                    "$or": [
+                        {"ip_number": {"$regex": regex_pat, "$options": "i"}},
+                        {"surgery_name": {"$regex": regex_pat, "$options": "i"}},
+                        {"reference_no": {"$regex": regex_pat, "$options": "i"}},
+                    ]
+                },
+                {"ip_number": 1}
+            ).limit(500):
+                ip = (s.get('ip_number') or '').strip()
+                if ip:
+                    search_ips.add(ip)
+
+            matched_uhids = set()
+            for p in db['hospital_patient'].find(
+                {
+                    "$or": [
+                        {"firstName": {"$regex": regex_pat, "$options": "i"}},
+                        {"lastName": {"$regex": regex_pat, "$options": "i"}},
+                        {"uhid": {"$regex": regex_pat, "$options": "i"}},
+                    ]
+                },
+                {"uhid": 1}
+            ).limit(500):
+                u = (p.get('uhid') or '').strip()
+                if u:
+                    matched_uhids.add(u)
+
+            adm_or = [
+                {"ipNumber": {"$regex": regex_pat, "$options": "i"}},
+                {"uhid": {"$regex": regex_pat, "$options": "i"}},
+                {"patient_name": {"$regex": regex_pat, "$options": "i"}},
+                {"patientName": {"$regex": regex_pat, "$options": "i"}},
+            ]
+            if matched_uhids:
+                adm_or.append({"uhid": {"$in": list(matched_uhids)}})
+
+            for a in db['hospital_admission'].find(
+                {"is_cancelled": {"$ne": True}, "$or": adm_or},
+                {"ipNumber": 1}
+            ).limit(500):
+                ip = (a.get('ipNumber') or '').strip()
+                if ip:
+                    search_ips.add(ip)
+
+            bill_or = [
+                {"ip_number": {"$regex": regex_pat, "$options": "i"}},
+                {"ipNumber": {"$regex": regex_pat, "$options": "i"}},
+                {"uhid": {"$regex": regex_pat, "$options": "i"}},
+                {"patient_name": {"$regex": regex_pat, "$options": "i"}},
+            ]
+            if matched_uhids:
+                bill_or.append({"uhid": {"$in": list(matched_uhids)}})
+
+            for b in db['hospital_dischargebilling'].find(
+                {
+                    "is_active": {"$ne": False},
+                    "is_cancelled": {"$ne": True},
+                    "status": {"$ne": "Estimate"},
+                    "$or": bill_or
+                },
+                bill_fields
+            ).sort([("discharge_id", -1), ("_id", -1)]).limit(500):
+                ip = (b.get('ip_number') or b.get('ipNumber') or '').strip()
+                if ip:
+                    search_ips.add(ip)
+                    if ip not in bills_by_ip:
+                        bills_by_ip[ip] = b
+
+            if search_ips:
+                for s in db['hospital_surgeryschedule'].find(
+                    {**surg_base_filter, "ip_number": {"$in": list(search_ips)}},
                     {"ip_number": 1}
                 ):
                     ip = (s.get('ip_number') or '').strip()
@@ -819,12 +840,13 @@ def get_admitted_doctor_fee_patients(request):
 
             # Filter search query
             if search_query:
-                q = search_query
+                q = re.sub(r'\s+', ' ', search_query).strip()
+                norm_name = re.sub(r'\s+', ' ', patient_name).strip().lower()
                 surg_names_str = " ".join(surg_by_ip.get(ip, [])).lower()
                 match = (
                     q in (ip or '').lower() or
                     q in (uhid or '').lower() or
-                    q in patient_name.lower() or
+                    q in norm_name or
                     q in customer_type.lower() or
                     q in company_name.lower() or
                     q in surg_names_str
