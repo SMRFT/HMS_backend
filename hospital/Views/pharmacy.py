@@ -7682,7 +7682,7 @@ def pharmacy_view_bills(request):
         {"branch_code":   branch_code},
         {
             "$or": [
-                {"billing_status": {"$in": ["Billed", "billed", "Paid", "paid", "Completed", "completed", "deleted", "partially billed", "Partially Billed"]}},
+                {"billing_status": {"$in": ["Billed", "billed", "Paid", "paid", "Completed", "completed", "Cancelled", "cancelled", "deleted", "partially billed", "Partially Billed"]}},
                 {
                     "billing_status": {"$in": ["Processing", "processing"]},
                     "bill_no": {"$exists": True, "$nin": [None, "", "—", "None", "null"]},
@@ -8827,9 +8827,9 @@ def PharmacyBillanalysis(request):
     """
     try:
         data = request.data
-        hospital_code = data.get("auth-hospital-code")
-        branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
+        hospital_code = data.get("auth-hospital-code") 
+        branch_code   = data.get("auth-branch-code")         
+        outlet_code   = data.get("auth-outlet-code") 
         print(f"[PharmacyBillanalysis] raw auth-outlet-code={outlet_code!r}")
 
         if isinstance(outlet_code, (list, tuple)):
@@ -9568,10 +9568,10 @@ def PharmacyItemPatientAnalysis(request):
     """
     try:
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
-        hospital_code = data.get("auth-hospital-code")
-        branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
-        print(f"[PharmacyBillanalysis] raw auth-outlet-code={outlet_code!r}")
+        hospital_code = data.get("auth-hospital-code") or data.get("hospital_code") or (request.headers.get("Hospital-Code") if hasattr(request, "headers") else None)
+        branch_code   = data.get("auth-branch-code") or data.get("branch_code") or (request.headers.get("Branch-Code") if hasattr(request, "headers") else None)
+        outlet_code   = data.get("auth-outlet-code") or resolve_request_outlet(request, data)
+        print(f"[PharmacyItemPatientAnalysis] raw auth-outlet-code={outlet_code!r}")
 
         if isinstance(outlet_code, (list, tuple)):
             outlet_code = outlet_code[0] if outlet_code else None
@@ -9586,13 +9586,13 @@ def PharmacyItemPatientAnalysis(request):
             if outlet_code.lower() in ("", "null", "undefined", "none", "all"):
                 outlet_code = None
 
-        if not hospital_code or not branch_code or not outlet_code:
+        if not outlet_code:
             return Response(
-                {"success": False, "message": "Missing hospital_code, branch_code, or outlet_code"},
+                {"success": False, "message": "Missing outlet_code"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        print(f"[PharmacyBillanalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
+        print(f"[PharmacyItemPatientAnalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
 
         from_date_str = str(data.get("from_date") or request.GET.get("from_date") or "").strip()
         to_date_str   = str(data.get("to_date") or request.GET.get("to_date") or "").strip()
@@ -9719,8 +9719,14 @@ def PharmacyItemPatientAnalysis(request):
         elif is_specific_search and search_item:
             query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
 
-        # Fetch Bills (sorted by bill_date desc, created_date desc)
-        raw_bills = list(pb_col.find(query).sort([("bill_date", -1), ("created_date", -1)]).limit(3500))
+        # Fetch Bills (sorted by bill_date desc, created_date desc) with projection for speed
+        bill_projection = {
+            "bill_no": 1, "uhid": 1, "inpatient_number": 1, "ipNumber": 1,
+            "bill_date": 1, "created_date": 1, "billing_status": 1, "billing_mode": 1,
+            "estimate_no": 1, "patientname": 1, "patient_name": 1,
+            "phone": 1, "mobilePhone": 1, "medicine_particulars": 1,
+        }
+        raw_bills = list(pb_col.find(query, bill_projection).sort([("bill_date", -1), ("created_date", -1)]).limit(3500))
 
         # Helper for float conversion
         def to_num(val):
@@ -9777,6 +9783,8 @@ def PharmacyItemPatientAnalysis(request):
             for m in med_list:
                 if not isinstance(m, dict):
                     continue
+                if m.get("is_deleted") or m.get("deleted_is") or m.get("is_out_of_stock") or m.get("save_later") or m.get("is_save_later"):
+                    continue
                 raw_iid = m.get("item_id")
                 m_name = m.get("item_name") or m.get("medicine_name") or ""
 
@@ -9826,7 +9834,7 @@ def PharmacyItemPatientAnalysis(request):
                     "bill_date": date_time_str,
                     "purchased_quantity": qty,
                     "batch_number": m.get("batch_number", "—"),
-                    "price": to_num(m.get("price", 0)),
+                    "price": to_num(m.get("mrp", 0)) or to_num(m.get("price", 0)),
                     "calculated_price": to_num(m.get("calculated_price", 0)),
                     "patient_name": b.get("patientname") or b.get("patient_name") or "—",
                     "mobile_number": b.get("phone") or b.get("mobilePhone") or "—",
