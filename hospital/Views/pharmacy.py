@@ -162,21 +162,21 @@ def get_pharmacy_stock(request):
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        active_outlet = (
-            data.get("outlet_code")
-            
-        )
-        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
-            outlet_code = str(active_outlet).strip()
-        else:
-            outlet_code = data.get("auth-outlet-code")
+        outlet_code   = data.get("auth-outlet-code")
         if isinstance(outlet_code, (list, tuple)):
-            if len(outlet_code) == 1:
-                outlet_code = outlet_code[0]
-            elif outlet_code:
-                outlet_code = {"$in": list(outlet_code)}
+            cleaned_outlets = [
+                str(o).strip() for o in outlet_code
+                if o is not None and str(o).strip().lower() not in ("", "null", "undefined", "none", "all")
+            ]
+            if len(cleaned_outlets) == 1:
+                outlet_code = cleaned_outlets[0]
+            elif cleaned_outlets:
+                outlet_code = {"$in": cleaned_outlets}
             else:
                 outlet_code = None
+        elif outlet_code is not None:
+            cleaned_outlet = str(outlet_code).strip()
+            outlet_code = None if cleaned_outlet.lower() in ("", "null", "undefined", "none", "all") else cleaned_outlet
 
         search_query = (
             request.GET.get("search")
@@ -257,6 +257,8 @@ def get_pharmacy_stock(request):
                 return JsonResponse({
                     "success": True,
                     "count": 0,
+                    "items_count": 0,
+                    "items": [],
                     "data": []
                 })
             match_stage["item_id"] = {"$in": matching_ids}
@@ -448,6 +450,13 @@ def get_pharmacy_stock(request):
             {
                 "$project": {
                     "_id": 0,
+                    "batch_id": {
+                        "$ifNull": [
+                            "$stock_id",
+                            {"$ifNull": ["$id", {"$toString": "$_id"}]}
+                        ]
+                    },
+                    "stock_id": {"$ifNull": ["$stock_id", "$id"]},
                     "hospital_code": 1,
                     "branch_code": 1,
                     "outlet_code": 1,
@@ -488,66 +497,188 @@ def get_pharmacy_stock(request):
         result = list(mongo_db["hospital_pharmacystock"].aggregate(pipeline))
         result = convert_decimals(result)
 
-        if search_query:
-            sq = search_query.upper()
-            result.sort(key=lambda x: (
-                0 if str(x.get("item_name") or "").upper().startswith(sq) else 1,
-                str(x.get("item_name") or "").upper()
-            ))
-
-        # Enrich each stock item with expiry calculation (within 10 days of expiry)
+        # Enrich each stock row with expiry calculation (within 10 days of expiry)
         now_dt = datetime.now()
         import calendar
-        for item in result:
-            exp_str = item.get("expiry_date")
+        def _parse_exp_date(exp_val):
+            if not exp_val:
+                return None
+            try:
+                if isinstance(exp_val, datetime):
+                    return exp_val.replace(tzinfo=None)
+                if isinstance(exp_val, str):
+                    clean_exp = exp_val.strip().split("T")[0]
+                    for sep in ["/", "-"]:
+                        if sep in clean_exp:
+                            parts = clean_exp.split(sep)
+                            if len(parts) >= 3:
+                                if len(parts[0]) == 4:
+                                    return datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+                                return datetime(int(parts[2]), int(parts[1]), int(parts[0]))
+                            if len(parts) == 2:
+                                if len(parts[0]) == 4:
+                                    yr, mo = int(parts[0]), int(parts[1])
+                                else:
+                                    mo, yr = int(parts[0]), int(parts[1])
+                                last_day = calendar.monthrange(yr, mo)[1]
+                                return datetime(yr, mo, last_day)
+                    return datetime.fromisoformat(exp_val.replace("Z", "+00:00")).replace(tzinfo=None)
+            except Exception:
+                return None
+            return None
+
+        # Group by item_id and consolidate multiple stock rows sharing the same batch_number
+        items_map = {}
+        for row in result:
+            iid = row.get("item_id")
+            if iid is None:
+                continue
+
+            exp_dt = _parse_exp_date(row.get("expiry_date"))
             is_exp = False
             is_soon = False
             days_left = None
-            if exp_str:
-                try:
-                    exp_dt = None
-                    if isinstance(exp_str, datetime):
-                        exp_dt = exp_str.replace(tzinfo=None)
-                    elif isinstance(exp_str, str):
-                        clean_exp = exp_str.strip().split("T")[0]
-                        for sep in ["/", "-"]:
-                            if sep in clean_exp:
-                                parts = clean_exp.split(sep)
-                                if len(parts) >= 3:
-                                    if len(parts[0]) == 4:
-                                        exp_dt = datetime(int(parts[0]), int(parts[1]), int(parts[2]))
-                                    else:
-                                        exp_dt = datetime(int(parts[2]), int(parts[1]), int(parts[0]))
-                                    break
-                                elif len(parts) == 2:
-                                    if len(parts[0]) == 4:
-                                        yr, mo = int(parts[0]), int(parts[1])
-                                    else:
-                                        mo, yr = int(parts[0]), int(parts[1])
-                                    last_day = calendar.monthrange(yr, mo)[1]
-                                    exp_dt = datetime(yr, mo, last_day)
-                                    break
-                        if not exp_dt:
-                            try:
-                                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00")).replace(tzinfo=None)
-                            except Exception:
-                                pass
-                    if exp_dt:
-                        diff = (exp_dt.date() - now_dt.date()).days
-                        days_left = diff
-                        if diff < 0:
-                            is_exp = True
-                        elif diff <= 10:
-                            is_soon = True
-                except Exception:
-                    pass
-            item["days_to_expiry"] = days_left
-            item["is_expired"] = is_exp
-            item["is_expiring_soon"] = is_soon
+            if exp_dt:
+                days_left = (exp_dt.date() - now_dt.date()).days
+                if days_left < 0:
+                    is_exp = True
+                elif days_left <= 10:
+                    is_soon = True
+
+            batch_avail = float(row.get("available_stock") or 0)
+            batch_total = float(row.get("total_stock") or 0)
+            batch_num = str(row.get("batch_number") or "N/A").strip() or "N/A"
+            batch_key = batch_num.upper()
+
+            batch_entry = {
+                **row,
+                "batch_id": row.get("batch_id"),
+                "stock_id": row.get("stock_id"),
+                "batch_number": batch_num,
+                "batch_name": batch_num,
+                "available_stock": round(batch_avail, 3),
+                "total_stock": round(batch_total, 3),
+                "days_to_expiry": days_left,
+                "is_expired": is_exp,
+                "is_expiring_soon": is_soon,
+                "_exp_sort": exp_dt or datetime(9999, 12, 31),
+            }
+
+            item_key = str(iid).strip()
+            if item_key not in items_map:
+                items_map[item_key] = {
+                    "hospital_code": row.get("hospital_code"),
+                    "branch_code": row.get("branch_code"),
+                    "outlet_code": row.get("outlet_code"),
+                    "item_id": iid,
+                    "item_name": row.get("item_name") or "",
+                    "category": row.get("category") or "",
+                    "hsn_code": row.get("hsn_code") or "",
+                    "chemical_composition": row.get("chemical_composition") or "",
+                    "composition_name": row.get("composition_name") or "",
+                    "high_risk": bool(row.get("high_risk")),
+                    "look_alike": bool(row.get("look_alike")),
+                    "sound_alike": bool(row.get("sound_alike")),
+                    "shelf_no": row.get("shelf_no") or "",
+                    "rack_no": row.get("rack_no") or "",
+                    "reorder_level": float(row.get("reorder_level") or 0),
+                    "_batches_map": {batch_key: batch_entry},
+                }
+            else:
+                grp = items_map[item_key]
+                grp["high_risk"] = grp["high_risk"] or bool(row.get("high_risk"))
+                grp["look_alike"] = grp["look_alike"] or bool(row.get("look_alike"))
+                grp["sound_alike"] = grp["sound_alike"] or bool(row.get("sound_alike"))
+                if batch_key in grp["_batches_map"]:
+                    ex = grp["_batches_map"][batch_key]
+                    ex["available_stock"] = round(float(ex["available_stock"]) + batch_avail, 3)
+                    ex["total_stock"] = round(float(ex["total_stock"]) + batch_total, 3)
+                    if (not ex.get("mrp") or float(ex.get("mrp") or 0) == 0) and float(row.get("mrp") or 0) > 0:
+                        ex["mrp"] = row.get("mrp")
+                    if exp_dt and exp_dt < ex["_exp_sort"]:
+                        ex["expiry_date"] = row.get("expiry_date")
+                        ex["days_to_expiry"] = days_left
+                        ex["is_expired"] = is_exp
+                        ex["is_expiring_soon"] = is_soon
+                        ex["_exp_sort"] = exp_dt
+                else:
+                    grp["_batches_map"][batch_key] = batch_entry
+
+        sq = search_query.upper() if search_query else ""
+        items_list = []
+        flat_batches = []
+
+        for grp in items_map.values():
+            raw_batches = list(grp.pop("_batches_map").values())
+            for b in raw_batches:
+                b.pop("_exp_sort", None)
+                b["is_low_stock"] = float(b["available_stock"]) <= float(grp["reorder_level"])
+                b["is_nil_stock"] = float(b["available_stock"]) <= 0
+
+            # Exclude unavailable (<= 0) batches when zero stock was not requested
+            if is_include_zero:
+                exposed_batches = raw_batches
+            else:
+                exposed_batches = [b for b in raw_batches if float(b["available_stock"]) > 0]
+
+            if not exposed_batches:
+                continue
+
+            # Sort batches FEFO: positive stock first, then earliest expiry date
+            exposed_batches.sort(key=lambda b: (
+                0 if float(b["available_stock"]) > 0 else 1,
+                _parse_exp_date(b.get("expiry_date")) or datetime(9999, 12, 31),
+                str(b.get("batch_number") or "")
+            ))
+
+            # Overall item available_stock = sum of available stock of all eligible (> 0) batches
+            eligible_batches = [b for b in exposed_batches if float(b["available_stock"]) > 0]
+            overall_avail = round(sum(float(b["available_stock"]) for b in eligible_batches), 3)
+            overall_total = round(sum(float(b["total_stock"]) for b in exposed_batches if float(b["total_stock"]) > 0), 3)
+            primary_batch = eligible_batches[0] if eligible_batches else exposed_batches[0]
+
+            item_obj = {
+                **grp,
+                "available_stock": overall_avail,
+                "overall_available_stock": overall_avail,
+                "total_stock": overall_total,
+                "mrp": float(primary_batch.get("mrp") or 0),
+                "CGST_Percentage": primary_batch.get("CGST_Percentage"),
+                "SGST_Percentage": primary_batch.get("SGST_Percentage"),
+                "CGST_Amt": primary_batch.get("CGST_Amt"),
+                "SGST_Amt": primary_batch.get("SGST_Amt"),
+                "expiry_date": primary_batch.get("expiry_date"),
+                "days_to_expiry": primary_batch.get("days_to_expiry"),
+                "is_expired": primary_batch.get("is_expired", False),
+                "is_expiring_soon": primary_batch.get("is_expiring_soon", False),
+                "is_low_stock": overall_avail <= float(grp["reorder_level"]),
+                "is_nil_stock": len(eligible_batches) == 0,
+                "batches": exposed_batches,
+            }
+            items_list.append(item_obj)
+
+        if sq:
+            items_list.sort(key=lambda x: (
+                0 if str(x.get("item_name") or "").upper().startswith(sq) else 1,
+                str(x.get("item_name") or "").upper()
+            ))
+        else:
+            items_list.sort(key=lambda x: str(x.get("item_name") or "").upper())
+
+        for itm in items_list:
+            for b in itm["batches"]:
+                flat_batches.append({
+                    **b,
+                    "item_available_stock": itm["available_stock"],
+                    "overall_available_stock": itm["available_stock"],
+                })
 
         return JsonResponse({
             "success": True,
-            "data": result
+            "count": len(flat_batches),
+            "items_count": len(items_list),
+            "items": items_list,
+            "data": flat_batches
         })
 
     except Exception as e:
@@ -1039,6 +1170,36 @@ def _item_qty(m, prefer_billed=False):
         return 0.0
 
 
+def _find_duplicate_same_batch(medicines, old_meds=None):
+    """
+    Allows multiple DIFFERENT batches for the same item_id,
+    but prevents adding the exact same (item_id, batch_number) multiple times.
+    """
+    old_counts = {}
+    if old_meds:
+        for om in old_meds:
+            if not isinstance(om, dict) or om.get("is_deleted") or om.get("deleted_is"):
+                continue
+            iid = _clean_item_id(om.get("item_id"))
+            bn = _clean_batch_str(om.get("batch_number") or om.get("batch_no") or om.get("batch")).upper()
+            key = (iid, bn)
+            old_counts[key] = old_counts.get(key, 0) + 1
+
+    new_counts = {}
+    for m in (medicines or []):
+        if not isinstance(m, dict) or m.get("is_deleted") or m.get("deleted_is"):
+            continue
+        iid = _clean_item_id(m.get("item_id"))
+        bn_raw = _clean_batch_str(m.get("batch_number") or m.get("batch_no") or m.get("batch"))
+        key = (iid, bn_raw.upper())
+        new_counts[key] = new_counts.get(key, 0) + 1
+        allowed = max(1, old_counts.get(key, 0))
+        if new_counts[key] > allowed:
+            name = str(m.get("item_name") or m.get("name") or m.get("medicine_name") or f"Item #{iid}").strip()
+            return (iid, bn_raw, name)
+    return None
+
+
 def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_number):
     """Strict outlet-isolated filter for hospital_pharmacystock."""
     iid_clean = _clean_item_id(item_id)
@@ -1239,7 +1400,7 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
     for med in (meds or []):
         if not isinstance(med, dict):
             continue
-        if med.get("is_deleted") or med.get("deleted_is") or med.get("is_out_of_stock"):
+        if med.get("is_deleted") or med.get("deleted_is") or med.get("is_out_of_stock") or med.get("save_later") or med.get("is_save_later"):
             continue
         qty = _item_qty(med, prefer_billed=True)
         if qty <= 0:
@@ -1250,16 +1411,24 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
             continue
 
         stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str)
-        stock = stock_collection.find_one(stock_filter, session=session)
-        if stock:
-            curr_blocked = _to_float(stock.get("blocked_quantity"), 0.0)
-            release_qty = min(qty, curr_blocked) if curr_blocked > 0 else 0.0
-            inc_payload = {"sold_quantity": qty}
-            if release_qty > 0:
-                inc_payload["blocked_quantity"] = -release_qty
+        stock_docs = list(stock_collection.find(stock_filter, session=session))
+        if stock_docs:
+            rem_release = qty
+            for sd in stock_docs:
+                if rem_release <= 0:
+                    break
+                curr_blocked = _to_float(sd.get("blocked_quantity"), 0.0)
+                if curr_blocked > 0:
+                    rel = min(rem_release, curr_blocked)
+                    stock_collection.update_one(
+                        {"_id": sd["_id"]},
+                        {"$inc": {"blocked_quantity": -rel}},
+                        session=session,
+                    )
+                    rem_release = round(rem_release - rel, 4)
             stock_collection.update_one(
-                {"_id": stock["_id"]},
-                {"$inc": inc_payload},
+                {"_id": stock_docs[0]["_id"]},
+                {"$inc": {"sold_quantity": qty}},
                 session=session,
             )
 
@@ -1643,6 +1812,13 @@ def save_pharmacy_bill(request):
             return Response({"success": False, "error": "Record not found"})
 
         old_meds = record.get("medicine_particulars") or []
+        dup_same_batch = _find_duplicate_same_batch(medicines, old_meds=old_meds)
+        if dup_same_batch:
+            _, dup_bn, dup_name = dup_same_batch
+            return Response({
+                "success": False,
+                "error": f'"{dup_name}" (Batch: {dup_bn or "N/A"}) is already added to the bill! Multiple batches are allowed, but the same batch cannot be added twice.',
+            }, status=400)
         updated_meds = build_edit_history(old_meds, medicines, employee_id)
 
         existing_bm = str(record.get("billing_mode") or "").strip().upper()
@@ -1912,6 +2088,13 @@ def save_pharmacy_bill(request):
     # 🆕 POST (CREATE)
     # ======================================================
     if request.method == "POST":
+        dup_same_batch = _find_duplicate_same_batch(medicines)
+        if dup_same_batch:
+            _, dup_bn, dup_name = dup_same_batch
+            return Response({
+                "success": False,
+                "error": f'"{dup_name}" (Batch: {dup_bn or "N/A"}) is already added to the bill! Multiple batches are allowed, but the same batch cannot be added twice.',
+            }, status=400)
 
         next_Bill_id = get_next_pharmacy_bill_id(db_instance=mongo_db)
 
@@ -2609,6 +2792,15 @@ def save_estimate_pharmacy_billing(request):
     raw_meds = parse_medicine_particulars(data) if not isinstance(data.get("medicine_particulars"), list) else data.get("medicine_particulars", [])
     medicines = sanitize_medicines(raw_meds, outlet_code=outlet_code)
 
+    if request.method == "POST":
+        dup_same_batch = _find_duplicate_same_batch(medicines)
+        if dup_same_batch:
+            _, dup_bn, dup_name = dup_same_batch
+            return Response({
+                "success": False,
+                "error": f'"{dup_name}" (Batch: {dup_bn or "N/A"}) is already added to the bill! Multiple batches are allowed, but the same batch cannot be added twice.',
+            }, status=400)
+
     uhid = data.get("uhid") or None
     resolved_doctor_id = resolve_doctor_id(data.get("doctor_id"))
     doc_name = (data.get("doctor_name") or data.get("doctorName") or "").strip()
@@ -2763,6 +2955,13 @@ def save_estimate_pharmacy_billing(request):
 
     target_outlet = str(record.get("outlet_code") or outlet_code).strip()
     old_meds = record.get("medicine_particulars") or []
+    dup_same_batch = _find_duplicate_same_batch(medicines, old_meds=old_meds)
+    if dup_same_batch:
+        _, dup_bn, dup_name = dup_same_batch
+        return Response({
+            "success": False,
+            "error": f'"{dup_name}" (Batch: {dup_bn or "N/A"}) is already added to the bill! Multiple batches are allowed, but the same batch cannot be added twice.',
+        }, status=400)
     updated_meds = build_edit_history(old_meds, medicines, employee_id)
 
     for it in updated_meds:
@@ -3124,14 +3323,12 @@ def dispatch_pending_items(request):
                 item_id_val = med.get("item_id")
                 batch_number = str(med.get("batch_number") or "").strip()
 
-                # Check stock availability
-                stock_q = {"item_id": item_id_val, "batch_number": batch_number}
-                if bill_outlet:
-                    stock_q["outlet_code"] = bill_outlet
-                stk = stock_collection.find_one(stock_q)
-                if not stk:
-                    stock_q_no_outlet = {"item_id": item_id_val, "batch_number": batch_number}
-                    stk = stock_collection.find_one(stock_q_no_outlet)
+                # Check stock availability strictly by item_id, hospital_code, branch_code, outlet_code, batch_number
+                if bill_hospital and bill_branch and bill_outlet:
+                    stock_q = _build_stock_filter(bill_hospital, bill_branch, bill_outlet, item_id_val, batch_number)
+                    stk = stock_collection.find_one(stock_q)
+                else:
+                    stk = None
 
                 avail = 0.0
                 if stk:
@@ -4110,9 +4307,9 @@ def collect_oppharmacy_payment(request):
                 return None
             _release_blocked_and_mark_sold(
                 claimed_bill.get("medicine_particulars", []),
-                hospital_code,
-                branch_code,
-                resolved_outlet,
+                claimed_bill.get("hospital_code") or hospital_code,
+                claimed_bill.get("branch_code") or branch_code,
+                claimed_bill.get("outlet_code") or resolved_outlet,
                 ref_id=claimed_bill.get("Bill_id"),
                 session=session,
             )
@@ -9859,7 +10056,7 @@ def _to_iso(val):
     if val is None:
         return None
     if isinstance(val, datetime):
-        return val.isoformat()
+        return val.replace(tzinfo=None).isoformat()
     if isinstance(val, date):
         return datetime(val.year, val.month, val.day).isoformat()
     return str(val)
@@ -9920,7 +10117,7 @@ def _parse_expiry(val) -> datetime:
     if val is None:
         return datetime(9999, 12, 31)
     if isinstance(val, datetime):
-        return val
+        return val.replace(tzinfo=None)
     if isinstance(val, date):
         return datetime(val.year, val.month, val.day)
     s = str(val).strip()
@@ -10307,26 +10504,29 @@ def convert_ward_to_bill(request):
     Allocate stock batches (FEFO) to a pending Medicine Chart and generate a bill.
 
     Required payload fields:
-      Bill_id              – the medicine chart Bill_id (or MongoDB _id)
+      Bill_id / ward_request_id – the medicine chart id
       auth-hospital-code
       auth-branch-code
-      auth-outlet_code  / auth-outlet-code
+      auth-outlet-code
 
     Optional:
-      _id                  – MongoDB ObjectId string (preferred for exact lookup)
+      _id                       – MongoDB ObjectId string (preferred for exact lookup)
     """
     try:
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
 
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
-        active_outlet = (data.get("outlet_code") )
-        if active_outlet and str(active_outlet).strip().lower() not in ("", "null", "undefined", "none", "all"):
-            outlet_code = str(active_outlet).strip()
-        else:
-            outlet_code = data.get("auth-outlet-code")
+        outlet_code   = data.get("auth-outlet-code")
         if isinstance(outlet_code, (list, tuple)):
-            outlet_code = outlet_code[0] if len(outlet_code) == 1 else ({"$in": list(outlet_code)} if outlet_code else None)
+            cleaned_outlets = [
+                str(o).strip() for o in outlet_code
+                if o is not None and str(o).strip().lower() not in ("", "null", "undefined", "none", "all")
+            ]
+            outlet_code = cleaned_outlets[0] if len(cleaned_outlets) == 1 else ({"$in": cleaned_outlets} if cleaned_outlets else None)
+        elif outlet_code is not None:
+            cleaned_outlet = str(outlet_code).strip()
+            outlet_code = None if cleaned_outlet.lower() in ("", "null", "undefined", "none", "all") else cleaned_outlet
         employee_id   = str(data.get("auth-user-id") or "").strip()
 
         if not hospital_code or not branch_code or not outlet_code:
@@ -10470,9 +10670,10 @@ def convert_ward_to_bill(request):
             client.close()
             return Response({"success": False, "error": "No medicine items in this record"}, status=400)
 
-        allocated_meds  = []   # fully allocated
-        out_of_stock    = []   # item_name, item_id, needed_qty
-        partially_stocked = [] # item_name, item_id, needed_qty, available_qty
+        allocated_meds     = []   # fully allocated
+        out_of_stock       = []   # item_name, item_id, needed_qty
+        partially_stocked  = []   # item_name, item_id, needed_qty, available_qty
+        allocated_by_batch = {}   # (str(item_id), batch_key) -> qty allocated across lines in this request
 
         for med in raw_meds:
             # Skip already deleted items
@@ -10520,6 +10721,7 @@ def convert_ward_to_bill(request):
                 },
                 {
                     "batch_number": 1, "batch_no": 1, "expiry_date": 1,
+                    "hospital_code": 1, "branch_code": 1, "outlet_code": 1,
                     "total_stock": 1, "sold_quantity": 1,
                     "transferred_out_quantity": 1, "grn_return_quantity": 1,
                     "blocked_quantity": 1, "sales_return_quantity": 1,
@@ -10540,25 +10742,42 @@ def convert_ward_to_bill(request):
                 if avail <= 0:
                     continue
                 bno = str(bat.get("batch_number") or bat.get("batch_no") or "").strip()
-                if bno in batches_by_no:
-                    batches_by_no[bno]["_avail"] = round(batches_by_no[bno]["_avail"] + avail, 4)
-                    if exp_dt < _parse_expiry(batches_by_no[bno].get("expiry_date")):
-                        batches_by_no[bno]["expiry_date"] = bat.get("expiry_date")
+                bno_key = bno.upper()
+                if bno_key in batches_by_no:
+                    batches_by_no[bno_key]["_avail"] = round(batches_by_no[bno_key]["_avail"] + avail, 4)
+                    if exp_dt < _parse_expiry(batches_by_no[bno_key].get("expiry_date")):
+                        batches_by_no[bno_key]["expiry_date"] = bat.get("expiry_date")
                 else:
                     bat_copy = dict(bat)
+                    bat_copy["batch_number"] = bno
+                    bat_copy["_bno_key"] = bno_key
                     bat_copy["_avail"] = avail
-                    batches_by_no[bno] = bat_copy
+                    batches_by_no[bno_key] = bat_copy
 
-            batches = list(batches_by_no.values())
+            item_alloc_key = str(iid_int if iid_int is not None else item_id).strip()
+            batches = []
+            for bat in batches_by_no.values():
+                used_in_req = allocated_by_batch.get((item_alloc_key, bat["_bno_key"]), 0.0)
+                rem_avail = round(bat["_avail"] - used_in_req, 4)
+                if rem_avail > 0:
+                    bat["_avail"] = rem_avail
+                    batches.append(bat)
 
             # Sort FEFO (nearest expiry date first; missing expiry sorts last at 9999-12-31)
-            batches.sort(key=lambda b: _parse_expiry(b.get("expiry_date")))
+            batches.sort(key=lambda b: (_parse_expiry(b.get("expiry_date")), str(b.get("batch_number") or "")))
 
             # Fetch item master for name / fallback MRP & GST
-            item_master = db["hospital_pharmacyitem"].find_one(
-                {"item_id": id_cond},
-                {"item_name": 1, "mrp": 1, "CGST_Percentage": 1, "SGST_Percentage": 1, "hsn": 1, "hsn_code": 1, "is_consumable_items": 1},
-            ) or {}
+            item_master = (
+                db["hospital_pharmacyitem"].find_one(
+                    {"item_id": id_cond, "hospital_code": hospital_code, "branch_code": branch_code},
+                    {"item_name": 1, "mrp": 1, "CGST_Percentage": 1, "SGST_Percentage": 1, "hsn": 1, "hsn_code": 1, "is_consumable_items": 1},
+                )
+                or db["hospital_pharmacyitem"].find_one(
+                    {"item_id": id_cond},
+                    {"item_name": 1, "mrp": 1, "CGST_Percentage": 1, "SGST_Percentage": 1, "hsn": 1, "hsn_code": 1, "is_consumable_items": 1},
+                )
+                or {}
+            )
             resolved_item_name = (
                 (med.get("item_name") if med.get("item_name") and not str(med.get("item_name")).startswith("Item #") else None)
                 or (med.get("medicine_name") if med.get("medicine_name") and not str(med.get("medicine_name")).startswith("Item #") else None)
@@ -10583,10 +10802,13 @@ def convert_ward_to_bill(request):
                 if remaining <= 0:
                     break
                 avail = bat["_avail"]
-                take  = min(remaining, avail)
+                take  = round(min(remaining, avail), 4)
                 if take > 0:
                     splits.append((bat, take))
-                    remaining -= take
+                    allocated_by_batch[(item_alloc_key, bat["_bno_key"])] = round(
+                        allocated_by_batch.get((item_alloc_key, bat["_bno_key"]), 0.0) + take, 4
+                    )
+                    remaining = round(remaining - take, 4)
 
             if remaining > 0:
                 total_avail = sum(b["_avail"] for b in batches)
@@ -10622,6 +10844,9 @@ def convert_ward_to_bill(request):
 
                 allocated_line = {
                     **{k: v for k, v in med.items()},
+                    "hospital_code":    bat.get("hospital_code") or hospital_code,
+                    "branch_code":      bat.get("branch_code") or branch_code,
+                    "outlet_code":      bat.get("outlet_code") or (bill_outlet if isinstance(bill_outlet, str) else bill.get("outlet_code")),
                     "item_name":        str(raw_name).strip(),
                     "medicine_name":    str(raw_name).strip(),
                     "batch_number":     bat.get("batch_number") or bat.get("batch_no") or "",
@@ -10668,10 +10893,13 @@ def convert_ward_to_bill(request):
                 client.close()
                 return Response(
                     {
-                        "success":  False,
-                        "pending":  True,
-                        "error":    "Stock unavailable for all items. Medicine chart kept pending.",
-                        "issues":   issues,
+                        "success":       False,
+                        "pending":       True,
+                        "hospital_code": hospital_code,
+                        "branch_code":   branch_code,
+                        "outlet_code":   bill_outlet if isinstance(bill_outlet, str) else bill.get("outlet_code"),
+                        "error":         "Stock unavailable for all items. Medicine chart kept pending.",
+                        "issues":        issues,
                     },
                     status=200,   # 200 so frontend can inspect `pending` flag
                 )
@@ -10714,6 +10942,9 @@ def convert_ward_to_bill(request):
                 "success":              True,
                 "message":              "FEFO batches allocated. Ready for billing verification.",
                 "Bill_id":              bill.get("Bill_id") if bill.get("Bill_id") is not None else bill.get("ward_request_id"),
+                "hospital_code":        hospital_code,
+                "branch_code":          branch_code,
+                "outlet_code":          bill_outlet if isinstance(bill_outlet, str) else bill.get("outlet_code"),
                 "medicine_particulars": allocated_meds,
                 "partial_stock":        bool(issues),
                 "issues":               issues,

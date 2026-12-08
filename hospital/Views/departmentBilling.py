@@ -433,7 +433,7 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                     'doctor': getattr(adm, 'admittingDoctor', '') or getattr(adm, 'consultingDoctor', '') or getattr(pt, 'doctorName', '') or '',
                     'is_admitted': getattr(adm, 'is_admitted', False),
                     'is_discharged': adm.is_discharged,
-                    'admitted': getattr(adm, 'is_admitted', False) and not adm.is_discharged,
+                    'admitted': bool(getattr(adm, 'is_admitted', False) and not adm.is_discharged and not getattr(adm, 'is_cancelled', False)),
                     'member': str(adm.uhid or '').strip().upper() in member_uhids,
                     'is_high_risk': bool(getattr(adm, 'is_high_risk', False)),
                     'high_risk_reason': getattr(adm, 'high_risk_reason', '') or '',

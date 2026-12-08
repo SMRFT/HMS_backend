@@ -6094,61 +6094,26 @@ def approve_ward_return(request):
 
                 batch_candidates = list(set([batch_val, batch_val.strip(), batch_val.upper(), batch_val.lower()]))
 
-            stock_filter = {
+            if item_outlet and branch_code and hospital_code:
+                stock_filter = {
+                    "item_id":       {"$in": iid_candidates},
+                    "batch_number":  {"$in": batch_candidates},
+                    "outlet_code":   str(item_outlet).strip(),
+                    "branch_code":   str(branch_code).strip(),
+                    "hospital_code": str(hospital_code).strip(),
+                }
+                stock_doc = mongo_db["hospital_pharmacystock"].find_one(stock_filter)
 
-                "item_id": {"$in": iid_candidates},
-
-                "batch_number": {"$in": batch_candidates},
-
-            }
-
-            if item_outlet:
-
-                stock_filter["outlet_code"] = str(item_outlet).strip()
-
-            if branch_code:
-
-                stock_filter["branch_code"] = str(branch_code).strip()
-
-            if hospital_code:
-
-                stock_filter["hospital_code"] = str(hospital_code).strip()
-
-            stock_doc = mongo_db["hospital_pharmacystock"].find_one(stock_filter)
-
-            if not stock_doc and item_outlet:
-
-                stock_doc = mongo_db["hospital_pharmacystock"].find_one({
-
-                    "outlet_code": str(item_outlet).strip(),
-
-                    "item_id": {"$in": iid_candidates},
-
-                    "batch_number": {"$in": batch_candidates},
-
-                })
-
-            if not stock_doc and item_outlet and batch_val:
-
-                stock_doc = mongo_db["hospital_pharmacystock"].find_one({
-
-                    "outlet_code": str(item_outlet).strip(),
-
-                    "item_id": {"$in": iid_candidates},
-
-                    "batch_number": {"$regex": f"^{re.escape(batch_val)}$", "$options": "i"},
-
-                })
-
-            if not stock_doc:
-
-                stock_doc = mongo_db["hospital_pharmacystock"].find_one({
-
-                    "item_id": {"$in": iid_candidates},
-
-                    "batch_number": {"$in": batch_candidates},
-
-                })
+                if not stock_doc and batch_val:
+                    stock_doc = mongo_db["hospital_pharmacystock"].find_one({
+                        "item_id":       {"$in": iid_candidates},
+                        "batch_number":  {"$regex": f"^{re.escape(batch_val)}$", "$options": "i"},
+                        "outlet_code":   str(item_outlet).strip(),
+                        "branch_code":   str(branch_code).strip(),
+                        "hospital_code": str(hospital_code).strip(),
+                    })
+            else:
+                stock_doc = None
 
             if stock_doc:
 
@@ -6215,16 +6180,12 @@ def approve_ward_return(request):
                     else:
 
                         p_filter = PharmacyStock.objects.filter(
-
                             item_id__in=iid_candidates,
-
-                            batch_number__in=batch_candidates
-
+                            batch_number__in=batch_candidates,
+                            hospital_code=str(hospital_code).strip(),
+                            branch_code=str(branch_code).strip(),
+                            outlet_code=str(item_outlet).strip(),
                         )
-
-                        if item_outlet:
-
-                            p_filter = p_filter.filter(outlet_code=str(item_outlet).strip())
 
                         p_filter.update(sales_return_quantity=F("sales_return_quantity") + return_qty)
 
