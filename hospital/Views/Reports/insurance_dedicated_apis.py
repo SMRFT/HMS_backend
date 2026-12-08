@@ -1092,15 +1092,14 @@ def lab_abstract_api(request):
                     matched_rec = lab_map_code.get("LB122")
 
                 if matched_rec:
-                    lab_name = matched_rec.get("test_name") or matched_rec.get("name")
-                    if lab_name:
-                        item_name = str(lab_name).strip()
                     if matched_rec.get("nabh_code"):
                         nabh_code = str(matched_rec.get("nabh_code")).strip()
-                    if matched_rec.get("nabh_rate") is not None:
-                        cost = clean_num(matched_rec.get("nabh_rate"))
+                    if nabh_code:
+                        lab_name = matched_rec.get("test_name") or matched_rec.get("name")
+                        if lab_name:
+                            item_name = str(lab_name).strip()
 
-                amt = round(cost * qty, 2)
+                amt = round(raw_total if (raw_total > 0 and cost <= 0) else (cost * qty), 2)
 
                 records.append({
                     "slno": sno,
