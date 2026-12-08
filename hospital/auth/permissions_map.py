@@ -733,6 +733,8 @@ PAGE_MAPPING = DynamicPageMapping({
           r'^/_b_a_c_k_e_n_d/HMS/ipadvance_bills/?(\?.*)?$': 'HMS-P-CCIPAB',
           r'/_b_a_c_k_e_n_d/HMS/pharmacy_view_bills/?(\?.*)?$': 'HMS-P-PHVSB',
           r'/_b_a_c_k_e_n_d/HMS/PharmacyBillanalysis/?(\?.*)?$': 'HMS-P-PHVSB',
+          r'/_b_a_c_k_e_n_d/HMS/PharmacyItemPatientAnalysis/?(\?.*)?$': 'HMS-P-PHVSB',
+          r'/_b_a_c_k_e_n_d/HMS/search_pharmacy_items/?(\?.*)?$': 'HMS-P-PHVSB',
          r'/_b_a_c_k_e_n_d/HMS/admissionstatus/?(\?.*)?$': 'HMS-P-PAS',
 
         #  salesreturn urls
