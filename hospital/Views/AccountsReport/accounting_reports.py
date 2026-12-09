@@ -3548,6 +3548,27 @@ def sales_tax_register(request):
                 valid_returns.append(r)
             returns = valid_returns
 
+        # Also fetch Ward Returns (hospital_wardreturndetails) for IP Pharmacy (OLET001) Return & Net
+        ward_returns = []
+        if report_type in ("all", "returns", "return") and patient_type != "op":
+            wr_q = {"status": {"$in": ["Approved", "approved"]}}
+            if f_dt and t_dt:
+                wr_q["ward_return_bill_date"] = {"$gte": f_dt, "$lte": t_dt}
+            elif f_dt:
+                wr_q["ward_return_bill_date"] = {"$gte": f_dt}
+            elif t_dt:
+                wr_q["ward_return_bill_date"] = {"$lte": t_dt}
+            if outlet_filter:
+                wr_q["outlet_code"] = outlet_filter.upper()
+            elif direct_outlet_skip:
+                wr_q["outlet_code"] = {"$ne": direct_outlet_skip}
+            wr_proj = {
+                "ward_return_bill_no": 1, "bill_no": 1, "outlet_code": 1,
+                "ward_return_bill_date": 1, "return_amount": 1, "medicine_particulars": 1,
+                "inpatient_number": 1, "_id": 0,
+            }
+            ward_returns = [_DocObj(doc) for doc in _mdb["hospital_wardreturndetails"].find(wr_q, wr_proj)]
+
         # Fetch OLET002 bills & returns from AccountsLedgerEngine so OP Pharmacy matches Bill Wise Detailed Report
         ledger_pharm_rows = []
         ledger_return_rows = []
@@ -3622,7 +3643,7 @@ def sales_tax_register(request):
                 if isinstance(med, dict) and med.get("item_id") is not None:
                     try: item_ids.add(int(med["item_id"]))
                     except (TypeError, ValueError): pass
-        all_srs_for_ids = list(returns) + list(ledger_sr_by_rbn.values()) + [sr for lst in ledger_sr_by_orig.values() for sr in lst]
+        all_srs_for_ids = list(returns) + list(ward_returns) + list(ledger_sr_by_rbn.values()) + [sr for lst in ledger_sr_by_orig.values() for sr in lst]
         for r in all_srs_for_ids:
             for med in _parse_meds(r.medicine_particulars):
                 if isinstance(med, dict) and med.get("item_id") is not None:
@@ -3798,6 +3819,39 @@ def sales_tax_register(request):
                     "bill_no": r.return_bill_no,
                     "orig_bill_no": r.bill_no or "—",
                     "date": _local_fmt(r.return_bill_date),
+                    "item_name": item_name_map.get(iid, "") or med.get("item_name", ""),
+                    "batch_no": med.get("batch_number") or "",
+                    "rate": round(cgst_pct + sgst_pct, 2),
+                    "taxable_value": taxable, "cgst_amount": cgst_amt, "sgst_amount": sgst_amt,
+                    "total_tax": cgst_amt + sgst_amt, "gross_amount": amount,
+                })
+
+        for wr in ward_returns:
+            wr_outlet = getattr(wr, "outlet_code", None)
+            category = _resolve_category(wr_outlet, wr)
+            if patient_type in ("ip", "op") and category.lower() != patient_type:
+                continue
+            d = _local_date(wr.ward_return_bill_date)
+            if not in_range(d):
+                continue
+
+            for med in _parse_meds(wr.medicine_particulars):
+                if not isinstance(med, dict):
+                    continue
+                amount = _to_float(med.get("return_amount") or med.get("amount"))
+                if amount <= 0:
+                    continue
+                try:
+                    iid = int(med.get("item_id"))
+                except (TypeError, ValueError):
+                    iid = None
+                cgst_pct, sgst_pct = _resolve_rates(med)
+                taxable, cgst_amt, sgst_amt = tax_split(amount, cgst_pct, sgst_pct)
+                return_lines.append({
+                    "type": "Return", "patient_type": category,
+                    "bill_no": wr.ward_return_bill_no,
+                    "orig_bill_no": wr.bill_no or "—",
+                    "date": _local_fmt(wr.ward_return_bill_date),
                     "item_name": item_name_map.get(iid, "") or med.get("item_name", ""),
                     "batch_no": med.get("batch_number") or "",
                     "rate": round(cgst_pct + sgst_pct, 2),
