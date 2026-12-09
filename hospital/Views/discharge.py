@@ -3754,7 +3754,9 @@ def search_discharge_patient(request):
                         resolved_pkg_name = str(it.get("packageName", "") or bill.get("packageName", "")).strip()
 
                     # Group duplicate investigation items by itemName and price
-                    target_map = grouped_lab_map if is_lab else grouped_invest_map
+                    # Consolidate lab items into LAB CHARGES only for non-insurance patients;
+                    # for INSURANCE patients, keep each lab investigation line item separate.
+                    target_map = grouped_lab_map if (is_lab and not is_insurance) else grouped_invest_map
                     g_key = (item_name.upper(), round(price, 2))
                     if item_name and g_key in target_map:
                         existing = target_map[g_key]
