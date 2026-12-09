@@ -9,8 +9,7 @@ https://docs.djangoproject.com/en/3.2/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/3.2/ref/settings/
 """
-import os
-import certifi
+
 from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv()
@@ -28,10 +27,11 @@ SECRET_KEY = 'django-insecure-4vrkav1_!gyd3g)8bw6+a=4#&4y9ake$s08601jt3=5q+fh%ns
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = ['shinova.in']
 
 
 # Application definition
+
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -45,7 +45,6 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
-    'corsheaders.middleware.CorsMiddleware',  
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -53,8 +52,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'corsheaders.middleware.CorsMiddleware',
 ]
-
 
 ROOT_URLCONF = 'shanmugahospital_backend.urls'
 
@@ -76,23 +75,22 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'shanmugahospital_backend.wsgi.application'
 
-WHO_ICD_CLIENT_ID = os.getenv("WHO_ICD_CLIENT_ID")
-WHO_ICD_CLIENT_SECRET = os.getenv("WHO_ICD_CLIENT_SECRET")
-
-WHO_TOKEN_URL = "https://icdaccessmanagement.who.int/connect/token"
-WHO_BASE_URL = "https://id.who.int/icd/release/11/2023-01/mms"
 
 # Database
 # https://docs.djangoproject.com/en/3.2/ref/settings/#databases
 
-
+import os
+import certifi
 DATABASES = {
     'default': {
         'ENGINE': 'djongo',
         'NAME': os.getenv("HMS_DB_NAME","HMS"),
         'ENFORCE_SCHEMA': False,
         'CLIENT': {
+
             'host': os.getenv("GLOBAL_DB_HOST"),
+
+
         }
     }
 }
@@ -120,26 +118,24 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
-CORS_ALLOW_HEADERS = [
-    "Authorization",
-    "Content-Type",
-    "Branch-Code",
-    "Outlet-Code",
-    "x-session-token",
-    "auth-user-id",
-    "auth-hospital-code",
-    "auth-branch-code",
-    "auth-outlet-code",
-]
-CORS_ALLOW_ALL_ORIGINS = True
+WHO_ICD_CLIENT_ID = os.getenv("WHO_ICD_CLIENT_ID")
+WHO_ICD_CLIENT_SECRET = os.getenv("WHO_ICD_CLIENT_SECRET")
+
+WHO_TOKEN_URL = "https://icdaccessmanagement.who.int/connect/token"
+WHO_BASE_URL = "https://id.who.int/icd/release/11/2023-01/mms"
 # Internationalization
 # https://docs.djangoproject.com/en/3.2/topics/i18n/
 
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'Asia/Kolkata'  # Set to IST
+
+TIME_ZONE = 'UTC'
+
 USE_I18N = True
+
 USE_L10N = True
+
 USE_TZ = True
+
 
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/3.2/howto/static-files/
@@ -150,6 +146,9 @@ STATIC_URL = '/static/'
 # https://docs.djangoproject.com/en/3.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+CORS_ALLOW_ALL_ORIGINS = True
+
 
 EMAIL_BACKEND = 'hospital.email_backend.Python312EmailBackend'
 EMAIL_HOST = os.getenv('EMAIL_HOST', 'smtp.gmail.com')
