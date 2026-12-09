@@ -10249,6 +10249,7 @@ def get_medicine_chart(request):
             "hospital_code":       hospital_code,
             "branch_code":         branch_code,
             "is_ward_request":     True,
+            "is_active":           True,
             "ward_request_status": req_status,
             "is_cancelled":        {"$ne": True},
             "is_deleted":          {"$ne": True},
