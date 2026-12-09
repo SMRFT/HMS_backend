@@ -66,7 +66,7 @@ from .Views import (
     outlet_stock_report,
     patient_master,
 )
-from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr
+from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr, abdm_audit
 from .auth import permissions_map
 from .Views.AccountsReport import (
     shift_basis_report,
@@ -843,7 +843,14 @@ urlpatterns = [
     # ABDM Milestone 1
     path('abdm/m1/generate-otp/', abdm_m1.generate_otp_api, name='abdm_m1_generate_otp'),
     path('abdm/m1/verify-otp/', abdm_m1.verify_otp_api, name='abdm_m1_verify_otp'),
+    path('abdm/m1/login-otp/', abdm_m1.login_generate_otp_api, name='abdm_m1_login_otp'),
+    path('abdm/m1/login-verify/', abdm_m1.login_verify_otp_api, name='abdm_m1_login_verify'),
+    path('abdm/m1/abha-card/', abdm_m1.abha_card_download_api, name='abdm_m1_abha_card'),
+    path('abdm/m1/link-patient/', abdm_m1.link_abha_to_patient_api, name='abdm_m1_link_patient'),
+    path('v0.5/patients/profile/share', abdm_m1.scan_and_share_profile, name='abdm_m1_scan_share'),
+    path('abdm/m1/scan-share-tokens/', abdm_m1.list_scan_share_tokens_api, name='abdm_m1_scan_share_tokens'),
     path("abha-profiles/", abdm_m1.abha_profile_list_api, name="abha_profile_list_api"),
+    path("abdm/audit-logs/", abdm_audit.list_abdm_audit_logs_api, name="abdm_audit_logs"),
 
     # ABDM Milestone 2 (HIP)
     path('v0.5/care-contexts/discover', abdm_m2_hip.discover_care_contexts, name='abdm_m2_discover'),
