@@ -1399,7 +1399,7 @@ def insurance_bills_status_api(request):
         dt_start = parse_date(from_date_str)
         dt_end = parse_date(to_date_str, is_end=True)
 
-        query = {
+        est_cond = {
             "$or": [
                 {"status": {"$ne": "Estimate"}},
                 {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
@@ -1408,10 +1408,19 @@ def insurance_bills_status_api(request):
         if dt_start and dt_end:
             dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
             dt_end_utc = dt_end - timedelta(hours=5, minutes=30)
-            query["$or"] = [
-                {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
-                {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
-            ]
+            query = {
+                "$and": [
+                    est_cond,
+                    {
+                        "$or": [
+                            {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                            {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                        ]
+                    },
+                ]
+            }
+        else:
+            query = est_cond
 
         proj_dbill = {
             "uhid": 1, "ip_number": 1, "ipNumber": 1, "bill_no": 1, "bill_id": 1, "bill_date": 1, "created_date": 1,
@@ -1503,8 +1512,10 @@ def insurance_bills_status_api(request):
             ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
             raw_bill_no = _valid_str(b.get('bill_no'), b.get('bill_number'), b.get('bill_id'), b.get('old_billno'))
             pat = pat_map.get(uhid, {})
-            adm = adm_by_ip.get(ip_no) or adm_by_uhid.get(uhid) or {}
-            ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_uhid.get(uhid) or {}
+            # Match admission, visit, and claim strictly by IP / bill number so old UHID records never bleed into unrelated bills
+            adm = adm_by_ip.get(ip_no) if ip_no else (adm_by_uhid.get(uhid) or {})
+            adm = adm or {}
+            ins_visit = visit_by_bno.get(raw_bill_no) or {}
             sh_bill_no = _valid_str(
                 b.get('insurance_bill_number'),
                 b.get('sh_bill_number'),
@@ -1519,22 +1530,9 @@ def insurance_bills_status_api(request):
                 continue
             ins_visit = visit_by_bno.get(raw_bill_no) or visit_by_bno.get(bill_id) or ins_visit
             ins_mem = mem_by_uhid.get(uhid) or {}
-            ins_claim = claim_by_ip.get(ip_no) or claim_by_uhid.get(uhid) or {}
+            ins_claim = (claim_by_ip.get(ip_no) if ip_no else claim_by_uhid.get(uhid)) or {}
 
-            # Exclude explicit cash/general bills even if patient master has an insurance company
-            is_explicit_cash = (
-                b.get('is_insurance_bill') is False
-                and not _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), b.get('company_name'), b.get('insurance_company'))
-                and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
-                and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
-                and not ins_claim
-                and not ins_visit
-                and not _valid_str(adm.get('insurance_company'), adm.get('company_name'), adm.get('company_code'))
-            )
-            if is_explicit_cash:
-                continue
-
-            # Resolve Company Name cleanly
+            # Exclude explicit cash/general bills even if patient master has an old insurance company
             is_explicit_cash = (
                 b.get('is_insurance_bill') is False
                 and not _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), b.get('company_name'), b.get('insurance_company'))
@@ -1548,19 +1546,28 @@ def insurance_bills_status_api(request):
                 continue
 
             raw_comp = _valid_str(
-                ins_claim.get('insurance_company'),
                 b.get('company_name'),
                 b.get('insurance_company'),
+                ins_claim.get('insurance_company'),
                 adm.get('insurance_company'),
                 adm.get('company_name'),
                 adm.get('company_code'),
                 ins_visit.get('sh_company_code'),
                 ins_visit.get('company_name'),
-                ins_mem.get('insurance_type'),
-                ins_mem.get('scheme_category'),
-                pat.get('company_name'),
-                pat.get('company_code'),
             )
+            if not raw_comp and b.get('is_insurance_bill') is not False:
+                raw_comp = _valid_str(
+                    ins_mem.get('insurance_type'),
+                    ins_mem.get('scheme_category'),
+                    pat.get('company_name'),
+                    pat.get('company_code'),
+                )
+            # Align company when bill_id has an explicit prefix that is more specific (e.g. RAILWAYCTSE- with company RAILWAY)
+            if bill_id and '-' in str(bill_id):
+                bpfx = str(bill_id).split('-', 1)[0].strip().upper()
+                if bpfx == 'RAILWAYCTSE' and (not raw_comp or raw_comp.strip().upper() == 'RAILWAY'):
+                    raw_comp = 'RAILWAY CTSE'
+
             comp = resolve_insurance_company_name(hms_db, raw_comp) if raw_comp else ''
             if not comp or comp.lower() in ('none', 'null', 'n', 'y', '-'):
                 comp = raw_comp if (raw_comp and raw_comp.lower() not in ('y', 'n')) else ''
