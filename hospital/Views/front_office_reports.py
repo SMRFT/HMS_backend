@@ -159,6 +159,8 @@ def _resolve_patient_type(doc=None, fallback_doc=None, extra_doc=None, company_m
     ct_up = cust_type.upper()
     if comp_name or is_ins or ct_up in ("INSURANCE", "CREDIT", "CORPORATE", "TPA"):
         return f"Credit ({comp_name})" if comp_name else "Credit"
+    if cust_type and ct_up not in ("CASH", "NONE", "NULL", "-"):
+        return f"Cash ({cust_type})"
     return "Cash"
 
 
@@ -173,7 +175,16 @@ def _date_range_or(field_names, start_date, end_date, start_str, end_str):
 def get_doctor_mapping():
     try:
         client = get_mongo_client()
-        diagnostics_collection = client['Global']['backend_diagnostics_profile']
+        g_db = client['Global']
+        dept_map = {}
+        try:
+            for dp in g_db['backend_diagnostics_Departments'].find({}, {"department_code": 1, "department_name": 1, "_id": 0}):
+                if dp.get("department_code") and dp.get("department_name"):
+                    dept_map[str(dp["department_code"]).strip()] = str(dp["department_name"]).strip()
+        except Exception:
+            pass
+
+        diagnostics_collection = g_db['backend_diagnostics_profile']
         doctor_query = {
             "$or": [
                 {"designation": "DESIG094"},
@@ -184,11 +195,24 @@ def get_doctor_mapping():
         }
         doctors = list(diagnostics_collection.find(
             doctor_query,
-            {"employeeId": 1, "employeeName": 1, "_id": 0}
+            {"employeeId": 1, "employeeName": 1, "department": 1, "_id": 0}
         ))
-        return {str(d['employeeId']): d['employeeName'] for d in doctors if d.get('employeeId')}
+        name_map = {}
+        dept_by_doc = {}
+        for d in doctors:
+            eid = str(d.get('employeeId') or '').strip()
+            ename = str(d.get('employeeName') or '').strip()
+            dcode = str(d.get('department') or '').strip()
+            dname = dept_map.get(dcode, dcode)
+            if eid:
+                name_map[eid] = ename
+                if dname:
+                    dept_by_doc[eid] = dname
+            if ename and dname:
+                dept_by_doc[ename.lower()] = dname
+        return name_map, dept_by_doc
     except Exception:
-        return {}
+        return {}, {}
 
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
@@ -227,7 +251,7 @@ def front_office_report_view(request):
 
         client = get_mongo_client()
         db = client['HMS']
-        doctor_map = get_doctor_mapping()
+        doctor_map, doctor_dept_map = get_doctor_mapping()
         company_map = {}
         try:
             for comp in db['hospital_company'].find({}, {"company_code": 1, "company_name": 1, "_id": 0}):
@@ -235,9 +259,58 @@ def front_office_report_view(request):
                     company_map[str(comp["company_code"]).strip()] = str(comp["company_name"]).strip()
         except Exception:
             pass
+        room_cat_map = {}
+        try:
+            for rm in db['hospital_room'].find({}, {"room_number": 1, "room_category": 1, "nursing_station": 1, "_id": 0}):
+                rnum = str(rm.get("room_number") or "").strip().upper()
+                rcat = str(rm.get("room_category") or rm.get("nursing_station") or "").strip()
+                if rnum and rcat:
+                    room_cat_map[rnum] = rcat
+        except Exception:
+            pass
+
         def resolve_doc_name(val):
             if not val: return val
             return doctor_map.get(str(val).strip(), str(val).strip())
+
+        def resolve_doc_dept(val, resolved_name=None):
+            for cand in (val, resolved_name):
+                if not cand:
+                    continue
+                s = str(cand).strip()
+                if s in doctor_dept_map:
+                    return doctor_dept_map[s]
+                if s.lower() in doctor_dept_map:
+                    return doctor_dept_map[s.lower()]
+            return "-"
+
+        def resolve_room_info(adm_doc):
+            if not isinstance(adm_doc, dict):
+                return "-", "-", "-"
+            active_room = None
+            active_bed = None
+            active_cat = None
+            for rm in adm_doc.get('roomShitingDetails', []) or []:
+                if rm.get('is_roomActive'):
+                    active_room = rm.get('newRoomNo') or rm.get('roomNo')
+                    active_bed = rm.get('newBedNo') or rm.get('bedNo')
+                    active_cat = rm.get('newRoomCategory') or rm.get('room_category')
+            if not active_room:
+                for rm in adm_doc.get('room_details', []) or []:
+                    if rm.get('is_roomActive'):
+                        active_room = rm.get('roomNo')
+                        active_bed = rm.get('bedNo')
+                        active_cat = rm.get('room_category')
+            if not active_room and adm_doc.get('room_details'):
+                first_rm = adm_doc['room_details'][0]
+                active_room = first_rm.get('roomNo')
+                active_bed = first_rm.get('bedNo')
+                active_cat = first_rm.get('room_category')
+            if not active_cat:
+                active_cat = adm_doc.get('room_category') or adm_doc.get('roomCategory')
+            if not active_cat and active_room:
+                active_cat = room_cat_map.get(str(active_room).strip().upper())
+            return (active_room or '-'), (active_bed or '-'), (active_cat or '-')
 
         results = []
 
@@ -409,26 +482,15 @@ def front_office_report_view(request):
                 pt_name = f"{pt_doc.get('firstName', '')} {pt_doc.get('lastName', '')}".strip() or pt_doc.get('name', '')
                 a['patient_name'] = pt_name or a.get('patientName') or 'Unknown'
                 a['patient_type'] = _resolve_patient_type(a, pt_doc, company_map=company_map)
-                a['admittingDoctor'] = resolve_doc_name(a.get('admittingDoctor'))
+                raw_adm_doc = a.get('admittingDoctor')
+                resolved_adm_doc = resolve_doc_name(raw_adm_doc)
+                a['admittingDoctor'] = resolved_adm_doc
                 a['consultingDoctor'] = resolve_doc_name(a.get('consultingDoctor'))
-                # Extract current active room if present
-                active_room = None
-                active_bed = None
-                for rm in a.get('roomShitingDetails', []) or []:
-                    if rm.get('is_roomActive'):
-                        active_room = rm.get('newRoomNo')
-                        active_bed = rm.get('newBedNo')
-                if not active_room:
-                    for rm in a.get('room_details', []) or []:
-                        if rm.get('is_roomActive'):
-                            active_room = rm.get('roomNo')
-                            active_bed = rm.get('bedNo')
-                if not active_room and a.get('room_details'):
-                    first_rm = a['room_details'][0]
-                    active_room = first_rm.get('roomNo')
-                    active_bed = first_rm.get('bedNo')
-                a['roomNo'] = active_room or '-'
-                a['bedNo'] = active_bed or '-'
+                a['doctor_department'] = resolve_doc_dept(raw_adm_doc, resolved_adm_doc)
+                rm_no, bed_no, rm_cat = resolve_room_info(a)
+                a['roomNo'] = rm_no
+                a['bedNo'] = bed_no
+                a['room_category'] = rm_cat
                 results.append(a)
 
         elif report_type == 'discharge_register':
@@ -491,7 +553,10 @@ def front_office_report_view(request):
                         continue
 
                 mob = pt.get("mobilePhone") or adm.get("mobileNumber") or adm.get("mobile") or adm.get("contactNumber") or b.get("mobile") or '-'
-                        
+                rm_no, bed_no, rm_cat = resolve_room_info(adm)
+                if rm_cat == '-' and b.get('room_category'):
+                    rm_cat = b.get('room_category')
+
                 results.append({
                     "ipNo": ip_num,
                     "uhid": u_id,
@@ -502,9 +567,11 @@ def front_office_report_view(request):
                     "admission_date": adm.get("admissionDateTime") or b.get("doa"),
                     "dod": b.get("bill_date") or b.get("created_date"),
                     "admitting_doctor": doc_name_resolved,
+                    "doctor_department": resolve_doc_dept(doc_val, doc_name_resolved),
+                    "room_category": rm_cat,
                     "bill_no": b.get("bill_no"),
                     "net_amount": _safe_num(b.get("net_amount") or b.get("total_amount") or 0),
-                    "patient_type": _resolve_patient_type(b, adm, pt, company_map=company_map)
+                    "patient_type": _resolve_patient_type(adm, pt, b, company_map=company_map)
                 })
 
         elif report_type == 'new_born_babies':
