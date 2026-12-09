@@ -1116,88 +1116,78 @@ def OP_salesreturn_billdetails(request):
             return_qty_val = int(return_qty) if return_qty.is_integer() else return_qty
 
             # ─── 1. STOCK: update sales_return_quantity strictly by item_id, hospital_code, branch_code, outlet_code, batch_number ───
-            if not hospital_code or not branch_code or not outlet_code:
-                return Response({
-                    "status": "error",
-                    "message": "hospital_code, branch_code, and outlet_code are required to update stock"
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            h_clean = str(hospital_code).strip()
-            b_clean = str(branch_code).strip()
-            o_clean = str(outlet_code).strip()
+            h_clean = str(hospital_code or "").strip()
+            b_clean = str(branch_code or "").strip()
+            o_clean = str(outlet_code or "").strip()
 
             existing_stock = None
-            stock_id_val = item.get("stock_id") or item.get("id")
-            if stock_id_val:
-                try:
-                    s_id_int = int(stock_id_val)
-                    existing_stock = stock_col.find_one({
-                        "$or": [{"stock_id": s_id_int}, {"id": s_id_int}],
-                        "hospital_code": h_clean,
-                        "branch_code":   b_clean,
-                        "outlet_code":   o_clean,
-                    })
-                except Exception:
-                    pass
-
-            if not existing_stock:
+            if h_clean and b_clean and o_clean:
                 stock_filter = {
                     "item_id":       {"$in": [item_id, str(item_id)]},
-                    "batch_number":  {"$in": [batch_number, str(item.get("batch_number", "")).strip()]},
+                    "batch_number":  batch_number,
                     "hospital_code": h_clean,
                     "branch_code":   b_clean,
                     "outlet_code":   o_clean,
                 }
                 existing_stock = stock_col.find_one(stock_filter)
 
-            if not existing_stock:
-                return Response({
-                    "status":  "error",
-                    "message": f"Stock not found for item_id {item_id}, batch {batch_number} in {h_clean}/{b_clean}/{o_clean}"
-                }, status=status.HTTP_400_BAD_REQUEST)
+                if not existing_stock and batch_number:
+                    existing_stock = stock_col.find_one({
+                        "item_id":       {"$in": [item_id, str(item_id)]},
+                        "batch_number":  {"$regex": f"^{re.escape(batch_number)}$", "$options": "i"},
+                        "hospital_code": h_clean,
+                        "branch_code":   b_clean,
+                        "outlet_code":   o_clean,
+                    })
 
-            # Ensure sales_return_quantity is not null/None in Mongo document before $inc
-            if existing_stock.get("sales_return_quantity") is None:
+            if existing_stock:
+                # Ensure sales_return_quantity is not null/None in Mongo document before $inc
+                if existing_stock.get("sales_return_quantity") is None:
+                    stock_col.update_one(
+                        {"_id": existing_stock["_id"]},
+                        {"$set": {"sales_return_quantity": 0}}
+                    )
+
                 stock_col.update_one(
                     {"_id": existing_stock["_id"]},
-                    {"$set": {"sales_return_quantity": 0}}
+                    {
+                        "$inc": {
+                            "sales_return_quantity": return_qty_val
+                        },
+                        "$set": {
+                            "lastmodified_date": datetime.utcnow(),
+                            "lastmodified_by":   employee_id
+                        }
+                    }
                 )
 
-            stock_col.update_one(
-                {"_id": existing_stock["_id"]},
-                {
-                    "$inc": {
-                        "sales_return_quantity": return_qty_val
-                    },
-                    "$set": {
-                        "lastmodified_date": datetime.utcnow(),
-                        "lastmodified_by":   employee_id
-                    }
-                }
-            )
-
-            # Sync Django ORM PharmacyStock model
-            try:
-                from ..models import PharmacyStock
-                from django.db.models import F, Q
-                s_id = existing_stock.get("stock_id") or existing_stock.get("id")
-                if s_id:
-                    PharmacyStock.objects.filter(
-                        Q(stock_id=s_id) | Q(id=s_id),
-                        hospital_code=h_clean,
-                        branch_code=b_clean,
-                        outlet_code=o_clean,
-                    ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
-                else:
-                    PharmacyStock.objects.filter(
-                        item_id=item_id,
-                        batch_number=batch_number,
-                        hospital_code=h_clean,
-                        branch_code=b_clean,
-                        outlet_code=o_clean,
-                    ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
-            except Exception:
-                pass
+                # Sync Django ORM PharmacyStock model
+                try:
+                    from ..models import PharmacyStock
+                    from django.db.models import F, Q
+                    s_id = existing_stock.get("stock_id") or existing_stock.get("id")
+                    if s_id:
+                        PharmacyStock.objects.filter(
+                            Q(stock_id=s_id) | Q(id=s_id),
+                            hospital_code=h_clean,
+                            branch_code=b_clean,
+                            outlet_code=o_clean,
+                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                    else:
+                        PharmacyStock.objects.filter(
+                            item_id=item_id,
+                            batch_number=batch_number,
+                            hospital_code=h_clean,
+                            branch_code=b_clean,
+                            outlet_code=o_clean,
+                        ).update(sales_return_quantity=F("sales_return_quantity") + return_qty_val)
+                except Exception:
+                    pass
+            else:
+                logger.warning(
+                    f"[OP_salesreturn_billdetails] Stock row not found for item_id={item_id}, "
+                    f"batch={batch_number}, {h_clean}/{b_clean}/{o_clean}; skipping stock increment."
+                )
  
             # ─── 2. BILL: push a NEW edit_history entry ───────────────────────
             # We do NOT guard against the same bill_no being returned again —

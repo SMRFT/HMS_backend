@@ -2883,6 +2883,28 @@ def get_mainblock_pendingbills(request):
 
         invest_query = build_module_query("paymentStatus", status_inv, "investBillDate")
         invest_query["$and"].append({"is_active": True})
+        if not is_received_req:
+            invest_cash_or_zero = {
+                "$and": [
+                    {"payment_method": {"$nin": credit_variants}},
+                    {"paymentMethod": {"$nin": credit_variants}},
+                    {"payment_mode": {"$nin": credit_variants}},
+                    {
+                        "$or": [
+                            pending_cash_filter,
+                            {"finalPrice": {"$in": [0, 0.0, "0", "0.00", Decimal128("0.00"), Decimal128("0")]}},
+                            {"totalAmount": {"$in": [0, 0.0, "0", "0.00", Decimal128("0.00"), Decimal128("0")]}},
+                            {"payment_method": None},
+                            {"payment_method": {"$exists": False}},
+                            {"payment_mode": None},
+                            {"payment_mode": {"$exists": False}},
+                        ]
+                    }
+                ]
+            }
+            invest_conds = [c for c in invest_query.get("$and", []) if c != pending_cash_filter]
+            invest_conds.append(invest_cash_or_zero)
+            invest_query = {"$and": invest_conds}
         invest_docs = list(invest_col.find(invest_query).sort("investBillDate", -1).limit(150))
 
         discharge_allowed_types = {
@@ -3161,11 +3183,27 @@ def get_mainblock_pendingbills(request):
             })
 
         # =========================================================
-        # ✅ 2. INVESTIGATION BILLING (payment_method: 'Cash' alone)
+        # ✅ 2. INVESTIGATION BILLING (payment_method: 'Cash' alone & 0 Amount Allowed)
         # =========================================================
         for inv in invest_docs:
-            if not is_allowed_bill_doc(inv):
+            total_amt = convert_decimal(inv.get("finalPrice") if inv.get("finalPrice") is not None else (inv.get("totalAmount") or 0))
+            is_zero_amt_inv = (total_amt == 0)
+
+            raw_pm = (
+                inv.get("payment_mode")
+                or inv.get("payment_method")
+                or inv.get("paymentMethod")
+                or (inv.get("payment_details", {}).get("method") if isinstance(inv.get("payment_details"), dict) else None)
+                or (inv.get("payment_details", {}).get("payment_mode") if isinstance(inv.get("payment_details"), dict) else None)
+            )
+            if str(raw_pm).strip().lower() in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
                 continue
+
+            # Allow 0 amount investigation bills to be payable! If non-zero, check cash filter
+            if not is_zero_amt_inv and not is_allowed_bill_doc(inv):
+                if raw_pm is not None and str(raw_pm).strip() not in ["", "None", "null", "-"]:
+                    continue
+
             bill_type = inv.get("bill_type")
             try:
                 bt_num = int(bill_type)
@@ -3191,17 +3229,7 @@ def get_mainblock_pendingbills(request):
             )
 
             doc_display = _get_doctor_display(inv.get("doctor") or inv.get("doctor_name") or inv.get("referedDoctor") or inv.get("prescribedBy"))
-            raw_pm = (
-                inv.get("payment_mode")
-                or inv.get("payment_method")
-                or inv.get("paymentMethod")
-                or (inv.get("payment_details", {}).get("method") if isinstance(inv.get("payment_details"), dict) else None)
-                or (inv.get("payment_details", {}).get("payment_mode") if isinstance(inv.get("payment_details"), dict) else None)
-            )
-            if str(raw_pm).strip().lower() in ["credit", "insurance", "insurance credit", "pay later", "corporate"]:
-                continue
-            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else ("Cash" if is_received_req else "Cash")
-            total_amt = convert_decimal(inv.get("finalPrice") or inv.get("totalAmount") or 0)
+            pay_method = str(raw_pm).strip() if raw_pm and str(raw_pm).strip() not in ["", "None", "null", "-"] else "Cash"
 
             final_uhid = resolved_uhid or (f"P-{inv.get('patient_id')}" if inv.get('patient_id') else "-")
             final_patient_name = resolved_patient_name or (f"Patient #{inv.get('patient_id')}" if inv.get('patient_id') else "-")
