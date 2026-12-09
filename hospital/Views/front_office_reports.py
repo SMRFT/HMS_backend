@@ -689,6 +689,15 @@ def front_office_report_view(request):
                 return 'OTHER'
 
             inv_bills = list(db['hospital_investbilling'].find(inv_query).sort("investBillDate", 1))
+            billtype_name_map = {}
+            try:
+                for bt_doc in db['hospital_billtype'].find({}, {"billTypeNo": 1, "bill_name": 1, "is_active": 1, "_id": 0}):
+                    btn = str(bt_doc.get("billTypeNo") or "").strip().upper()
+                    bname = str(bt_doc.get("bill_name") or "").strip()
+                    if btn and bname and (btn not in billtype_name_map or bt_doc.get("is_active")):
+                        billtype_name_map[btn] = bname
+            except Exception:
+                pass
             inv_uhids = list({b.get('uhid') for b in inv_bills if b.get('uhid')})
             inv_pt_map = {}
             if inv_uhids:
@@ -743,6 +752,10 @@ def front_office_report_view(request):
                         bt_code = it.get('billTypeNo') or b.get('billTypeNo')
                         if dept_type != 'ALL' and _classify_inv_dept(bt_code) != dept_type:
                             continue
+                        bt_key = str(bt_code or '').strip().upper()
+                        bt_name = billtype_name_map.get(bt_key, str(bt_code or '-').strip())
+                        pm_raw = str(b.get('payment_mode') or b.get('paymentMethod') or '').strip()
+                        is_cred = pm_raw.lower() in ('credit', 'insurance', 'corporate', 'tpa') or is_ip
                         results.append({
                             "number": num_val,
                             "uhid": uhid or '-',
@@ -755,6 +768,10 @@ def front_office_report_view(request):
                             "location": loc,
                             "patient_phone": phone,
                             "item_name": it.get('itemName') or bt_code or '-',
+                            "bill_type": bt_name,
+                            "bill_type_no": str(bt_code or '-').strip(),
+                            "payment_mode": pm_raw or ("Credit" if is_ip else "Cash"),
+                            "credit_amount": 1.0 if is_cred else 0.0,
                             "bill_date": bdt,
                             "patient_category": "IP" if is_ip else "OP",
                         })
@@ -762,6 +779,10 @@ def front_office_report_view(request):
                     bt_code = b.get('billTypeNo')
                     if dept_type != 'ALL' and _classify_inv_dept(bt_code) != dept_type:
                         continue
+                    bt_key = str(bt_code or '').strip().upper()
+                    bt_name = billtype_name_map.get(bt_key, str(bt_code or '-').strip())
+                    pm_raw = str(b.get('payment_mode') or b.get('paymentMethod') or '').strip()
+                    is_cred = pm_raw.lower() in ('credit', 'insurance', 'corporate', 'tpa') or is_ip
                     results.append({
                         "number": num_val,
                         "uhid": uhid or '-',
@@ -774,6 +795,10 @@ def front_office_report_view(request):
                         "location": loc,
                         "patient_phone": phone,
                         "item_name": bt_code or '-',
+                        "bill_type": bt_name,
+                        "bill_type_no": str(bt_code or '-').strip(),
+                        "payment_mode": pm_raw or ("Credit" if is_ip else "Cash"),
+                        "credit_amount": 1.0 if is_cred else 0.0,
                         "bill_date": bdt,
                         "patient_category": "IP" if is_ip else "OP",
                     })
