@@ -41,11 +41,58 @@ class IsABDMGatewayCallback(BasePermission):
     """
     Validate ABDM Gateway Bearer token on external v0.5/* & data-push callbacks
     when ABDM_VERIFY_GATEWAY_JWT=1 (enable in production / WASA).
+    Supports static PEM (ABDM_GATEWAY_PUBLIC_KEY) or JWKS URL (ABDM_GATEWAY_JWKS_URL).
     """
+    _jwks_client = None
+    _jwks_url_cached = None
+
+    @classmethod
+    def _get_jwks_client(cls, jwks_url: str):
+        if cls._jwks_client is None or cls._jwks_url_cached != jwks_url:
+            cls._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
+            cls._jwks_url_cached = jwks_url
+        return cls._jwks_client
 
     def has_permission(self, request, view):
         if not _is_enabled("ABDM_VERIFY_GATEWAY_JWT", "0"):
             return True
 
         auth_header = (request.META.get("HTTP_AUTHORIZATION") or "").strip()
-        return auth_header.lower().startswith("bearer ") and len(auth_header) > 10
+        if not auth_header.lower().startswith("bearer "):
+            return False
+        token = auth_header.split(" ", 1)[1].strip()
+        if not token:
+            return False
+
+        # 1. Static PEM public key (used in prod/WASA or tests)
+        gw_pub = (os.getenv("ABDM_GATEWAY_PUBLIC_KEY") or "").strip()
+        if gw_pub:
+            try:
+                import base64
+                pem = gw_pub if gw_pub.startswith("-----") else base64.b64decode(gw_pub).decode("utf-8")
+                jwt.decode(
+                    token,
+                    pem,
+                    algorithms=["RS256", "ES256"],
+                    options={"verify_aud": False, "verify_exp": True},
+                )
+                return True
+            except Exception:
+                return False
+
+        # 2. ABDM Gateway JWKS endpoint
+        jwks_url = (
+            os.getenv("ABDM_GATEWAY_JWKS_URL")
+            or f"{os.getenv('ABDM_BASE_URL', 'https://dev.abdm.gov.in/gateway').rstrip('/')}/v0.5/certs"
+        ).strip()
+        try:
+            signing_key = self._get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
+            jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["RS256", "ES256"],
+                options={"verify_aud": False, "verify_exp": True},
+            )
+            return True
+        except Exception:
+            return False
