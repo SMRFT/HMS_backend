@@ -7682,7 +7682,7 @@ def pharmacy_view_bills(request):
         {"branch_code":   branch_code},
         {
             "$or": [
-                {"billing_status": {"$in": ["Billed", "billed", "Paid", "paid", "Completed", "completed", "deleted", "partially billed", "Partially Billed"]}},
+                {"billing_status": {"$in": ["Billed", "billed", "Paid", "paid", "Completed", "completed", "Cancelled", "cancelled", "deleted", "partially billed", "Partially Billed"]}},
                 {
                     "billing_status": {"$in": ["Processing", "processing"]},
                     "bill_no": {"$exists": True, "$nin": [None, "", "—", "None", "null"]},
@@ -8827,9 +8827,9 @@ def PharmacyBillanalysis(request):
     """
     try:
         data = request.data
-        hospital_code = data.get("auth-hospital-code")
-        branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
+        hospital_code = data.get("auth-hospital-code") 
+        branch_code   = data.get("auth-branch-code")         
+        outlet_code   = data.get("auth-outlet-code") 
         print(f"[PharmacyBillanalysis] raw auth-outlet-code={outlet_code!r}")
 
         if isinstance(outlet_code, (list, tuple)):
@@ -9568,10 +9568,10 @@ def PharmacyItemPatientAnalysis(request):
     """
     try:
         data = request.data if isinstance(getattr(request, "data", None), dict) else {}
-        hospital_code = data.get("auth-hospital-code")
-        branch_code   = data.get("auth-branch-code")
-        outlet_code   = data.get("auth-outlet-code")
-        print(f"[PharmacyBillanalysis] raw auth-outlet-code={outlet_code!r}")
+        hospital_code = data.get("auth-hospital-code") or data.get("hospital_code") or (request.headers.get("Hospital-Code") if hasattr(request, "headers") else None)
+        branch_code   = data.get("auth-branch-code") or data.get("branch_code") or (request.headers.get("Branch-Code") if hasattr(request, "headers") else None)
+        outlet_code   = data.get("auth-outlet-code") or resolve_request_outlet(request, data)
+        print(f"[PharmacyItemPatientAnalysis] raw auth-outlet-code={outlet_code!r}")
 
         if isinstance(outlet_code, (list, tuple)):
             outlet_code = outlet_code[0] if outlet_code else None
@@ -9586,13 +9586,13 @@ def PharmacyItemPatientAnalysis(request):
             if outlet_code.lower() in ("", "null", "undefined", "none", "all"):
                 outlet_code = None
 
-        if not hospital_code or not branch_code or not outlet_code:
+        if not outlet_code:
             return Response(
-                {"success": False, "message": "Missing hospital_code, branch_code, or outlet_code"},
+                {"success": False, "message": "Missing outlet_code"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        print(f"[PharmacyBillanalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
+        print(f"[PharmacyItemPatientAnalysis] resolved outlet_code={outlet_code!r}, hospital_code={hospital_code!r}, branch_code={branch_code!r}")
 
         from_date_str = str(data.get("from_date") or request.GET.get("from_date") or "").strip()
         to_date_str   = str(data.get("to_date") or request.GET.get("to_date") or "").strip()
@@ -9678,49 +9678,65 @@ def PharmacyItemPatientAnalysis(request):
             target_item_ids.add(str(selected_item_id).strip())
 
             # Fetch its meta
-            for it in pi_col.find({"item_id": {"$in": list(target_item_ids)}}):
+            for it in pi_col.find({"item_id": {"$in": list(target_item_ids)}}, {"item_id": 1, "item_name": 1}):
                 iid = it.get("item_id")
                 searched_items_meta[iid] = it.get("item_name", "")
                 searched_items_meta[str(iid)] = it.get("item_name", "")
 
-        elif search_item:
-            tokens = [t for t in re.split(r'\s+', search_item) if t]
-            token_regex = ".*".join([re.escape(t) for t in tokens])
+        # Also resolve matching item_ids by search_item (or selected item's name) so duplicate catalog IDs are included
+        effective_search_name = search_item or next((v for v in searched_items_meta.values() if v), "")
+        token_regex = ""
+        if effective_search_name:
+            tokens = [t for t in re.split(r'[\s.,/\-_]+', effective_search_name) if t]
+            token_regex = ".*".join([re.escape(t) for t in tokens]) if tokens else re.escape(effective_search_name)
             cat_query = {
                 "$or": [
-                    {"item_name": {"$regex": re.escape(search_item), "$options": "i"}},
+                    {"item_name": {"$regex": re.escape(effective_search_name), "$options": "i"}},
                     {"item_name": {"$regex": token_regex, "$options": "i"}},
                 ]
             }
-            if search_item.isdigit():
-                cat_query["$or"].append({"item_id": int(search_item)})
+            if effective_search_name.isdigit():
+                cat_query["$or"].append({"item_id": int(effective_search_name)})
 
-            for it in pi_col.find(cat_query, {"item_id": 1, "item_name": 1}).limit(100):
+            for it in pi_col.find(cat_query, {"item_id": 1, "item_name": 1}).limit(500):
                 iid = it.get("item_id")
-                target_item_ids.add(iid)
-                target_item_ids.add(str(iid))
-                searched_items_meta[iid] = it.get("item_name", "")
-                searched_items_meta[str(iid)] = it.get("item_name", "")
+                if iid is not None:
+                    target_item_ids.add(iid)
+                    target_item_ids.add(str(iid))
+                    searched_items_meta[iid] = it.get("item_name", "")
+                    searched_items_meta[str(iid)] = it.get("item_name", "")
 
-            # Also check pharmacystock if few found
-            if len(target_item_ids) < 5:
-                for stk in ps_col.find({"item_name": {"$regex": re.escape(search_item), "$options": "i"}}, {"item_id": 1, "item_name": 1}).limit(50):
-                    iid = stk.get("item_id")
-                    if iid:
-                        target_item_ids.add(iid)
-                        target_item_ids.add(str(iid))
-                        if iid not in searched_items_meta:
-                            searched_items_meta[iid] = stk.get("item_name", "")
-                            searched_items_meta[str(iid)] = stk.get("item_name", "")
+            for stk in ps_col.find(
+                {"$or": [
+                    {"item_name": {"$regex": re.escape(effective_search_name), "$options": "i"}},
+                    {"item_name": {"$regex": token_regex, "$options": "i"}},
+                ]},
+                {"item_id": 1, "item_name": 1},
+            ).limit(200):
+                iid = stk.get("item_id")
+                if iid is not None:
+                    target_item_ids.add(iid)
+                    target_item_ids.add(str(iid))
+                    if iid not in searched_items_meta:
+                        searched_items_meta[iid] = stk.get("item_name", "")
+                        searched_items_meta[str(iid)] = stk.get("item_name", "")
 
-        # If specific items were found from catalog search, add condition to billing query
-        if target_item_ids:
-            query["medicine_particulars.item_id"] = {"$in": list(target_item_ids)}
-        elif is_specific_search and search_item:
-            query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
+        # Only pre-filter MongoDB by item_id when querying All Dates (when a date range is given,
+        # fetch all bills in that range just like the unfiltered view and match in Python so nothing is missed)
+        if from_date_str.lower() == "all" and to_date_str.lower() == "all":
+            if target_item_ids:
+                query["medicine_particulars.item_id"] = {"$in": list(target_item_ids)}
+            elif is_specific_search and search_item:
+                query["medicine_particulars.item_name"] = {"$regex": re.escape(search_item), "$options": "i"}
 
-        # Fetch Bills (sorted by bill_date desc, created_date desc)
-        raw_bills = list(pb_col.find(query).sort([("bill_date", -1), ("created_date", -1)]).limit(3500))
+        # Fetch Bills (sorted by bill_date desc, created_date desc) with projection for speed
+        bill_projection = {
+            "bill_no": 1, "uhid": 1, "inpatient_number": 1, "ipNumber": 1,
+            "bill_date": 1, "created_date": 1, "billing_status": 1, "billing_mode": 1,
+            "estimate_no": 1, "patientname": 1, "patient_name": 1,
+            "phone": 1, "mobilePhone": 1, "medicine_particulars": 1,
+        }
+        raw_bills = list(pb_col.find(query, bill_projection).sort([("bill_date", -1), ("created_date", -1)]).limit(3500))
 
         # Helper for float conversion
         def to_num(val):
@@ -9777,15 +9793,23 @@ def PharmacyItemPatientAnalysis(request):
             for m in med_list:
                 if not isinstance(m, dict):
                     continue
+                if m.get("is_deleted") or m.get("deleted_is") or m.get("is_out_of_stock") or m.get("save_later") or m.get("is_save_later"):
+                    continue
                 raw_iid = m.get("item_id")
                 m_name = m.get("item_name") or m.get("medicine_name") or ""
 
                 # Check if matches target items if specific search was conducted
                 if is_specific_search:
+                    resolved_name = m_name or searched_items_meta.get(raw_iid) or searched_items_meta.get(str(raw_iid)) or ""
                     matched = False
                     if target_item_ids and (raw_iid in target_item_ids or str(raw_iid) in target_item_ids):
                         matched = True
-                    elif search_item and m_name and re.search(re.escape(search_item), m_name, re.IGNORECASE):
+                    elif effective_search_name and resolved_name and (
+                        re.search(re.escape(effective_search_name), resolved_name, re.IGNORECASE)
+                        or (token_regex and re.search(token_regex, resolved_name, re.IGNORECASE))
+                    ):
+                        matched = True
+                    elif effective_search_name and raw_iid is not None and str(raw_iid) == effective_search_name:
                         matched = True
                     if not matched:
                         continue
@@ -9826,7 +9850,7 @@ def PharmacyItemPatientAnalysis(request):
                     "bill_date": date_time_str,
                     "purchased_quantity": qty,
                     "batch_number": m.get("batch_number", "—"),
-                    "price": to_num(m.get("price", 0)),
+                    "price": to_num(m.get("mrp", 0)) or to_num(m.get("price", 0)),
                     "calculated_price": to_num(m.get("calculated_price", 0)),
                     "patient_name": b.get("patientname") or b.get("patient_name") or "—",
                     "mobile_number": b.get("phone") or b.get("mobilePhone") or "—",

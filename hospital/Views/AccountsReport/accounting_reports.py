@@ -3449,6 +3449,19 @@ def sales_tax_register(request):
         f_dt = dj_tz.make_aware(datetime.combine(f_date - timedelta(days=1), datetime.min.time())) if f_date else None
         t_dt = dj_tz.make_aware(datetime.combine(t_date + timedelta(days=1), datetime.max.time())) if t_date else None
 
+        from django.conf import settings as _dj_settings
+        from pymongo import MongoClient as _MongoClient
+
+        _mc = _MongoClient(_dj_settings.DATABASES['default']['CLIENT']['host'], tz_aware=True)
+        _mdb = _mc[_dj_settings.DATABASES['default']['NAME']]
+
+        class _DocObj:
+            __slots__ = ("_d",)
+            def __init__(self, d):
+                self._d = d
+            def __getattr__(self, name):
+                return self._d.get(name)
+
         valid_bill_statuses = {"paid", "billed", "completed"}
         outlet_filter = str(outlet_code).strip() if outlet_code and str(outlet_code).strip().lower() != "all" else None
         use_ledger_for_olet002 = bool(f_date and t_date and (outlet_filter is None or outlet_filter.upper() == "OLET002"))
@@ -3456,47 +3469,64 @@ def sales_tax_register(request):
         # Exclude OLET002 from direct PB/SR when OLET002 is sourced from AccountsLedgerEngine (Bill Wise Detailed Report)
         direct_outlet_skip = "OLET002" if use_ledger_for_olet002 else None
 
+        pb_proj = {
+            "bill_no": 1, "billed_bill_no": 1, "converted_bill_no": 1,
+            "outlet_code": 1, "bill_date": 1, "billing_status": 1,
+            "net_amount": 1, "inpatient_number": 1, "ip_number": 1,
+            "patient_type": 1, "medicine_particulars": 1,
+            "is_deleted": 1, "is_active": 1, "_id": 0,
+        }
+        sr_proj = {
+            "return_bill_no": 1, "bill_no": 1, "outlet_code": 1,
+            "return_bill_date": 1, "return_amount": 1, "medicine_particulars": 1, "_id": 0,
+        }
+
         if outlet_filter and outlet_filter.upper() == "OLET002" and use_ledger_for_olet002:
             sale_bills = []
             returns = []
         else:
-            sale_bills_qs = PharmacyBilling.objects.all()
-            if f_dt and t_dt:
-                sale_bills_qs = sale_bills_qs.filter(bill_date__range=(f_dt, t_dt))
-            elif f_dt:
-                sale_bills_qs = sale_bills_qs.filter(bill_date__gte=f_dt)
-            elif t_dt:
-                sale_bills_qs = sale_bills_qs.filter(bill_date__lte=t_dt)
-
             if report_type in ("all", "sales", "sale"):
+                pb_q = {"is_deleted": {"$ne": True}, "is_active": {"$ne": False}}
+                if f_dt and t_dt:
+                    pb_q["bill_date"] = {"$gte": f_dt, "$lte": t_dt}
+                elif f_dt:
+                    pb_q["bill_date"] = {"$gte": f_dt}
+                elif t_dt:
+                    pb_q["bill_date"] = {"$lte": t_dt}
+                if outlet_filter:
+                    pb_q["outlet_code"] = outlet_filter.upper()
+                elif direct_outlet_skip:
+                    pb_q["outlet_code"] = {"$ne": direct_outlet_skip}
+
                 sale_bills = []
-                for b in sale_bills_qs:
-                    st_low = str(getattr(b, "billing_status", "") or "").strip().lower()
-                    oc_up = str(getattr(b, "outlet_code", "") or "").strip().upper()
+                for doc in _mdb["hospital_pharmacybilling"].find(pb_q, pb_proj):
+                    st_low = str(doc.get("billing_status") or "").strip().lower()
+                    oc_up = str(doc.get("outlet_code") or "").strip().upper()
                     if direct_outlet_skip and oc_up == direct_outlet_skip:
                         continue
                     allowed_statuses = {"paid", "completed"} if oc_up == "OLET002" else valid_bill_statuses
-                    if (
-                        st_low in allowed_statuses
-                        and not bool(getattr(b, "is_deleted", False))
-                        and getattr(b, "is_active", True) is not False
-                        and (not outlet_filter or oc_up == outlet_filter.upper())
-                    ):
-                        sale_bills.append(b)
+                    if st_low in allowed_statuses and (not outlet_filter or oc_up == outlet_filter.upper()):
+                        sale_bills.append(_DocObj(doc))
             else:
                 sale_bills = []
 
-            returns_qs = SalesReturn.objects.all()
-            if f_dt and t_dt:
-                returns_qs = returns_qs.filter(return_bill_date__range=(f_dt, t_dt))
-            elif f_dt:
-                returns_qs = returns_qs.filter(return_bill_date__gte=f_dt)
-            elif t_dt:
-                returns_qs = returns_qs.filter(return_bill_date__lte=t_dt)
-            returns = list(returns_qs) if report_type in ("all", "returns", "return") else []
+            if report_type in ("all", "returns", "return"):
+                sr_q = {}
+                if f_dt and t_dt:
+                    sr_q["return_bill_date"] = {"$gte": f_dt, "$lte": t_dt}
+                elif f_dt:
+                    sr_q["return_bill_date"] = {"$gte": f_dt}
+                elif t_dt:
+                    sr_q["return_bill_date"] = {"$lte": t_dt}
+                returns = [_DocObj(doc) for doc in _mdb["hospital_salesreturn"].find(sr_q, sr_proj)]
+            else:
+                returns = []
 
-        return_bill_nos = {r.bill_no for r in returns if r.bill_no}
-        orig_bill_map = {b.bill_no: b for b in PharmacyBilling.objects.filter(bill_no__in=return_bill_nos)} if return_bill_nos else {}
+        return_bill_nos = list({r.bill_no for r in returns if r.bill_no})
+        orig_bill_map = {}
+        if return_bill_nos:
+            for doc in _mdb["hospital_pharmacybilling"].find({"bill_no": {"$in": return_bill_nos}}, pb_proj):
+                orig_bill_map[doc.get("bill_no")] = _DocObj(doc)
 
         if returns:
             valid_returns = []
@@ -3539,44 +3569,36 @@ def sales_tax_register(request):
                     ledger_return_rows.append(lb)
 
             l_pharm_nos = list({str(lb.get("bill_no")) for lb in ledger_pharm_rows if lb.get("bill_no")})
-            for i in range(0, len(l_pharm_nos), 200):
-                for pb in PharmacyBilling.objects.filter(bill_no__in=l_pharm_nos[i:i + 200]):
-                    ledger_pb_map[str(pb.bill_no)] = pb
-
-            missing_l_nos = [bn for bn in l_pharm_nos if bn not in ledger_pb_map]
-            if missing_l_nos:
-                try:
-                    from django.conf import settings as _dj_settings
-                    from pymongo import MongoClient as _MongoClient
-                    _mc = _MongoClient(_dj_settings.DATABASES['default']['CLIENT']['host'])
-                    _mdb = _mc[_dj_settings.DATABASES['default']['NAME']]
-                    class _RawPB:
-                        def __init__(self, doc):
-                            self.bill_no = doc.get('bill_no') or doc.get('billed_bill_no') or doc.get('converted_bill_no')
-                            self.medicine_particulars = doc.get('medicine_particulars') or []
-                    for i in range(0, len(missing_l_nos), 200):
-                        chunk = missing_l_nos[i:i + 200]
-                        for doc in _mdb['hospital_pharmacybilling'].find({
-                            '$or': [
-                                {'bill_no': {'$in': chunk}},
-                                {'billed_bill_no': {'$in': chunk}},
-                                {'converted_bill_no': {'$in': chunk}},
-                            ]
-                        }):
-                            rpb = _RawPB(doc)
-                            for k_bn in (doc.get('bill_no'), doc.get('billed_bill_no'), doc.get('converted_bill_no')):
-                                if k_bn and str(k_bn) in chunk:
-                                    ledger_pb_map[str(k_bn)] = rpb
-                except Exception:
-                    pass
+            for i in range(0, len(l_pharm_nos), 1000):
+                chunk = l_pharm_nos[i:i + 1000]
+                chunk_set = set(chunk)
+                for doc in _mdb["hospital_pharmacybilling"].find(
+                    {
+                        "$or": [
+                            {"bill_no": {"$in": chunk}},
+                            {"billed_bill_no": {"$in": chunk}},
+                            {"converted_bill_no": {"$in": chunk}},
+                        ]
+                    },
+                    pb_proj,
+                ):
+                    rpb = _DocObj(doc)
+                    for k_bn in (doc.get("bill_no"), doc.get("billed_bill_no"), doc.get("converted_bill_no")):
+                        if k_bn and str(k_bn) in chunk_set:
+                            ledger_pb_map[str(k_bn)] = rpb
 
             l_ret_nos = list({str(lb.get("bill_no")) for lb in ledger_return_rows if lb.get("bill_no")})
-            for i in range(0, len(l_ret_nos), 200):
-                chunk = l_ret_nos[i:i + 200]
-                for sr in SalesReturn.objects.filter(bill_no__in=chunk):
-                    ledger_sr_by_orig.setdefault(str(sr.bill_no), []).append(sr)
-                for sr in SalesReturn.objects.filter(return_bill_no__in=chunk):
-                    ledger_sr_by_rbn[str(sr.return_bill_no)] = sr
+            for i in range(0, len(l_ret_nos), 1000):
+                chunk = l_ret_nos[i:i + 1000]
+                for doc in _mdb["hospital_salesreturn"].find(
+                    {"$or": [{"bill_no": {"$in": chunk}}, {"return_bill_no": {"$in": chunk}}]},
+                    sr_proj,
+                ):
+                    sr_obj = _DocObj(doc)
+                    if doc.get("bill_no"):
+                        ledger_sr_by_orig.setdefault(str(doc.get("bill_no")), []).append(sr_obj)
+                    if doc.get("return_bill_no"):
+                        ledger_sr_by_rbn[str(doc.get("return_bill_no"))] = sr_obj
 
         def _parse_meds(val):
             if isinstance(val, list):
@@ -3612,19 +3634,24 @@ def sales_tax_register(request):
         stock_price_map = {}
         item_price_map = {}
         if item_ids:
-            for s in PharmacyStock.objects.filter(item_id__in=item_ids):
-                cg = _to_float(s.CGST_Percentage)
-                sg = _to_float(s.SGST_Percentage)
-                unit_p = _to_float(getattr(s, "mrp", 0)) or _to_float(getattr(s, "Selling_Price", 0))
-                key = (str(s.item_id), str(s.batch_number or ""))
+            item_ids_list = list(item_ids)
+            for s in _mdb["hospital_pharmacystock"].find(
+                {"item_id": {"$in": item_ids_list}},
+                {"item_id": 1, "batch_number": 1, "CGST_Percentage": 1, "SGST_Percentage": 1, "mrp": 1, "Selling_Price": 1, "_id": 0},
+            ):
+                cg = _to_float(s.get("CGST_Percentage"))
+                sg = _to_float(s.get("SGST_Percentage"))
+                unit_p = _to_float(s.get("mrp")) or _to_float(s.get("Selling_Price"))
+                iid_k = str(s.get("item_id"))
+                key = (iid_k, str(s.get("batch_number") or ""))
                 if key not in rate_map:
                     rate_map[key] = (cg, sg)
-                if str(s.item_id) not in item_rate_map and (cg > 0 or sg > 0):
-                    item_rate_map[str(s.item_id)] = (cg, sg)
+                if iid_k not in item_rate_map and (cg > 0 or sg > 0):
+                    item_rate_map[iid_k] = (cg, sg)
                 if key not in stock_price_map and unit_p > 0:
                     stock_price_map[key] = unit_p
-                if str(s.item_id) not in item_price_map and unit_p > 0:
-                    item_price_map[str(s.item_id)] = unit_p
+                if iid_k not in item_price_map and unit_p > 0:
+                    item_price_map[iid_k] = unit_p
 
         def _resolve_line_amount(med):
             tot_val = _to_float(med.get("total"))
@@ -3646,7 +3673,12 @@ def sales_tax_register(request):
                     return max(0.0, qty * unit_p - disc_val)
             return 0.0
 
-        item_name_map = {i.item_id: i.item_name for i in PharmacyItem.objects.filter(item_id__in=item_ids)} if item_ids else {}
+        item_name_map = {
+            doc["item_id"]: doc.get("item_name", "")
+            for doc in _mdb["hospital_pharmacyitem"].find({"item_id": {"$in": list(item_ids)}}, {"item_id": 1, "item_name": 1, "_id": 0})
+            if doc.get("item_id") is not None
+        } if item_ids else {}
+        _mc.close()
 
         used_stock_fallback = False
 
