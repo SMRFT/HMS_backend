@@ -6942,7 +6942,7 @@ def get_ward_bill_types(request):
 
         query = {"is_active": True}
 
-        if customer_type == "general":
+        if customer_type == "general" and module != "lab":
             query["IP_billType"] = {"$nin": [True, "true", 1]}
 
         if module in ["medicine", "pharma", "pharmacy"]:

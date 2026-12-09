@@ -8,6 +8,7 @@ from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from .abdm_auth import IsABDMGatewayCallback, IsHMSAuthenticated
+from .abdm_audit import log_abdm_event
 from rest_framework.response import Response
 
 from ...models import (
@@ -42,7 +43,18 @@ def call_gateway(endpoint, payload, token):
         "Authorization": f"Bearer {token}",
         "X-CM-ID": ABDM_CM_ID,
     }
-    return requests.post(url, json=payload, headers=headers, timeout=30)
+    resp = requests.post(url, json=payload, headers=headers, timeout=30)
+    log_abdm_event(
+        "M2_HIP",
+        endpoint,
+        url,
+        "OUTBOUND",
+        request_id=(payload or {}).get("requestId", ""),
+        txn_id=(payload or {}).get("transactionId", ""),
+        status_code=resp.status_code,
+        error=resp.text if resp.status_code >= 400 else None,
+    )
+    return resp
 
 
 def _find_patient(patient_data):
