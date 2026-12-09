@@ -187,6 +187,8 @@ def _to_ist_dt(val):
     if not dt:
         return None
     if dt.tzinfo is None:
+        if isinstance(val, str) and not re.search(r'(Z|[+-]\d{2}:?\d{2})$', val.strip(), re.IGNORECASE):
+            return dt.replace(tzinfo=_IST_TZ)
         dt = dt.replace(tzinfo=_dt_module.timezone.utc)
     return dt.astimezone(_IST_TZ)
 
@@ -3059,19 +3061,30 @@ def search_discharge_patient(request):
     else:
         total_days = 1
 
-    # Advance Payments calculation
+    # Advance Payments calculation (only Paid advances count toward advance_amount; Pending advances block billing)
     total_advance = 0.0
+    pending_advance_amount = 0.0
+    pending_advance_bills = []
     adv_payments = parse_json_field(admission_doc.get("advance_payments", []))
     for adv in adv_payments:
-        if isinstance(adv, dict) and adv.get("is_advanceActive") and str(adv.get("status", "")).lower() != "cancelled":
-            amt = _to_float(adv.get("advance_amount", 0))
-            refunds = adv.get("refund_details", [])
-            ref_amt = 0.0
-            if isinstance(refunds, list):
-                for r in refunds:
-                    if isinstance(r, dict):
-                        ref_amt += _to_float(r.get("refunded_amount", 0))
-            total_advance += max(0.0, amt - ref_amt)
+        if not isinstance(adv, dict) or not adv.get("is_advanceActive"):
+            continue
+        adv_status = str(adv.get("status", "")).strip().lower()
+        amt = _to_float(adv.get("advance_amount", 0))
+        refunds = adv.get("refund_details", [])
+        ref_amt = 0.0
+        if isinstance(refunds, list):
+            for r in refunds:
+                if isinstance(r, dict):
+                    ref_amt += _to_float(r.get("refunded_amount", 0))
+        net_adv = max(0.0, amt - ref_amt)
+        if adv_status == "paid":
+            total_advance += net_adv
+        elif adv_status == "pending":
+            pending_advance_amount += net_adv
+            b_ref = str(adv.get("bill_no") or adv.get("bill_number") or adv.get("advance_id") or "").strip()
+            if b_ref:
+                pending_advance_bills.append(b_ref)
 
     addr_parts = [patient_doc.get("permanent_address", ""), patient_doc.get("area", ""), patient_doc.get("city", ""), patient_doc.get("state", ""), patient_doc.get("zipcode", "")]
     full_address = ", ".join([str(x).strip() for x in addr_parts if x and str(x).strip()])
@@ -3176,6 +3189,9 @@ def search_discharge_patient(request):
         "room_category":        current_room_cat,
         "total_days":           total_days,
         "advance_amount":       total_advance,
+        "has_pending_advance":  len(pending_advance_bills) > 0 or pending_advance_amount > 0,
+        "pending_advance_amount": round(pending_advance_amount, 2),
+        "pending_advance_bills": pending_advance_bills,
         "doctor":               doc_name or patient_doc.get("doctorName") or doc_id,
         "doctor_id":            doc_id,
         "department":           dept_name,
@@ -3362,15 +3378,18 @@ def search_discharge_patient(request):
                 if d_str and d_str not in room_doc_digit_map:
                     room_doc_digit_map[d_str] = rd
 
+            disch_fallback_dt = _to_ist_dt(admission_doc.get("dischargeDateTime")) or _extract_sent_for_billing_dt(admission_doc) or now_dt
+            grouped_room_services = {}
+
             for idx, stay in enumerate(room_stays):
                 r_no = stay["room_no"]
                 s_dt = stay["start_dt"] or adm_start_dt
-                e_dt = stay["end_dt"] or now_dt
+                e_dt = stay["end_dt"] or disch_fallback_dt
                 is_last_stay = (idx == len(room_stays) - 1)
 
                 days_diff = max(0, (e_dt.date() - s_dt.date()).days)
                 if is_last_stay:
-                    stay_days = max(1, days_diff) if accumulated_days == 0 else days_diff
+                    stay_days = max(1, days_diff)
                 else:
                     stay_days = days_diff
 
@@ -3389,7 +3408,7 @@ def search_discharge_patient(request):
                     if room_cat:
                         patient_info["room_category"] = room_cat
 
-                    # A. Room Services
+                    # A. Room Services (accumulated across stays and displayed as single combined amount per service)
                     services = room_doc.get("services", [])
                     if isinstance(services, str):
                         try:
@@ -3401,24 +3420,21 @@ def search_discharge_patient(request):
                         if isinstance(srv, dict):
                             srv_desc = str(srv.get("description") or srv.get("service_name") or "Room Rent").strip()
                             srv_rate = _to_float(srv.get("amount") or srv.get("price") or 0)
-                            srv_amt  = srv_rate * stay_days
-                            invest_items.append({
-                                "invest_bill_no": f"ROOM-{r_no}",
-                                "bill_object_id": str(room_doc.get("_id", "")),
-                                "itemName":       srv_desc,
-                                "price":          srv_rate,
-                                "rate":           str(srv_rate),
-                                "quantity":       stay_days,
-                                "discount":       0,
-                                "amount":         srv_amt,
-                                "billTypeNo":     "DIS01",
-                                "bill_type":      2,
-                                "test_id":        None,
-                                "doctor":         "",
-                                "payment_status": "Pending",
-                                "package_name":   "",
-                                "source":         "hospital_room_services",
-                            })
+                            srv_amt  = round(srv_rate * stay_days, 2)
+                            srv_key  = re.sub(r'\s+', ' ', srv_desc.upper()).strip()
+                            if srv_key not in grouped_room_services:
+                                grouped_room_services[srv_key] = {
+                                    "itemName": srv_desc,
+                                    "stays": [],
+                                    "total_amt": 0.0,
+                                    "total_days": 0,
+                                    "first_rate": srv_rate,
+                                    "bill_object_id": str(room_doc.get("_id", "")),
+                                }
+                            grp = grouped_room_services[srv_key]
+                            grp["stays"].append((r_no, stay_days, srv_rate, srv_amt))
+                            grp["total_amt"] = round(grp["total_amt"] + srv_amt, 2)
+                            grp["total_days"] += stay_days
 
                     # B. Room Kits
                     kits = room_doc.get("room_kits", [])
@@ -3452,6 +3468,39 @@ def search_discharge_patient(request):
 
             if accumulated_days > 0:
                 patient_info["total_days"] = accumulated_days
+
+            for grp in grouped_room_services.values():
+                stays_list = grp["stays"]
+                tot_amt = grp["total_amt"]
+                if len(stays_list) == 1:
+                    r_label, s_days, s_rate, _ = stays_list[0]
+                    inv_no = f"ROOM-{r_label}"
+                    qty_out = s_days
+                    rate_out = s_rate
+                    desc_out = str(r_label)
+                else:
+                    inv_no = "ROOM-" + "+".join(s[0] for s in stays_list)
+                    qty_out = 1
+                    rate_out = tot_amt
+                    desc_out = " + ".join(str(s[0]) for s in stays_list)
+                invest_items.append({
+                    "invest_bill_no":   inv_no,
+                    "bill_object_id":   grp["bill_object_id"],
+                    "itemName":         grp["itemName"],
+                    "price":            rate_out,
+                    "rate":             str(rate_out),
+                    "quantity":         qty_out,
+                    "discount":         0,
+                    "amount":           tot_amt,
+                    "billTypeNo":       "DIS01",
+                    "bill_type":        2,
+                    "test_id":          None,
+                    "doctor":           "",
+                    "payment_status":   "Pending",
+                    "package_name":     "",
+                    "item_description": desc_out,
+                    "source":           "hospital_room_services",
+                })
 
         except Exception as e:
             import traceback
@@ -5058,6 +5107,12 @@ def discharge_billing_list_create(request):
         if billing_status == "Billed":
             ip_num = data.get("ip_number") or data.get("ipNumber")
             if ip_num:
+                pending_err = _check_pending_advance(db, str(ip_num).strip())
+                if pending_err:
+                    return Response(
+                        {"error": "Pending Advance", "message": pending_err},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 existing_billed = db["hospital_dischargebilling"].find_one({
                     "ip_number": str(ip_num).strip(),
                     "status": "Billed",
@@ -5254,6 +5309,27 @@ def discharge_billing_detail(request, pk):
 # No new document is created.
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _check_pending_advance(db, ip_num):
+    """Return error message if admission has any active Pending advance payment."""
+    if not ip_num:
+        return None
+    adm_doc = db["hospital_admission"].find_one(
+        {"$or": [{"ipNumber": ip_num}, {"ip_number": ip_num}], "is_cancelled": {"$ne": True}},
+        {"advance_payments": 1},
+    )
+    if not adm_doc:
+        return None
+    advs = parse_json_field(adm_doc.get("advance_payments", []))
+    pending_refs = []
+    for adv in (advs if isinstance(advs, list) else []):
+        if isinstance(adv, dict) and adv.get("is_advanceActive") and str(adv.get("status", "")).strip().lower() == "pending":
+            ref = str(adv.get("bill_no") or adv.get("bill_number") or adv.get("advance_id") or "").strip()
+            pending_refs.append(ref or "Pending")
+    if pending_refs:
+        return f"Cannot make discharge billing while Advance payment ({', '.join(pending_refs)}) is Pending."
+    return None
+
+
 @api_view(["POST"])
 @permission_classes([HasRoleAndDataPermission])
 @csrf_exempt
@@ -5279,6 +5355,12 @@ def convert_estimate_to_bill(request, pk):
         )
 
     _, db = get_hms_db()
+    pending_err = _check_pending_advance(db, str(estimate.ip_number or "").strip())
+    if pending_err:
+        return Response(
+            {"error": "Pending Advance", "message": pending_err},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     p_doc, c_uhid = resolve_canonical_patient(db, estimate.uhid)
     if not p_doc or not c_uhid:
         return Response(
