@@ -208,7 +208,7 @@ def _parse_schedule_doctor_ids(raw_val) -> list:
 
 def _extract_doctors_from_surgery_schedules(schedules: list) -> list:
     """
-    Extract unique (doctor_id, role) entries from SUR01 surgery schedule docs.
+    Extract unique (doctor_id, role) entries from surgery schedule docs.
     Includes surgeon_id, additional_doctors, anaesthetist_id, and additional_anaesthetists.
     """
     doctors = []
@@ -478,7 +478,7 @@ def get_patient_admission_details(request):
 @permission_classes([HasRoleAndDataPermission])
 def get_admitted_doctor_fee_patients(request):
     """
-    Fetch surgery schedule (billTypeNo='SUR01') patients with discharge billing
+    Fetch surgery schedule patients (across all billTypeNo values) with discharge billing
     (if doctor fee is applied) or surgery schedule doctors (otherwise).
     High-performance indexed lookup with batch queries and zero N+1 roundtrips.
     """
@@ -530,7 +530,6 @@ def get_admitted_doctor_fee_patients(request):
             str_date_cond["$lte"] = to_date_str[:10]
 
         surg_base_filter = {
-            "billTypeNo": {"$in": ["SUR01", "sur01"]},
             "is_active": {"$ne": False},
             "status": {"$ne": "Cancelled"},
         }
@@ -553,9 +552,9 @@ def get_admitted_doctor_fee_patients(request):
         candidate_ips = set()
         bills_by_ip = {}
 
-        # 2. Initially gather SUR01 surgery schedule IPs
+        # 2. Initially gather surgery schedule IPs (all billTypeNo)
         if date_cond:
-            # Surgery schedules (billTypeNo='SUR01') whose effective date falls in range
+            # Surgery schedules whose effective date falls in range
             date_or_clauses = [
                 {"scheduled_date": date_cond},
                 {"rescheduled_date": date_cond},
@@ -575,7 +574,7 @@ def get_admitted_doctor_fee_patients(request):
                 if ip:
                     candidate_ips.add(ip)
 
-            # Also include SUR01 IPs whose discharge bill or non-approved doctor fee claim falls in range
+            # Also include surgery schedule IPs whose discharge bill or non-approved doctor fee claim falls in range
             extra_date_ips = set()
             for b in db['hospital_dischargebilling'].find(
                 {"is_active": {"$ne": False}, "is_cancelled": {"$ne": True}, "status": {"$ne": "Estimate"}, "bill_date": date_cond},
@@ -699,7 +698,7 @@ def get_admitted_doctor_fee_patients(request):
         if not candidate_ips:
             return Response({"success": True, "data": []})
 
-        # 3. Batch fetch all SUR01 surgery schedules for candidate IPs
+        # 3. Batch fetch all surgery schedules for candidate IPs
         surgery_schedules = list(db['hospital_surgeryschedule'].find(
             {**surg_base_filter, "ip_number": {"$in": candidate_ips}},
             surg_fields
@@ -720,7 +719,7 @@ def get_admitted_doctor_fee_patients(request):
             if sdiag and sdiag not in surg_diag_by_ip.get(sip, []):
                 surg_diag_by_ip.setdefault(sip, []).append(sdiag)
 
-        # Keep only IPs confirmed to have an active SUR01 surgery schedule
+        # Keep only IPs confirmed to have an active surgery schedule
         candidate_ips = [ip for ip in candidate_ips if ip in schedules_by_ip]
         if not candidate_ips:
             return Response({"success": True, "data": []})
@@ -1022,7 +1021,7 @@ def get_admitted_doctor_fee_patients(request):
                     "doctor_fee": fee_val
                 })
 
-            # Resolve Surgery Name from SUR01 Surgery Schedule only
+            # Resolve Surgery Name from Surgery Schedule only
             surg_list = list(surg_by_ip.get(ip_number, []))
             surgery_name = " / ".join(dict.fromkeys(surg_list)) if surg_list else ""
 
@@ -1094,7 +1093,7 @@ def save_doctor_fee_claim(request):
     try:
         db = get_db()
 
-        # Retrieve DischargeBilling date directly from hospital_dischargebilling, or fallback to SUR01 SurgerySchedule date
+        # Retrieve DischargeBilling date directly from hospital_dischargebilling, or fallback to SurgerySchedule date
         billing_doc = db['hospital_dischargebilling'].find_one(
             {"$or": [{"ip_number": ip_number}, {"ipNumber": ip_number}], "is_active": {"$ne": False}, "is_cancelled": {"$ne": True}},
             sort=[("discharge_id", -1), ("_id", -1)]
@@ -1103,7 +1102,7 @@ def save_doctor_fee_claim(request):
         bill_date_raw = billing_doc.get('bill_date') or billing_doc.get('created_date') if billing_doc else None
         if not bill_date_raw:
             sched_doc = db['hospital_surgeryschedule'].find_one(
-                {"ip_number": ip_number, "billTypeNo": {"$in": ["SUR01", "sur01"]}, "is_active": {"$ne": False}, "status": {"$ne": "Cancelled"}},
+                {"ip_number": ip_number, "is_active": {"$ne": False}, "status": {"$ne": "Cancelled"}},
                 sort=[("scheduled_date", -1), ("_id", -1)]
             )
             if sched_doc:

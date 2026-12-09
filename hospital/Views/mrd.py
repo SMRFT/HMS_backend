@@ -206,7 +206,14 @@ def mrd_discharged_files(request):
             "room_details": 1,
             "ward_status": 1,
             "company_code": 1,
+            "insurance_id": 1,
+            "insuranceProviderCode": 1,
             "customer_type": 1,
+            "customerType": 1,
+            "insurance_company": 1,
+            "insuranceCompanyName": 1,
+            "company_name": 1,
+            "companyName": 1,
         }
 
         adm_cursor = db["hospital_admission"].find(adm_query, adm_projection).sort("_id", -1)
@@ -231,6 +238,31 @@ def mrd_discharged_files(request):
                 doc_ids.add(str(d).strip())
 
         doc_map = _resolve_doctor_map(db, doc_ids)
+
+        # 3b. Batch resolve insurance / company names from hospital_insuranceprovider
+        raw_company_codes = set()
+        for a in admissions:
+            c_code = str(a.get("company_code") or a.get("insurance_id") or a.get("insuranceProviderCode") or "").strip()
+            if c_code:
+                raw_company_codes.add(c_code)
+
+        ins_map = {}
+        if raw_company_codes:
+            ins_docs = list(db["hospital_insuranceprovider"].find(
+                {"$or": [
+                    {"company_code": {"$in": list(raw_company_codes)}},
+                    {"company_name": {"$in": list(raw_company_codes)}},
+                ]},
+                {"company_code": 1, "company_name": 1, "_id": 0}
+            ))
+            for idoc in ins_docs:
+                c_code = str(idoc.get("company_code") or "").strip()
+                c_name = str(idoc.get("company_name") or "").strip()
+                if c_code:
+                    ins_map[c_code] = c_name or c_code
+                    ins_map[c_code.upper()] = c_name or c_code
+                if c_name:
+                    ins_map[c_name] = c_name
 
         # 4. Collect unique UHIDs for patient details lookup with projection
         all_uhids = list({str(a.get("uhid")).strip() for a in admissions if a.get("uhid")})
@@ -288,6 +320,26 @@ def mrd_discharged_files(request):
             # Prefer full timestamp dischargeDateTime over date-only discharge_date
             discharge_dt = adm.get("dischargeDateTime") or adm.get("discharge_date") or adm.get("lastmodified_date") or adm.get("admissionDateTime")
 
+            # Patient Type & Company Name (strictly from admission + insurance provider lookup)
+            customer_type = str(adm.get("customer_type") or adm.get("customerType") or "General").strip() or "General"
+            is_general = customer_type.upper() == "GENERAL"
+            company_code = "" if is_general else str(adm.get("company_code") or adm.get("insurance_id") or adm.get("insuranceProviderCode") or "").strip()
+            raw_company_name = "" if is_general else str(
+                adm.get("insurance_company")
+                or adm.get("insuranceCompanyName")
+                or adm.get("company_name")
+                or adm.get("companyName")
+                or ""
+            ).strip()
+            company_name = ""
+            if not is_general and (company_code or raw_company_name):
+                company_name = (
+                    raw_company_name
+                    or ins_map.get(company_code)
+                    or ins_map.get(company_code.upper())
+                    or company_code
+                )
+
             item = {
                 "ip_no": ip_no,
                 "uhid": uhid,
@@ -304,8 +356,9 @@ def mrd_discharged_files(request):
                 "room_no": room_no,
                 "ward_name": ward_name,
                 "bill_no": "",
-                "company_code": adm.get("company_code") or "",
-                "customer_type": adm.get("customer_type") or "General",
+                "company_code": company_code,
+                "company_name": company_name,
+                "customer_type": customer_type,
             }
 
             # 6. Attach MRD Tracking & Error Information
@@ -381,7 +434,7 @@ def mrd_discharged_files(request):
 
             # Global Search Filter
             if search_query:
-                haystack = f"{r['ip_no']} {r['uhid']} {r['patient_name']} {r['doctor_name']} {r['mrd_id']} {r['nurse_error']} {r['doctor_error']}".lower()
+                haystack = f"{r['ip_no']} {r['uhid']} {r['patient_name']} {r['doctor_name']} {r['mrd_id']} {r['nurse_error']} {r['doctor_error']} {r.get('customer_type', '')} {r.get('company_name', '')}".lower()
                 if search_query not in haystack:
                     continue
 
