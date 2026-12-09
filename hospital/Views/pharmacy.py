@@ -497,17 +497,29 @@ def get_pharmacy_stock(request):
         result = list(mongo_db["hospital_pharmacystock"].aggregate(pipeline))
         result = convert_decimals(result)
 
-        # Enrich each stock row with expiry calculation (within 10 days of expiry)
-        now_dt = datetime.now()
+        # Enrich each stock row with expiry calculation (full year, month, date in IST) and skip expired batches
+        now_ist_date = datetime.now(_KOLKATA_TZ).date()
         import calendar
         def _parse_exp_date(exp_val):
             if not exp_val:
                 return None
             try:
                 if isinstance(exp_val, datetime):
-                    return exp_val.replace(tzinfo=None)
+                    dt_u = pytz.utc.localize(exp_val) if exp_val.tzinfo is None else exp_val
+                    return dt_u.astimezone(_KOLKATA_TZ).replace(tzinfo=None)
+                if isinstance(exp_val, date):
+                    return datetime(exp_val.year, exp_val.month, exp_val.day)
                 if isinstance(exp_val, str):
-                    clean_exp = exp_val.strip().split("T")[0]
+                    s = exp_val.strip()
+                    if "T" in s or s.endswith("Z"):
+                        try:
+                            iso_dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                            if iso_dt.tzinfo is None:
+                                iso_dt = pytz.utc.localize(iso_dt)
+                            return iso_dt.astimezone(_KOLKATA_TZ).replace(tzinfo=None)
+                        except Exception:
+                            pass
+                    clean_exp = s.split("T")[0].split(" ")[0]
                     for sep in ["/", "-"]:
                         if sep in clean_exp:
                             parts = clean_exp.split(sep)
@@ -522,7 +534,7 @@ def get_pharmacy_stock(request):
                                     mo, yr = int(parts[0]), int(parts[1])
                                 last_day = calendar.monthrange(yr, mo)[1]
                                 return datetime(yr, mo, last_day)
-                    return datetime.fromisoformat(exp_val.replace("Z", "+00:00")).replace(tzinfo=None)
+                    return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
             except Exception:
                 return None
             return None
@@ -539,11 +551,15 @@ def get_pharmacy_stock(request):
             is_soon = False
             days_left = None
             if exp_dt:
-                days_left = (exp_dt.date() - now_dt.date()).days
+                days_left = (exp_dt.date() - now_ist_date).days
                 if days_left < 0:
                     is_exp = True
                 elif days_left <= 10:
                     is_soon = True
+
+            # Skip expired batches (full year/month/day < today in IST) so they cannot be billed
+            if is_exp:
+                continue
 
             batch_avail = float(row.get("available_stock") or 0)
             batch_total = float(row.get("total_stock") or 0)
@@ -1301,14 +1317,24 @@ def _validate_and_adjust_blocked_stock(
             continue
 
         if diff > 0:
-            total_avail = sum(max(0.0, _calc_available_stock(sd)) for sd in stock_docs)
+            today_ist_date = datetime.now(_KOLKATA_TZ).date()
+            non_expired_docs = [
+                sd for sd in stock_docs
+                if _parse_expiry(sd.get("expiry_date")).date() >= today_ist_date
+            ]
+            if validate_stock and not non_expired_docs:
+                raise ValueError(
+                    f"Batch {batch_number} for item {item_id_val} in outlet {outlet_code} is expired and cannot be billed."
+                )
+            alloc_docs = non_expired_docs if non_expired_docs else stock_docs
+            total_avail = sum(max(0.0, _calc_available_stock(sd)) for sd in alloc_docs)
             if validate_stock and total_avail < diff:
                 raise ValueError(
                     f"Insufficient stock in outlet {outlet_code} for item {item_id_val} (batch {batch_number}): "
                     f"need {diff}, available {round(total_avail, 4)}."
                 )
             rem_inc = diff
-            for sd in stock_docs:
+            for sd in alloc_docs:
                 if rem_inc <= 0:
                     break
                 sd_avail = max(0.0, _calc_available_stock(sd))
@@ -1322,7 +1348,7 @@ def _validate_and_adjust_blocked_stock(
                     rem_inc = round(rem_inc - take, 4)
             if rem_inc > 0 and not validate_stock:
                 stock_collection.update_one(
-                    {"_id": stock_docs[-1]["_id"]},
+                    {"_id": alloc_docs[-1]["_id"]},
                     {"$inc": {"blocked_quantity": rem_inc}},
                     session=session,
                 )
@@ -10137,19 +10163,38 @@ def _serialize_bill(bill: dict, strip_batch: bool = True) -> dict:
 
 
 def _parse_expiry(val) -> datetime:
-    """Return a datetime for sorting; far future if unparseable."""
+    """Return an IST-normalized datetime (full year, month, day) for expiry checks; far future if unparseable."""
     if val is None:
         return datetime(9999, 12, 31)
     if isinstance(val, datetime):
-        return val.replace(tzinfo=None)
+        dt_u = pytz.utc.localize(val) if val.tzinfo is None else val
+        return dt_u.astimezone(_KOLKATA_TZ).replace(tzinfo=None)
     if isinstance(val, date):
         return datetime(val.year, val.month, val.day)
     s = str(val).strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%d/%m/%Y", "%m/%Y", "%Y/%m/%d"):
+    if "T" in s or s.endswith("Z"):
         try:
-            return datetime.strptime(s[:len(fmt)], fmt)
+            iso_dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if iso_dt.tzinfo is None:
+                iso_dt = pytz.utc.localize(iso_dt)
+            return iso_dt.astimezone(_KOLKATA_TZ).replace(tzinfo=None)
         except Exception:
             pass
+    import calendar
+    clean_s = s.split("T")[0].split(" ")[0]
+    for sep in ("-", "/"):
+        if sep in clean_s:
+            parts = clean_s.split(sep)
+            try:
+                if len(parts) >= 3:
+                    if len(parts[0]) == 4:
+                        return datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+                    return datetime(int(parts[2]), int(parts[1]), int(parts[0]))
+                if len(parts) == 2:
+                    yr, mo = (int(parts[0]), int(parts[1])) if len(parts[0]) == 4 else (int(parts[1]), int(parts[0]))
+                    return datetime(yr, mo, calendar.monthrange(yr, mo)[1])
+            except Exception:
+                pass
     return datetime(9999, 12, 31)
 
 
@@ -10756,7 +10801,7 @@ def convert_ward_to_bill(request):
 
             # Compute available_stock using get_pharmacy_stock formula & keep only non-expired > 0
             # Merge multiple GRN rows sharing the same batch_number so FEFO allocates per distinct batch
-            today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+            today_start = datetime.now(_KOLKATA_TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
             batches_by_no = {}
             for bat in raw_batches:
                 exp_dt = _parse_expiry(bat.get("expiry_date"))
