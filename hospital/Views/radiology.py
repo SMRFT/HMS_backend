@@ -718,6 +718,8 @@ def create_scan_report(request):
         impression    = data.get('impression', '')
         item_name     = data.get('itemName', '')
         bill_type_no  = (data.get('billTypeNo') or '').strip()
+        raw_heading   = data.get('heading')
+        heading       = raw_heading.strip() if isinstance(raw_heading, str) else ''
 
         # ── Check if a patchable record exists ───────────────────────────────
         existing_slot = collection.find_one(_build_report_query(
@@ -749,6 +751,10 @@ def create_scan_report(request):
                 set_payload["itemName"] = item_name
             if bill_type_no:
                 set_payload["billTypeNo"] = bill_type_no
+            if heading:
+                set_payload["heading"] = heading
+            elif "heading" in data:
+                set_payload["heading"] = None
 
             collection.update_one(
                 {"_id": existing_slot["_id"]},
@@ -788,6 +794,7 @@ def create_scan_report(request):
             investBillNo  = invest_bill_no,
             itemName      = item_name,
             item_id       = item_id,
+            heading       = heading or None,
             impression    = impression,
             billTypeNo    = bill_type_no,
             valuedetails  = valuedetails,
@@ -944,13 +951,16 @@ def edit_scan_report_impression(request, investBillNo, item_id):
         new_impression = request.data.get("impression")
         new_sections   = request.data.get("sections")
         new_anc_fields = request.data.get("anc_fields", None)
+        has_heading    = "heading" in request.data
+        raw_heading    = request.data.get("heading")
+        new_heading    = raw_heading.strip() if isinstance(raw_heading, str) else ""
         user_id        = request.data.get('auth-user-id', 'system')
         bill_type_no   = (request.data.get('billTypeNo') or '').strip()
         item_id        = int(item_id)
 
-        if not new_impression and not new_sections:
+        if not new_impression and not new_sections and not has_heading:
             return JsonResponse(
-                {"error": "At least one of 'impression' or 'sections' is required"},
+                {"error": "At least one of 'impression', 'sections', or 'heading' is required"},
                 status=400
             )
 
@@ -1008,6 +1018,9 @@ def edit_scan_report_impression(request, investBillNo, item_id):
 
         if new_anc_fields:
             set_payload["valuedetails.anc_fields"] = new_anc_fields
+
+        if has_heading:
+            set_payload["heading"] = new_heading or None
 
         collection.update_one(
             {"_id": report["_id"]},

@@ -1319,6 +1319,7 @@ class RadiologyReport(AuditModel):
     billTypeNo = models.TextField()    
     itemName = models.TextField()
     item_id = models.IntegerField()
+    heading = models.TextField(blank=True, null=True)
     valuedetails      = models.JSONField(default=dict)
     impression = models.TextField()    
     is_approved = models.BooleanField(default=False)

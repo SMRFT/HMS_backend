@@ -134,6 +134,89 @@ def _resolve_doctor_map(db, doc_ids=None):
     return doc_map
 
 
+def _build_room_resolver(all_rooms):
+    """
+    Build a fast lookup resolver from hospital_room documents to resolve
+    room_number -> {room_number, room_category, block, nursing_station}.
+    """
+    def _clean_key(s):
+        return re.sub(r'[^A-Z0-9]', '', str(s or '').upper())
+
+    def _extract_num(s):
+        nums = re.findall(r'\d+', str(s or ''))
+        return int(nums[-1]) if nums else None
+
+    exact_map = {}
+    clean_map = {}
+    num_map = {}
+    scoped_exact_map = {}
+
+    for r in all_rooms:
+        r_num = str(r.get("room_number") or "").strip()
+        if not r_num:
+            continue
+        h_code = str(r.get("hospital_code") or "").strip()
+        b_code = str(r.get("branch_code") or "").strip()
+        if h_code or b_code:
+            scoped_exact_map[(h_code, b_code, r_num)] = r
+            scoped_exact_map[(h_code, b_code, r_num.upper())] = r
+
+        # Prefer active room entries if duplicate room_number exists
+        is_act = r.get("is_active", True) is not False
+        if r_num not in exact_map or is_act:
+            exact_map[r_num] = r
+            exact_map[r_num.upper()] = r
+
+        ck = _clean_key(r_num)
+        if ck and (ck not in clean_map or is_act):
+            clean_map[ck] = r
+
+        ps = re.sub(r'^(TS|SR|RM|ROOM|BED|W|WD|SUT|MICU|SICU|NICU|3S|QS|KS|PS)[\s\-_]*', '', r_num, flags=re.IGNORECASE).strip()
+        if ps:
+            ck_ps = _clean_key(ps)
+            if ck_ps and ck_ps not in clean_map:
+                clean_map[ck_ps] = r
+
+        n = _extract_num(r_num)
+        if n is not None and (n not in num_map or is_act):
+            num_map[n] = r
+
+    def resolve_room(adm_room, hospital_code="", branch_code=""):
+        if not adm_room:
+            return None
+        s = str(adm_room).strip()
+        s_clean = re.sub(r'(?i)^room\s*', '', s).strip()
+        candidate = re.split(r'\||/|\bbed\b', s_clean, flags=re.I)[0].strip() or s_clean
+
+        h_c = str(hospital_code or "").strip()
+        b_c = str(branch_code or "").strip()
+        if h_c or b_c:
+            for key in (s, s.upper(), candidate, candidate.upper()):
+                if (h_c, b_c, key) in scoped_exact_map:
+                    return scoped_exact_map[(h_c, b_c, key)]
+
+        for key in (s, s.upper(), candidate, candidate.upper()):
+            if key in exact_map:
+                return exact_map[key]
+
+        ck = _clean_key(candidate)
+        if ck in clean_map:
+            return clean_map[ck]
+
+        ps = re.sub(r'^(TS|SR|RM|ROOM|BED|W|WD|SUT|MICU|SICU|NICU|3S|QS|KS|PS)[\s\-_]*', '', candidate, flags=re.IGNORECASE).strip()
+        if ps:
+            ck_ps = _clean_key(ps)
+            if ck_ps in clean_map:
+                return clean_map[ck_ps]
+
+        n = _extract_num(candidate)
+        if n is not None and n in num_map:
+            return num_map[n]
+        return None
+
+    return resolve_room
+
+
 @api_view(["GET"])
 @permission_classes([HasRoleAndDataPermission])
 def mrd_discharged_files(request):
@@ -143,10 +226,14 @@ def mrd_discharged_files(request):
     """
     try:
         db = _get_db()
-        status_filter = request.GET.get("status", "All").strip()
-        from_date_str = request.GET.get("from_date", "").strip()
-        to_date_str   = request.GET.get("to_date", "").strip()
-        search_query  = request.GET.get("q", "").strip().lower()
+        status_filter          = request.GET.get("status", "All").strip()
+        from_date_str          = request.GET.get("from_date", "").strip()
+        to_date_str            = request.GET.get("to_date", "").strip()
+        search_query           = request.GET.get("q", "").strip().lower()
+        customer_type_filter   = (request.GET.get("customer_type") or request.GET.get("patient_type") or "All").strip()
+        company_name_filter    = request.GET.get("company_name", "All").strip()
+        ward_filter            = request.GET.get("ward", "All").strip()
+        nursing_station_filter = request.GET.get("nursing_station", "All").strip()
 
         # 1. Date range filter for MongoDB (IST +05:30 boundaries converted to UTC)
         date_conditions = []
@@ -204,7 +291,11 @@ def mrd_discharged_files(request):
             "created_by": 1,
             "lastmodified_by": 1,
             "room_details": 1,
+            "roomShitingDetails": 1,
+            "room_category": 1,
             "ward_status": 1,
+            "hospital_code": 1,
+            "branch_code": 1,
             "company_code": 1,
             "insurance_id": 1,
             "insuranceProviderCode": 1,
@@ -264,6 +355,13 @@ def mrd_discharged_files(request):
                 if c_name:
                     ins_map[c_name] = c_name
 
+        # 3c. Batch fetch hospital_room to resolve nursing_station and room_category (ward)
+        all_rooms = list(db["hospital_room"].find(
+            {},
+            {"_id": 0, "room_number": 1, "room_category": 1, "block": 1, "nursing_station": 1, "hospital_code": 1, "branch_code": 1, "is_active": 1}
+        ))
+        resolve_room = _build_room_resolver(all_rooms)
+
         # 4. Collect unique UHIDs for patient details lookup with projection
         all_uhids = list({str(a.get("uhid")).strip() for a in admissions if a.get("uhid")})
         patient_map = {}
@@ -307,15 +405,47 @@ def mrd_discharged_files(request):
             doc_name = doc_map.get(doc_id) or doc_id or "N/A"
 
 
-            # Room / Ward resolution
+            # Room / Ward / Nursing Station resolution
             room_details = adm.get("room_details") or []
+            room_shiftings = adm.get("roomShitingDetails") or []
             room_no = ""
-            ward_name = adm.get("ward_status") or ""
-            if isinstance(room_details, list) and len(room_details) > 0:
-                active_r = next((r for r in reversed(room_details) if r.get("is_roomActive")), room_details[-1])
-                room_no = str(active_r.get("roomNo") or "")
-                if not ward_name and active_r.get("wardName"):
-                    ward_name = active_r.get("wardName")
+            adm_room_cat = str(adm.get("room_category") or "").strip()
+            adm_ward_name = ""
+
+            if isinstance(room_shiftings, list) and len(room_shiftings) > 0:
+                active_s = next((s for s in reversed(room_shiftings) if isinstance(s, dict) and s.get("is_roomActive")), None)
+                if not active_s and isinstance(room_shiftings[-1], dict):
+                    active_s = room_shiftings[-1]
+                if active_s:
+                    room_no = str(active_s.get("newRoomNo") or active_s.get("roomNo") or "").strip()
+                    adm_room_cat = str(
+                        active_s.get("newRoomCategory")
+                        or active_s.get("roomCategory")
+                        or active_s.get("room_category")
+                        or adm_room_cat
+                    ).strip()
+                    adm_ward_name = str(active_s.get("wardName") or "").strip()
+
+            if not room_no and isinstance(room_details, list) and len(room_details) > 0:
+                active_r = next((r for r in reversed(room_details) if isinstance(r, dict) and r.get("is_roomActive")), None)
+                if not active_r and isinstance(room_details[-1], dict):
+                    active_r = room_details[-1]
+                if active_r:
+                    room_no = str(active_r.get("roomNo") or "").strip()
+                    if not adm_room_cat:
+                        adm_room_cat = str(active_r.get("room_category") or active_r.get("roomCategory") or "").strip()
+                    if not adm_ward_name:
+                        adm_ward_name = str(active_r.get("wardName") or "").strip()
+
+            room_doc = resolve_room(
+                room_no,
+                hospital_code=adm.get("hospital_code") or "",
+                branch_code=adm.get("branch_code") or "",
+            )
+            nursing_station = str(room_doc.get("nursing_station") or "").strip() if room_doc else ""
+            room_category = str((room_doc.get("room_category") if room_doc else "") or adm_room_cat).strip()
+            block_name = str(room_doc.get("block") or "").strip() if room_doc else ""
+            ward_name = adm_ward_name or room_category
 
             # Prefer full timestamp dischargeDateTime over date-only discharge_date
             discharge_dt = adm.get("dischargeDateTime") or adm.get("discharge_date") or adm.get("lastmodified_date") or adm.get("admissionDateTime")
@@ -355,6 +485,10 @@ def mrd_discharged_files(request):
                 "discharged_by": adm.get("lastmodified_by") or "",
                 "room_no": room_no,
                 "ward_name": ward_name,
+                "room_category": room_category,
+                "nursing_station": nursing_station,
+                "block": block_name,
+                "ward_status": adm.get("ward_status") or "",
                 "bill_no": "",
                 "company_code": company_code,
                 "company_name": company_name,
@@ -419,8 +553,8 @@ def mrd_discharged_files(request):
 
             all_records.append(item)
 
-        # 7. Apply IST Date Range & Search Filters first, then compute stats, then Status Filter
-        filtered_records = []
+        # 7. Apply IST Date Range & Search Filters first, build filter options, then apply dropdown filters & compute stats
+        date_search_records = []
         for r in all_records:
             # Date Range Filter on IST discharge_date (YYYY-MM-DD)
             d_str = str(r.get("discharge_date") or "")[:10]
@@ -434,11 +568,71 @@ def mrd_discharged_files(request):
 
             # Global Search Filter
             if search_query:
-                haystack = f"{r['ip_no']} {r['uhid']} {r['patient_name']} {r['doctor_name']} {r['mrd_id']} {r['nurse_error']} {r['doctor_error']} {r.get('customer_type', '')} {r.get('company_name', '')}".lower()
+                haystack = (
+                    f"{r['ip_no']} {r['uhid']} {r['patient_name']} {r['doctor_name']} "
+                    f"{r['mrd_id']} {r['nurse_error']} {r['doctor_error']} "
+                    f"{r.get('customer_type', '')} {r.get('company_name', '')} "
+                    f"{r.get('ward_name', '')} {r.get('nursing_station', '')} {r.get('room_no', '')}"
+                ).lower()
                 if search_query not in haystack:
                     continue
 
-            # Compute counts on records matching the active date range & search query
+            date_search_records.append(r)
+
+        def _dedup_sorted(values):
+            seen = {}
+            for v in values:
+                s = str(v or "").strip()
+                if not s:
+                    continue
+                key = s.lower()
+                if key not in seen:
+                    seen[key] = s
+            return sorted(seen.values(), key=lambda x: x.lower())
+
+        patient_type_opts = _dedup_sorted([r.get("customer_type") for r in date_search_records])
+        company_name_opts = _dedup_sorted([r.get("company_name") for r in date_search_records])
+        ward_opts = _dedup_sorted(
+            [r.get("ward_name") for r in date_search_records]
+            + [rm.get("room_category") for rm in all_rooms if rm.get("is_active", True) is not False]
+        )
+        nursing_station_opts = _dedup_sorted(
+            [r.get("nursing_station") for r in date_search_records]
+            + [rm.get("nursing_station") for rm in all_rooms if rm.get("is_active", True) is not False]
+        )
+
+        ct_low = customer_type_filter.lower()
+        comp_low = company_name_filter.lower()
+        ward_low = ward_filter.lower()
+        ns_low = nursing_station_filter.lower()
+
+        filtered_records = []
+        for r in date_search_records:
+            # Patient Type Filter
+            if ct_low and ct_low != "all":
+                if str(r.get("customer_type") or "").strip().lower() != ct_low:
+                    continue
+
+            # Company Name Filter
+            if comp_low and comp_low != "all":
+                r_comp = str(r.get("company_name") or "").strip().lower()
+                r_code = str(r.get("company_code") or "").strip().lower()
+                if r_comp != comp_low and r_code != comp_low:
+                    continue
+
+            # Ward Filter
+            if ward_low and ward_low != "all":
+                r_ward = str(r.get("ward_name") or "").strip().lower()
+                r_cat = str(r.get("room_category") or "").strip().lower()
+                if r_ward != ward_low and r_cat != ward_low:
+                    continue
+
+            # Nursing Station Filter
+            if ns_low and ns_low != "all":
+                if str(r.get("nursing_station") or "").strip().lower() != ns_low:
+                    continue
+
+            # Compute counts on records matching date, search, and attribute filters
             counts["total"] += 1
             if r["status"] == "Received":
                 counts["received"] += 1
@@ -474,6 +668,12 @@ def mrd_discharged_files(request):
         return Response({
             "success": True,
             "stats": counts,
+            "filter_options": {
+                "patient_types": patient_type_opts,
+                "company_names": company_name_opts,
+                "wards": ward_opts,
+                "nursing_stations": nursing_station_opts,
+            },
             "data": filtered_records,
         }, status=status.HTTP_200_OK)
 
