@@ -47,6 +47,62 @@ import re
 from ..models import Summary, CommunicationLog, SummaryType, SummaryHeading
 from ..serializers import SummarySerializer, SummaryTypeSerializer, SummaryHeadingSerializer
 
+def _clean_default_options(raw_opts):
+    """Normalize heading selectable options into [{id, label, text}, ...]."""
+    if not isinstance(raw_opts, list):
+        return []
+    cleaned = []
+    for idx, item in enumerate(raw_opts, start=1):
+        if isinstance(item, dict):
+            label = str(item.get('label') or '').strip()
+            text = str(item.get('text') or item.get('value') or '').strip()
+            if not label and not text:
+                continue
+            final_text = text or label
+            final_label = label or final_text
+            opt_id = str(item.get('id') or f"opt_{idx}").strip()
+            cleaned.append({
+                "id": opt_id,
+                "label": final_label,
+                "text": final_text,
+            })
+        elif isinstance(item, str) and item.strip():
+            val = item.strip()
+            cleaned.append({
+                "id": f"opt_{idx}",
+                "label": val,
+                "text": val,
+            })
+    return cleaned
+
+
+def _clean_summary_headings(headings):
+    """Normalize summary type heading entries including defaultValue and defaultOptions."""
+    clean_headings = []
+    if not isinstance(headings, list):
+        return clean_headings
+    for idx, h in enumerate(headings, start=1):
+        if isinstance(h, dict):
+            def_val = str(h.get('defaultValue') if h.get('defaultValue') is not None else (h.get('default_value') or ''))
+            def_opts = _clean_default_options(h.get('defaultOptions') if h.get('defaultOptions') is not None else h.get('options'))
+            clean_headings.append({
+                "order_id": int(h.get('order_id', idx)),
+                "headingNo": str(h.get('headingNo', '')),
+                "heading": str(h.get('heading', '')).strip(),
+                "defaultValue": def_val.strip(),
+                "defaultOptions": def_opts,
+            })
+        elif isinstance(h, str) and h.strip():
+            clean_headings.append({
+                "order_id": idx,
+                "headingNo": "",
+                "heading": h.strip(),
+                "defaultValue": "",
+                "defaultOptions": [],
+            })
+    return clean_headings
+
+
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
 def summary_type(request):
@@ -69,6 +125,7 @@ def summary_type(request):
                     for h in st['headings']:
                         if isinstance(h, dict):
                             h['defaultValue'] = str(h.get('defaultValue') if h.get('defaultValue') is not None else (h.get('default_value') or ''))
+                            h['defaultOptions'] = _clean_default_options(h.get('defaultOptions') if h.get('defaultOptions') is not None else h.get('options'))
                 st['is_active'] = bool(st.get('is_active', True))
             return Response(summary_types, status=status.HTTP_200_OK)
 
@@ -102,24 +159,7 @@ def summary_type(request):
             outlet_code = request.data.get('auth-outlet-code', "system")
 
             headings = request.data.get('headings', [])
-            clean_headings = []
-            if isinstance(headings, list):
-                for idx, h in enumerate(headings, start=1):
-                    if isinstance(h, dict):
-                        def_val = str(h.get('defaultValue') if h.get('defaultValue') is not None else (h.get('default_value') or ''))
-                        clean_headings.append({
-                            "order_id": int(h.get('order_id', idx)),
-                            "headingNo": str(h.get('headingNo', '')),
-                            "heading": str(h.get('heading', '')).strip(),
-                            "defaultValue": def_val.strip()
-                        })
-                    elif isinstance(h, str) and h.strip():
-                        clean_headings.append({
-                            "order_id": idx,
-                            "headingNo": "",
-                            "heading": h.strip(),
-                            "defaultValue": ""
-                        })
+            clean_headings = _clean_summary_headings(headings)
 
             now_dt = datetime.utcnow()
             new_doc = {
@@ -188,25 +228,7 @@ def update_summary_type(request, summary_no):
 
         if 'headings' in request.data:
             headings = request.data.get('headings') or []
-            clean_headings = []
-            if isinstance(headings, list):
-                for idx, h in enumerate(headings, start=1):
-                    if isinstance(h, dict):
-                        def_val = str(h.get('defaultValue') if h.get('defaultValue') is not None else (h.get('default_value') or ''))
-                        clean_headings.append({
-                            "order_id": int(h.get('order_id', idx)),
-                            "headingNo": str(h.get('headingNo', '')),
-                            "heading": str(h.get('heading', '')).strip(),
-                            "defaultValue": def_val.strip()
-                        })
-                    elif isinstance(h, str) and h.strip():
-                        clean_headings.append({
-                            "order_id": idx,
-                            "headingNo": "",
-                            "heading": h.strip(),
-                            "defaultValue": ""
-                        })
-            set_payload["headings"] = clean_headings
+            set_payload["headings"] = _clean_summary_headings(headings)
 
         if 'is_active' in request.data:
             set_payload["is_active"] = bool(request.data.get('is_active'))
@@ -1203,6 +1225,31 @@ def get_editsummary(request, ip_no):
         # ── Enrich summaryType and heading from masters ───────────────────────
         enrich_summary_type_and_heading(summary, db)
 
+        # ── Resolve employee IDs stored in doctor / explainedBy ───────────────
+        from .dbcollection import resolve_created_by_name
+        def _resolve_doc_field(val, add_dr_prefix=False):
+            raw = str(val or '').strip()
+            if not raw:
+                return raw
+            clean = re.sub(r'^(?:DR\.\s*|DR\s+)+', '', raw, flags=re.IGNORECASE).strip()
+            resolved_val = raw
+            if clean and any(c.isdigit() for c in clean) and ' ' not in clean:
+                resolved = resolve_created_by_name(clean)
+                if resolved and resolved.strip().upper() != clean.upper():
+                    resolved_val = resolved.strip()
+            if add_dr_prefix and resolved_val:
+                stripped = re.sub(r'^(?:DR\.\s*|DR\s+)+', '', resolved_val, flags=re.IGNORECASE).strip()
+                if stripped and not (any(c.isdigit() for c in stripped) and ' ' not in stripped):
+                    return f"DR. {stripped}"
+                if re.match(r'^(?:DR\.\s*|DR\s+){2,}', resolved_val, re.IGNORECASE):
+                    return f"DR. {stripped}" if stripped else resolved_val
+            return resolved_val
+
+        if summary.get('doctor'):
+            summary['doctor'] = _resolve_doc_field(summary.get('doctor'), add_dr_prefix=False)
+        if summary.get('explainedBy'):
+            summary['explainedBy'] = _resolve_doc_field(summary.get('explainedBy'), add_dr_prefix=True)
+
         return Response(summary, status=status.HTTP_200_OK)
 
     except Exception as e:
@@ -1921,6 +1968,29 @@ def get_printsummary(request, ip_no):
         ab = str(summary.get('approved_by') or '').strip()
         if ab:
             summary['approved_by_name'] = resolve_created_by_name(ab)
+
+        def _resolve_print_doc_field(val, add_dr_prefix=False):
+            raw = str(val or '').strip()
+            if not raw:
+                return raw
+            clean = re.sub(r'^(?:DR\.\s*|DR\s+)+', '', raw, flags=re.IGNORECASE).strip()
+            resolved_val = raw
+            if clean and any(c.isdigit() for c in clean) and ' ' not in clean:
+                resolved = resolve_created_by_name(clean)
+                if resolved and resolved.strip().upper() != clean.upper():
+                    resolved_val = resolved.strip()
+            if add_dr_prefix and resolved_val:
+                stripped = re.sub(r'^(?:DR\.\s*|DR\s+)+', '', resolved_val, flags=re.IGNORECASE).strip()
+                if stripped and not (any(c.isdigit() for c in stripped) and ' ' not in stripped):
+                    return f"DR. {stripped}"
+                if re.match(r'^(?:DR\.\s*|DR\s+){2,}', resolved_val, re.IGNORECASE):
+                    return f"DR. {stripped}" if stripped else resolved_val
+            return resolved_val
+
+        if summary.get('doctor'):
+            summary['doctor'] = _resolve_print_doc_field(summary.get('doctor'), add_dr_prefix=False)
+        if summary.get('explainedBy'):
+            summary['explainedBy'] = _resolve_print_doc_field(summary.get('explainedBy'), add_dr_prefix=True)
 
         client.close()
         return JsonResponse(serialize_mongo(summary), safe=False)

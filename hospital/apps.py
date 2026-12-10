@@ -61,9 +61,9 @@ class HospitalConfig(AppConfig):
                 from hospital.management.commands.send_pending_payments_report import Command
                 Command().send_report(force=False)
 
-            def _run_doctor_fee_cut():
-                from hospital.management.commands.send_doctor_fee_cut_monthly_emails import Command
-                Command().send_report(force=False)
+            # def _run_doctor_fee_cut():
+            #     from hospital.management.commands.send_doctor_fee_cut_monthly_emails import Command
+            #     Command().send_report(force=False)
 
             def _run_vaccination_reminders():
                 from hospital.Views.vaccination import process_pending_vaccination_reminders
@@ -82,14 +82,14 @@ class HospitalConfig(AppConfig):
                     3600,
                     60,
                 ),
-                (
-                    "DoctorFeeCutMonthlyEmailWorker",
-                    20,
-                    lambda now, last, today: now.day == 1 and now.hour == 8 and last != today,
-                    _run_doctor_fee_cut,
-                    3600,
-                    300,
-                ),
+                # (
+                #     "DoctorFeeCutMonthlyEmailWorker",
+                #     20,
+                #     lambda now, last, today: now.day == 1 and now.hour == 8 and last != today,
+                #     _run_doctor_fee_cut,
+                #     3600,
+                #     300,
+                # ),
                 (
                     "VaccinationRemindersWorker",
                     25,

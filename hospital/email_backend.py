@@ -21,7 +21,9 @@ class Python312EmailBackend(DjangoEmailBackend):
                 # Avoid passing deprecated/removed keyfile/certfile kwargs for starttls
                 self.connection.starttls()
 
-            if self.username and self.password:
+            if self.username:
+                if not self.password:
+                    raise ValueError(f"SMTP password is missing for username '{self.username}'.")
                 self.connection.login(self.username, self.password)
             return True
         except OSError:
