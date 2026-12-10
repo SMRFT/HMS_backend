@@ -1864,13 +1864,13 @@ def get_active_admission(request):
         client, hms_db = _get_hms_db()
 
         # ── Find active admission directly in MongoDB ────────────────
+        # Strictly match ipNumber when ip_number is given, and uhid when uhid is given
+        # (never cross-match UHID against ipNumber, as one patient's UHID can equal another's IP).
         match_conditions = []
         if ip_number:
             match_conditions.append({"ipNumber": ip_number})
-            match_conditions.append({"uhid": ip_number})
-        if uhid:
+        elif uhid:
             match_conditions.append({"uhid": uhid})
-            match_conditions.append({"ipNumber": uhid})
 
         query = {
             "is_admitted": True,
@@ -1904,13 +1904,15 @@ def get_active_admission(request):
 
         if not admission:
             # Check if any admission existed but is not active
-            search_vals = list({v for v in [ip_number, uhid] if v})
-            existing_adm = hms_db["hospital_admission"].find_one({
-                "$or": [
-                    {"ipNumber": {"$in": search_vals}},
-                    {"uhid": {"$in": search_vals}},
-                ]
-            }, sort=[("admissionDateTime", -1), ("_id", -1)])
+            existing_or = []
+            if ip_number:
+                existing_or.append({"ipNumber": ip_number})
+            elif uhid:
+                existing_or.append({"uhid": uhid})
+            existing_adm = hms_db["hospital_admission"].find_one(
+                {"$or": existing_or} if len(existing_or) > 1 else existing_or[0],
+                sort=[("admissionDateTime", -1), ("_id", -1)]
+            ) if existing_or else None
             
             if existing_adm:
                 is_disch = existing_adm.get("is_discharged") is True
