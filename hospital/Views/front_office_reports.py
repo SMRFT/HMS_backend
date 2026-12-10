@@ -690,12 +690,17 @@ def front_office_report_view(request):
 
             inv_bills = list(db['hospital_investbilling'].find(inv_query).sort("investBillDate", 1))
             billtype_name_map = {}
+            billtype_id_map = {}
             try:
-                for bt_doc in db['hospital_billtype'].find({}, {"billTypeNo": 1, "bill_name": 1, "is_active": 1, "_id": 0}):
+                for bt_doc in db['hospital_billtype'].find({}, {"billTypeNo": 1, "bill_type": 1, "bill_name": 1, "is_active": 1, "_id": 0}):
                     btn = str(bt_doc.get("billTypeNo") or "").strip().upper()
+                    bt_id = str(bt_doc.get("bill_type")).strip() if bt_doc.get("bill_type") is not None else ""
                     bname = str(bt_doc.get("bill_name") or "").strip()
-                    if btn and bname and (btn not in billtype_name_map or bt_doc.get("is_active")):
-                        billtype_name_map[btn] = bname
+                    if bname:
+                        if bt_id and (bt_id not in billtype_id_map or bt_doc.get("is_active")):
+                            billtype_id_map[bt_id] = bname
+                        if btn and (btn not in billtype_name_map or bt_doc.get("is_active")):
+                            billtype_name_map[btn] = bname
             except Exception:
                 pass
             inv_uhids = list({b.get('uhid') for b in inv_bills if b.get('uhid')})
@@ -753,7 +758,13 @@ def front_office_report_view(request):
                         if dept_type != 'ALL' and _classify_inv_dept(bt_code) != dept_type:
                             continue
                         bt_key = str(bt_code or '').strip().upper()
-                        bt_name = billtype_name_map.get(bt_key, str(bt_code or '-').strip())
+                        bt_id_val = str(it.get('bill_type') if it.get('bill_type') is not None else (b.get('bill_type') if b.get('bill_type') is not None else '')).strip()
+                        bt_name = (
+                            str(it.get('bill_type_name') or b.get('bill_type_name') or '').strip()
+                            or billtype_id_map.get(bt_id_val)
+                            or billtype_name_map.get(bt_key)
+                            or str(bt_code or '-').strip()
+                        )
                         pm_raw = str(b.get('payment_mode') or b.get('paymentMethod') or '').strip()
                         is_cred = pm_raw.lower() in ('credit', 'insurance', 'corporate', 'tpa') or is_ip
                         results.append({
@@ -780,7 +791,13 @@ def front_office_report_view(request):
                     if dept_type != 'ALL' and _classify_inv_dept(bt_code) != dept_type:
                         continue
                     bt_key = str(bt_code or '').strip().upper()
-                    bt_name = billtype_name_map.get(bt_key, str(bt_code or '-').strip())
+                    bt_id_val = str(b.get('bill_type') if b.get('bill_type') is not None else '').strip()
+                    bt_name = (
+                        str(b.get('bill_type_name') or '').strip()
+                        or billtype_id_map.get(bt_id_val)
+                        or billtype_name_map.get(bt_key)
+                        or str(bt_code or '-').strip()
+                    )
                     pm_raw = str(b.get('payment_mode') or b.get('paymentMethod') or '').strip()
                     is_cred = pm_raw.lower() in ('credit', 'insurance', 'corporate', 'tpa') or is_ip
                     results.append({
