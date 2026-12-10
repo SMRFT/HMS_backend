@@ -1083,6 +1083,25 @@ def _grn_matches_purchase_category(grn, purchase_category):
     return False
 
 
+def _find_duplicate_stores_grn_invoice(vendor_id, invoice_no, exclude_grn_number=None):
+    """Returns existing active, non-cancelled GRN number if the same vendor + invoice_no already exists."""
+    vid = str(vendor_id or '').strip()
+    inv_no = str(invoice_no or '').strip()
+    if not vid or not inv_no:
+        return None
+    from ..dbcollection import hms_db
+    query = {
+        "vendor_id": vid,
+        "invoice_no": {"$regex": f"^{re.escape(inv_no)}$", "$options": "i"},
+        "is_active": {"$ne": False},
+        "is_cancelled": {"$ne": True},
+    }
+    if exclude_grn_number:
+        query["grn_number"] = {"$ne": str(exclude_grn_number).strip()}
+    existing = hms_db['hospital_storesgrn'].find_one(query, {"grn_number": 1, "_id": 0})
+    return (existing.get("grn_number") or "Existing GRN") if existing else None
+
+
 # --- Stores GRN Views ---
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
@@ -1231,6 +1250,17 @@ def stores_grn_list_create(request):
             dept_map = get_department_map_for_grns(queryset)
             serializer = StoresGRNSerializer(queryset, many=True, context={'employee_map': emp_map, 'department_map': dept_map})
             return Response(serializer.data)
+
+        # Prevent duplicate invoice_no for the same vendor
+        if data.get('invoice_no') is not None:
+            data['invoice_no'] = str(data.get('invoice_no') or '').strip()
+        dup_grn_no = _find_duplicate_stores_grn_invoice(data.get('vendor_id'), data.get('invoice_no'))
+        if dup_grn_no:
+            return Response({
+                "error": f"Invoice number '{data.get('invoice_no')}' already exists for this vendor (GRN: {dup_grn_no}).",
+                "already_exists": True,
+                "existing_grn": dup_grn_no,
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         # Auto-generate department-based GRN number (e.g. 27/2627/000001 for Cath Lab, 36/2627/000001 for General Store)
         if not data.get('grn_number'):
@@ -1479,6 +1509,19 @@ def stores_grn_detail(request, pk):
             # If merged list is shorter or equal (i.e. incoming was missing history), use merged
             # which guarantees we never shrink the array
             data['payment_status'] = merged
+
+        if 'invoice_no' in data or 'vendor_id' in data:
+            if 'invoice_no' in data:
+                data['invoice_no'] = str(data.get('invoice_no') or '').strip()
+            check_vendor = data.get('vendor_id') if 'vendor_id' in data else grn.vendor_id
+            check_invoice = data.get('invoice_no') if 'invoice_no' in data else grn.invoice_no
+            dup_grn_no = _find_duplicate_stores_grn_invoice(check_vendor, check_invoice, exclude_grn_number=grn.grn_number)
+            if dup_grn_no:
+                return Response({
+                    "error": f"Invoice number '{check_invoice}' already exists for this vendor (GRN: {dup_grn_no}).",
+                    "already_exists": True,
+                    "existing_grn": dup_grn_no,
+                }, status=status.HTTP_400_BAD_REQUEST)
 
         data['lastmodified_by'] = employee_id
         data['branch_code'] = branch_code
@@ -3447,8 +3490,16 @@ def stores_grn_date_report(request):
     # Sort dates ascending (earliest date first) as requested
     date_list.sort(key=lambda x: str(x['date']))
     for dg in date_list:
-        dg['grns'].sort(key=lambda g: (str(g.get('invoice_date') or g.get('date') or ''), str(g.get('date') or '')))
-        dg['returns'].sort(key=lambda r: str(r.get('date') or ''))
+        dg['grns'].sort(key=lambda g: (
+            str(g.get('vendor_name') or '').strip().lower(),
+            str(g.get('invoice_date') or g.get('date') or ''),
+            str(g.get('date') or ''),
+            str(g.get('grn_number') or ''),
+        ))
+        dg['returns'].sort(key=lambda r: (
+            str(r.get('vendor_name') or '').strip().lower(),
+            str(r.get('date') or ''),
+        ))
 
     summary = {
         'total_dates': len(date_list),
