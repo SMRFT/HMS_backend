@@ -5,6 +5,8 @@ from django.utils import timezone
 from hospital.models import Internship, CommunicationLog
 from bson import Decimal128
 from decimal import Decimal
+from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError
 import json
 import time
 import pytz
@@ -73,6 +75,30 @@ class Command(BaseCommand):
             help='Bypass daily duplicate check and force send report',
         )
 
+    def _acquire_daily_lock(self, lock_coll, lock_id):
+        now_utc = timezone.now()
+        stale_cutoff = now_utc - dt.timedelta(minutes=5)
+        try:
+            lock_coll.insert_one({
+                "_id": lock_id,
+                "status": "in_progress",
+                "created_at": now_utc,
+                "updated_at": now_utc,
+            })
+            return True
+        except DuplicateKeyError:
+            claimed = lock_coll.find_one_and_update(
+                {
+                    "_id": lock_id,
+                    "$or": [
+                        {"status": "failed"},
+                        {"status": "in_progress", "updated_at": {"$lt": stale_cutoff}},
+                    ],
+                },
+                {"$set": {"status": "in_progress", "updated_at": now_utc}},
+            )
+            return claimed is not None
+
     def send_report(self, force=False):
         ist = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist)
@@ -96,6 +122,52 @@ class Command(BaseCommand):
                     )
                 )
                 return
+
+        hr_email = getattr(settings, 'HMS_HR_EMAIL', None) or os.getenv('HMS_HR_EMAIL', 'najmasmrft@gmail.com')
+        hr_password = getattr(settings, 'HMS_HR_EMAIL_PASSWORD', None) or os.getenv('HMS_HR_EMAIL_PASSWORD')
+        if not hr_password:
+            err_msg = "HMS_HR_EMAIL_PASSWORD is not configured; cannot authenticate SMTP."
+            self.stdout.write(self.style.ERROR(err_msg))
+            CommunicationLog.objects.create(
+                patient_id="system_pending_payment",
+                patient_name="System Admin",
+                type="Email",
+                sender=hr_email,
+                recipient="avphr@smrft.org, hr@smrft.org",
+                status="Failed",
+                details=err_msg,
+                template_name="intern_pending_payment",
+                created_by="system",
+                branch_code="system",
+                hospital_code="system"
+            )
+            return
+
+        lock_client = None
+        lock_coll = None
+        lock_id = f"intern_pending_payment:{today_date.isoformat()}"
+        if not force:
+            mongo_host = os.getenv('GLOBAL_DB_HOST')
+            if mongo_host:
+                lock_client = MongoClient(mongo_host)
+                hms_db = lock_client[os.getenv("HMS_DB_NAME", "HMS")]
+                lock_coll = hms_db["hospital_daily_report_locks"]
+                if not self._acquire_daily_lock(lock_coll, lock_id):
+                    lock_client.close()
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"Report already sent or in progress today ({today_date}). Skipping to prevent duplicates."
+                        )
+                    )
+                    return
+
+        try:
+            self._build_and_send_report(hr_email, hr_password, lock_coll, lock_id)
+        finally:
+            if lock_client:
+                lock_client.close()
+
+    def _build_and_send_report(self, hr_email, hr_password, lock_coll=None, lock_id=None):
 
         interns = Internship.objects.filter(is_active__in=[True])
         pending_list = []
@@ -230,8 +302,6 @@ class Command(BaseCommand):
             """
 
         try:
-            hr_email = getattr(settings, 'HMS_HR_EMAIL', None) or os.getenv('HMS_HR_EMAIL', 'najmasmrft@gmail.com')
-            hr_password = getattr(settings, 'HMS_HR_EMAIL_PASSWORD', None) or os.getenv('HMS_HR_EMAIL_PASSWORD')
             from django.core.mail import get_connection
             connection = get_connection(
                 backend=getattr(settings, 'EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend'),
@@ -251,7 +321,14 @@ class Command(BaseCommand):
             )
             email.content_subtype = "html"
             email.send()
-            
+
+            if lock_coll is not None and lock_id:
+                lock_coll.update_one(
+                    {"_id": lock_id},
+                    {"$set": {"status": "sent", "updated_at": timezone.now()}},
+                    upsert=True,
+                )
+
             # Log success to CommunicationLog
             CommunicationLog.objects.create(
                 patient_id="system_pending_payment",
@@ -268,6 +345,12 @@ class Command(BaseCommand):
             )
             self.stdout.write(self.style.SUCCESS(f"Email sent successfully. Count: {len(pending_list)}"))
         except Exception as e:
+            if lock_coll is not None and lock_id:
+                lock_coll.update_one(
+                    {"_id": lock_id},
+                    {"$set": {"status": "failed", "updated_at": timezone.now()}},
+                    upsert=True,
+                )
             # Log failure to CommunicationLog
             CommunicationLog.objects.create(
                 patient_id="system_pending_payment",
