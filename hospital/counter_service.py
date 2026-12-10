@@ -693,11 +693,32 @@ def get_next_pharmacy_item_id():
 
 
 def get_next_vendor_id():
-    """Returns next vendor_id as string, e.g. '838'."""
+    """Returns next unique vendor_id as string, e.g. '1180'."""
     val = get_next_sequence_value(
         "inventory_vendor_id",
         seed_resolver=_resolve_seed_vendor
     )
+    client = None
+    try:
+        client, db = _get_db()
+        col = db["hospital_vendor"]
+        # Guard against stale counter: if val already exists, advance past max existing vendor_id
+        if col.find_one({"vendor_id": {"$in": [str(val), int(val)]}}, {"_id": 1}):
+            max_v = _resolve_seed_vendor(db)
+            next_v = max(max_v, int(val)) + 1
+            while col.find_one({"vendor_id": {"$in": [str(next_v), int(next_v)]}}, {"_id": 1}):
+                next_v += 1
+            db["counters"].update_one(
+                {"_id": "inventory_vendor_id"},
+                {"$set": {"seq": next_v}},
+                upsert=True
+            )
+            val = next_v
+    except Exception:
+        pass
+    finally:
+        if client:
+            client.close()
     return str(val)
 
 
