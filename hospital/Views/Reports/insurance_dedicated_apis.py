@@ -869,6 +869,9 @@ def patient_wise_pharmacy_ip_bill_api(request):
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1144,6 +1147,9 @@ def lab_abstract_api(request):
         traceback.print_exc()
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 # Alias for backwards compatibility with urls.py
 lab_abstract_report_api = lab_abstract_api
 
@@ -1373,6 +1379,9 @@ def occupancy_company_wise_api(request):
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -1728,6 +1737,9 @@ def insurance_bills_status_api(request):
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2078,6 +2090,9 @@ def insurance_branch_dues_api(request):
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -2455,6 +2470,9 @@ def companywise_registration_api(request):
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -3270,6 +3288,9 @@ def insurance_discharge_bill_all_api(request):
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3391,6 +3412,9 @@ def prescription_details_api(request):
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -3939,6 +3963,9 @@ def medicine_abstract_api(request):
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -4518,6 +4545,9 @@ def patient_wise_pharmacy_ip_bill_old_api(request):
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 @api_view(['GET'])
 # @permission_classes([HasRoleAndDataPermission])
 def medicine_abstract_old_api(request):
@@ -4610,6 +4640,306 @@ def medicine_abstract_old_api(request):
                 "total_discount": round(sum(b.get('discount_amount', 0) for b in out_bills), 2),
                 "total_bill_amount": round(sum(b['bill_amount'] for b in out_bills), 2),
             }
+        }, status=status.HTTP_200_OK)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. INSURANCE DISCHARGE PATIENT BILLS SUMMARY API
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def insurance_discharge_bills_summary_api(request):
+    """
+    Insurance Discharge Patient Bills Summary (modeled after Master Accounts Discharge Patient Bills Summary)
+    with Admission Date, Discharge Date, Company/TPA, Gross Bill, Advance Adjusted, Discharge Refund,
+    Cash, Card/Credit, Net Paid, and Payment Mode.
+    """
+    client, hms_db, global_db = get_db()
+    try:
+        from_date_str = request.GET.get('from_date') or request.GET.get('start_date')
+        to_date_str = request.GET.get('to_date') or request.GET.get('end_date')
+        company_filter = (request.GET.get('company_name') or request.GET.get('company') or 'ALL').strip()
+        mode_filter = (request.GET.get('payment_mode') or request.GET.get('mode') or 'ALL').strip().lower()
+
+        dt_start = parse_date(from_date_str)
+        dt_end = parse_date(to_date_str, is_end=True)
+
+        and_conds = [
+            {"is_cancelled": {"$ne": True}},
+            {"status": {"$ne": "Cancelled"}},
+            {
+                "$or": [
+                    {"status": {"$ne": "Estimate"}},
+                    {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+                ]
+            },
+        ]
+        if dt_start and dt_end:
+            dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
+            dt_end_utc = dt_end - timedelta(hours=5, minutes=30)
+            and_conds.append({
+                "$or": [
+                    {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                    {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                ]
+            })
+
+        proj_dbill = {
+            "uhid": 1, "ip_number": 1, "ipNumber": 1, "bill_no": 1, "bill_id": 1, "bill_number": 1,
+            "old_billno": 1, "bill_date": 1, "created_date": 1, "patient_name": 1, "company_name": 1,
+            "insurance_company": 1, "total_amount": 1, "bill_amount": 1, "net_amount": 1,
+            "advance_amount": 1, "settled_amount": 1, "paid_by_patient": 1, "refund_amount": 1,
+            "discharge_refund": 1, "insurance_bill_number": 1, "sh_bill_no": 1, "sh_bill_number": 1,
+            "is_insurance_bill": 1, "customer_type": 1, "payment_method": 1, "payment_mode": 1, "payment_details": 1,
+            "admissionDateTime": 1, "admission_date": 1, "dischargeDateTime": 1, "discharge_date": 1,
+            "status": 1, "is_cancelled": 1, "is_refund": 1, "is_discharge_refund": 1, "_id": 0
+        }
+        bills = list(hms_db['hospital_dischargebilling'].find({"$and": and_conds}, proj_dbill).sort([("bill_date", 1), ("created_date", 1), ("_id", 1)]))
+
+        uhids = list({str(b.get('uhid') or '').strip() for b in bills if b.get('uhid')})
+        ip_nos = list({str(b.get('ip_number') or b.get('ipNumber') or '').strip() for b in bills if (b.get('ip_number') or b.get('ipNumber'))})
+
+        pat_map = {}
+        if uhids:
+            for p in hms_db['hospital_patient'].find({"uhid": {"$in": uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "company_name": 1, "company_code": 1, "_id": 0}):
+                u = str(p.get('uhid') or '').strip()
+                if u:
+                    pat_map[u] = p
+
+        adm_by_ip, adm_by_uhid = {}, {}
+        if ip_nos or uhids:
+            adm_q = {"$or": []}
+            if ip_nos:
+                adm_q["$or"].extend([{"ipNumber": {"$in": ip_nos}}, {"ip_number": {"$in": ip_nos}}])
+            if uhids:
+                adm_q["$or"].append({"uhid": {"$in": uhids}})
+            for a in hms_db['hospital_admission'].find(adm_q, {"ipNumber": 1, "ip_number": 1, "uhid": 1, "insurance_company": 1, "company_name": 1, "company_code": 1, "patientName": 1, "admissionDateTime": 1, "dischargeDateTime": 1, "_id": 0}):
+                ipk = str(a.get('ipNumber') or a.get('ip_number') or '').strip()
+                uk = str(a.get('uhid') or '').strip()
+                if ipk:
+                    adm_by_ip[ipk] = a
+                if uk and uk not in adm_by_uhid:
+                    adm_by_uhid[uk] = a
+
+        claim_by_ip = {}
+        if ip_nos:
+            for c in hms_db['hospital_insuranceclaim'].find({"is_active": {"$ne": False}, "ip_number": {"$in": ip_nos}}, {"ip_number": 1, "insurance_company": 1, "approved_amount": 1, "_id": 0}).sort([("claim_date", -1)]):
+                cip = str(c.get('ip_number') or '').strip()
+                if cip and cip not in claim_by_ip:
+                    claim_by_ip[cip] = c
+
+        def _valid_str(*vals):
+            for v in vals:
+                s = str(v or '').strip()
+                if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip'):
+                    return s
+            return ''
+
+        def _fmt_dt(dt_val, fallback=''):
+            if isinstance(dt_val, datetime):
+                return (dt_val + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y")
+            s = _valid_str(dt_val)
+            return s[:10] if s else fallback
+
+        all_rows = []
+        companies_set = set()
+        for b in bills:
+            uhid = str(b.get('uhid') or '').strip()
+            ip_no = str(b.get('ip_number') or b.get('ipNumber') or '').strip()
+            raw_bill_no = _valid_str(b.get('bill_no'), b.get('bill_number'), b.get('bill_id'), b.get('old_billno'))
+            bill_id = _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), raw_bill_no)
+            if not bill_id and str(b.get('status') or '').strip().lower() == 'estimate':
+                continue
+
+            pat = pat_map.get(uhid, {})
+            adm = (adm_by_ip.get(ip_no) if ip_no else adm_by_uhid.get(uhid)) or {}
+            ins_claim = claim_by_ip.get(ip_no) or {}
+
+            is_explicit_cash = (
+                b.get('is_insurance_bill') is False
+                and not _valid_str(b.get('insurance_bill_number'), b.get('sh_bill_number'), b.get('sh_bill_no'), b.get('company_name'), b.get('insurance_company'))
+                and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                and not ins_claim
+                and not _valid_str(adm.get('insurance_company'), adm.get('company_name'), adm.get('company_code'))
+            )
+            if is_explicit_cash:
+                continue
+
+            raw_comp = _valid_str(
+                b.get('company_name'),
+                b.get('insurance_company'),
+                ins_claim.get('insurance_company'),
+                adm.get('insurance_company'),
+                adm.get('company_name'),
+                adm.get('company_code'),
+            )
+            if not raw_comp and b.get('is_insurance_bill') is not False:
+                raw_comp = _valid_str(pat.get('company_name'), pat.get('company_code'))
+            if bill_id and '-' in str(bill_id):
+                bpfx = str(bill_id).split('-', 1)[0].strip().upper()
+                if bpfx == 'RAILWAYCTSE' and (not raw_comp or raw_comp.strip().upper() == 'RAILWAY'):
+                    raw_comp = 'RAILWAY CTSE'
+
+            comp = resolve_insurance_company_name(hms_db, raw_comp) if raw_comp else ''
+            if not comp or comp.lower() in ('none', 'null', 'n', 'y', '-'):
+                comp = raw_comp if (raw_comp and raw_comp.lower() not in ('y', 'n')) else ''
+
+            is_ins = bool(
+                b.get('is_insurance_bill')
+                or str(b.get('customer_type') or '').upper() == 'INSURANCE'
+                or str(b.get('payment_method') or '').strip().lower() == 'credit'
+                or ins_claim
+                or comp
+            )
+            if not is_ins:
+                continue
+
+            comp = (comp or 'INSURANCE / CREDIT').strip().upper()
+            companies_set.add(comp)
+
+            if company_filter and company_filter.upper() != 'ALL':
+                cf_up = company_filter.strip().upper()
+                resolved_cf = (resolve_insurance_company_name(hms_db, company_filter) or '').strip().upper()
+                if comp != cf_up and (not resolved_cf or comp != resolved_cf):
+                    continue
+
+            b_date = b.get('bill_date') or b.get('created_date')
+            b_date_str = _fmt_dt(b_date)
+            adm_date_str = _fmt_dt(b.get('admissionDateTime') or b.get('admission_date') or adm.get('admissionDateTime') or adm.get('admission_date'), '-')
+            dis_date_str = _fmt_dt(b.get('dischargeDateTime') or b.get('discharge_date') or adm.get('dischargeDateTime') or adm.get('discharge_date'), b_date_str or '-')
+
+            pname = (
+                f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip()
+                or str(b.get('patient_name') or '').strip()
+                or str(adm.get('patientName') or '').strip()
+                or 'GENERAL PATIENT'
+            ).upper()
+
+            pm_raw = str(b.get('payment_mode') or b.get('payment_method') or 'Credit').strip()
+            pm_low = pm_raw.lower()
+
+            gross_amt = clean_num(b.get('total_amount') or b.get('bill_amount') or b.get('net_amount'))
+            adv_adj = clean_num(b.get('advance_amount') or 0.0)
+            ref_amt = abs(clean_num(b.get('discharge_refund') or b.get('refund_amount') or 0.0))
+            is_ref = bool(b.get('is_refund') or b.get('is_discharge_refund') or ref_amt > 0 or 'refund' in pm_low)
+            net_payable = clean_num(b.get('net_amount') if b.get('net_amount') is not None else max(0.0, gross_amt - adv_adj))
+
+            if is_ref:
+                if ref_amt == 0.0:
+                    ref_amt = abs(net_payable or gross_amt)
+                gross_amt = 0.0
+                adv_adj = 0.0
+                cash_amt = -ref_amt
+                card_amt = 0.0
+                credit_amt = 0.0
+                net_paid = -ref_amt
+            else:
+                p_det = b.get('payment_details') if isinstance(b.get('payment_details'), dict) else {}
+                breakdown = p_det.get('breakdown') if isinstance(p_det.get('breakdown'), list) else None
+                if breakdown:
+                    cash_amt = 0.0
+                    card_amt = 0.0
+                    credit_amt = 0.0
+                    for bd in breakdown:
+                        if not isinstance(bd, dict):
+                            continue
+                        bm_m = str(bd.get('method') or '').strip().lower()
+                        bm_a = clean_num(bd.get('Paid_amount') or bd.get('paid_amount') or bd.get('amount') or 0.0)
+                        if 'cash' in bm_m:
+                            cash_amt += bm_a
+                        elif any(k in bm_m for k in ('card', 'upi', 'pos', 'bank', 'online', 'cheque')):
+                            card_amt += bm_a
+                        else:
+                            credit_amt += bm_a
+                    net_paid = cash_amt + card_amt + credit_amt
+                elif any(k in pm_low for k in ('card', 'upi', 'pos', 'bank', 'online', 'cheque')) and 'credit' not in pm_low:
+                    cash_amt = 0.0
+                    card_amt = net_payable if str(b.get('status') or '').strip().lower() == 'paid' else clean_num(p_det.get('Paid_amount') or net_payable)
+                    credit_amt = 0.0
+                    net_paid = card_amt
+                elif 'cash' in pm_low and 'multi' not in pm_low:
+                    cash_amt = net_payable if str(b.get('status') or '').strip().lower() == 'paid' else clean_num(b.get('paid_by_patient') or 0.0)
+                    card_amt = 0.0
+                    credit_amt = max(0.0, net_payable - cash_amt)
+                    net_paid = cash_amt + credit_amt
+                else:
+                    cash_amt = clean_num(b.get('paid_by_patient') or 0.0)
+                    card_amt = 0.0
+                    credit_amt = clean_num(b.get('settled_amount') or ins_claim.get('approved_amount') or max(0.0, net_payable - cash_amt))
+                    net_paid = cash_amt + credit_amt
+
+            if mode_filter and mode_filter not in ('all', 'all payment modes'):
+                if mode_filter in ('refund', 'discharge refund') and not is_ref:
+                    continue
+                elif mode_filter == 'cash' and pm_low != 'cash':
+                    continue
+                elif mode_filter in ('card', 'credit card') and not any(k in pm_low for k in ('card', 'bank', 'pos', 'upi')):
+                    continue
+                elif mode_filter == 'credit' and 'credit' not in pm_low:
+                    continue
+                elif 'multi' in mode_filter and 'multi' not in pm_low:
+                    continue
+                elif mode_filter == 'cheque' and 'cheque' not in pm_low:
+                    continue
+                elif mode_filter not in ('refund', 'discharge refund', 'cash', 'card', 'credit card', 'credit', 'cheque') and 'multi' not in mode_filter and mode_filter not in pm_low:
+                    continue
+
+            all_rows.append({
+                "bill_no": bill_id,
+                "bill_id": bill_id,
+                "date": b_date_str,
+                "bill_date": b_date_str,
+                "admission_date": adm_date_str,
+                "discharge_date": dis_date_str,
+                "ip_number": ip_no,
+                "mr_no": uhid,
+                "uhid": uhid,
+                "patient_name": pname,
+                "company_name": comp,
+                "bill_amount": round(gross_amt, 2),
+                "gross_amount": round(gross_amt, 2),
+                "advance_adjusted": round(adv_adj, 2),
+                "discharge_refund": round(ref_amt, 2),
+                "cash": round(cash_amt, 2),
+                "card": round(card_amt, 2),
+                "credit": round(credit_amt, 2),
+                "net_settlement": round(net_paid, 2),
+                "payment_mode": pm_raw,
+                "status": str(b.get('status') or 'Billed').upper(),
+                "is_refund": is_ref,
+            })
+
+        tot_gross = round(sum(r['bill_amount'] for r in all_rows), 2)
+        tot_adv = round(sum(r['advance_adjusted'] for r in all_rows), 2)
+        tot_ref = round(sum(r['discharge_refund'] for r in all_rows), 2)
+        tot_cash = round(sum(r['cash'] for r in all_rows), 2)
+        tot_card = round(sum(r['card'] for r in all_rows), 2)
+        tot_credit = round(sum(r['credit'] for r in all_rows), 2)
+        tot_net = round(sum(r['net_settlement'] for r in all_rows), 2)
+
+        return Response({
+            "success": True,
+            "report_title": "Insurance Discharge Patient Bills Summary",
+            "count": len(all_rows),
+            "companies": sorted(list(companies_set)),
+            "summary": {
+                "total_gross_bill": tot_gross,
+                "total_advance_adjusted": tot_adv,
+                "total_discharge_refund": tot_ref,
+                "total_cash": tot_cash,
+                "total_card": tot_card,
+                "total_credit": tot_credit,
+                "total_net_settlement": tot_net,
+            },
+            "data": all_rows,
         }, status=status.HTTP_200_OK)
     except Exception as e:
         import traceback

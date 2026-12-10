@@ -868,6 +868,14 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                 'page_id': 533,
                 'permissions': {'Medicine Abstract Report (Old)': 'HMS-RPT-INSURANCE'},
                 'route': '/MedicineAbstractOldReport'
+            },
+            {
+                'description': 'Date-grouped insurance inpatient discharge bills summary with admission & discharge dates, advance adjustments, and cash/credit settlements.',
+                'icon': 'ClipboardList',
+                'name': 'Insurance Discharge Patient Bills Summary',
+                'page_id': 534,
+                'permissions': {'Insurance Discharge Patient Bills Summary': 'HMS-RPT-INSURANCE'},
+                'route': '/InsuranceDischargeBillsSummaryReport'
             }
         ]
     },
@@ -1158,6 +1166,14 @@ DEFAULT_REPORT_GROUPS = [   {   'group': 'Stores Report',
                 'icon': 'ClipboardList',
                 'route': '/MasterDischargeBillsReport',
                 'permissions': {'Discharge Patient Bills Summary': 'HMS-MACC-DISCHARGE-BILLS-RPT'}
+            },
+            {
+                'page_id': 740,
+                'name': 'Insurance Discharge Patient Bills Summary',
+                'description': 'Insurance inpatient discharge bills summary with admission & discharge dates, advance adjustments, cash, card, and credit settlements.',
+                'icon': 'ShieldCheck',
+                'route': '/InsuranceDischargeBillsSummaryReport',
+                'permissions': {'Insurance Discharge Patient Bills Summary': 'HMS-MACC-INS-DISCHARGE-BILLS-RPT'}
             },
             {
                 'page_id': 716,
