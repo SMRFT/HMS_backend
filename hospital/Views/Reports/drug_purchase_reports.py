@@ -570,8 +570,16 @@ def get_drug_date_grn_report_data(hms_db, params):
     # Sort dates ascending (earliest date first) as requested
     dates_list.sort(key=lambda x: str(x.get('date', '')))
     for dg in dates_list:
-        dg["grns"].sort(key=lambda g: (str(g.get('invoice_date') or g.get('date') or ''), str(g.get('date') or '')))
-        dg["returns"].sort(key=lambda r: str(r.get('date') or ''))
+        dg["grns"].sort(key=lambda g: (
+            str(g.get('vendor_name') or '').strip().lower(),
+            str(g.get('invoice_date') or g.get('date') or ''),
+            str(g.get('date') or ''),
+            str(g.get('grn_number') or ''),
+        ))
+        dg["returns"].sort(key=lambda r: (
+            str(r.get('vendor_name') or '').strip().lower(),
+            str(r.get('date') or ''),
+        ))
 
     columns = [
         {"key": "date", "label": "Invoice Date", "width": "120px"},
