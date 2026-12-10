@@ -65,6 +65,7 @@ from .Views import (
     ward_geo_verification,
     outlet_stock_report,
     patient_master,
+    consolidated_bill_analysis,
 )
 from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr
 from .auth import permissions_map
@@ -991,6 +992,9 @@ urlpatterns = [
     # Ward Geo-tagged Bedside Verification
     path('ward-geo-verification/', ward_geo_verification.ward_geo_verification_view, name='ward_geo_verification_view'),
     path('ward-geo-verification/photo/<str:file_id>/', ward_geo_verification.stream_geo_photo, name='stream_geo_photo'),
+
+    # Consolidated IP Bill Analysis (Advance + Pharmacy + Investigation Cash & Credit)
+    path('consolidated-bill-analysis/', consolidated_bill_analysis.consolidated_bill_analysis_view, name='consolidated_bill_analysis'),
 ]
 
 
