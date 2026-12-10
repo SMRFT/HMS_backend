@@ -1887,8 +1887,8 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                 return _json.loads(_json.dumps(parsed, default=str))
 
             def _is_auto_cleaned_room(room_no):
-                rn = str(room_no or "").strip().upper()
-                return rn == "DLS" or any(k in rn for k in ("CHEMO", "DAYCARE", "DIALYSIS"))
+                rn = re.sub(r'[\s\-_]+', '', str(room_no or '')).upper()
+                return rn == "DLS" or any(k in rn for k in ("CHEMO", "DAYCARE", "DIALYSIS", "DYLS"))
 
             # Update room_details (strictly as native array)
             room_details = parse_json_field(adm.room_details)

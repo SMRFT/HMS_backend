@@ -101,6 +101,11 @@ def _save_admission(adm, room_details, shifting_details, advance_payments):
         print(f"[_save_admission] Mongo sync failed for {adm.ipNumber}: {ex}")
 
 
+def _is_auto_cleaned_room(room_no):
+    rn = re.sub(r'[\s\-_]+', '', str(room_no or '')).upper()
+    return rn == "DLS" or any(k in rn for k in ("CHEMO", "DAYCARE", "DIALYSIS", "DYLS"))
+
+
 def _clean_room_str(s):
     return re.sub(r'[\s\-_]+', '', str(s or '')).upper()
 
@@ -1398,7 +1403,7 @@ def room_enquiry_view(request):
 
                 canonical_room = room_resolver(raw_room)
                 is_room_active = is_active_adm and bool(shift.get("is_roomActive", False))
-                is_cleaned     = bool(shift.get("is_roomCleaned", False))
+                is_cleaned     = bool(shift.get("is_roomCleaned", False)) or _is_auto_cleaned_room(canonical_room or raw_room)
                 shift_id_val   = str(shift.get("shifting_id") or "")
 
                 if active_shift and shift == active_shift:
@@ -1437,7 +1442,7 @@ def room_enquiry_view(request):
 
                 canonical_room = room_resolver(raw_room)
                 is_room_active = is_active_adm and bool(entry.get("is_roomActive", False))
-                is_cleaned     = bool(entry.get("is_roomCleaned", False))
+                is_cleaned     = bool(entry.get("is_roomCleaned", False)) or _is_auto_cleaned_room(canonical_room or raw_room)
                 entry_id_val   = str(entry.get("room_entry_id") or "")
 
                 if is_room_active:
@@ -2489,7 +2494,7 @@ def room_shifting_view(request):
                                     {"success": False, "error": f"Room {new_room} / Bed {new_bed} is currently occupied by IP {other_ip}."},
                                     status=status.HTTP_409_CONFLICT,
                                 )
-                        elif not s.get("is_roomCleaned", False):
+                        elif not s.get("is_roomCleaned", False) and not _is_auto_cleaned_room(new_room):
                             return Response(
                                 {"success": False, "error": f"Room {new_room} / Bed {new_bed} is not cleaned yet. Please mark it clean in Room Enquiry first."},
                                 status=status.HTTP_400_BAD_REQUEST,
@@ -2506,7 +2511,7 @@ def room_shifting_view(request):
                                     {"success": False, "error": f"Room {new_room} / Bed {new_bed} is currently occupied by IP {other_ip}."},
                                     status=status.HTTP_409_CONFLICT,
                                 )
-                        elif not d.get("is_roomCleaned", False):
+                        elif not d.get("is_roomCleaned", False) and not _is_auto_cleaned_room(new_room):
                             return Response(
                                 {"success": False, "error": f"Room {new_room} / Bed {new_bed} is not cleaned yet. Please mark it clean in Room Enquiry first."},
                                 status=status.HTTP_400_BAD_REQUEST,
@@ -2576,6 +2581,8 @@ def room_shifting_view(request):
                 if obj.get("is_roomActive"):
                     obj["is_roomActive"] = False
                     obj["endDateTime"]   = now_iso
+                    if _is_auto_cleaned_room(obj.get("roomNo") or obj.get("roomNumber")):
+                        obj["is_roomCleaned"] = True
                 updated_room_details.append(obj)
 
             updated_room_details.append({
@@ -2598,6 +2605,8 @@ def room_shifting_view(request):
                 if obj.get("is_roomActive"):
                     obj["is_roomActive"] = False
                     obj["endDateTime"]   = now_iso
+                    if _is_auto_cleaned_room(obj.get("newRoomNo") or obj.get("roomNo")):
+                        obj["is_roomCleaned"] = True
                 cleaned_shiftings.append(obj)
 
             new_shifting_id = generate_shifting_id(existing_shiftings)
@@ -2720,6 +2729,8 @@ def room_shifting_detail_view(request, ip_number):
         if str(obj.get("shifting_id", "")) == shifting_id:
             obj["is_roomActive"]      = False
             obj["endDateTime"]        = now_iso
+            if _is_auto_cleaned_room(obj.get("newRoomNo") or obj.get("roomNo")):
+                obj["is_roomCleaned"] = True
             obj["lastmodified_by"]    = str(user_id)
             obj["lastmodified_date"]  = now_iso
             old_room_no = str(obj.get("newRoomNo", ""))
@@ -2754,6 +2765,8 @@ def room_shifting_detail_view(request, ip_number):
         if obj.get("is_roomActive"):
             obj["is_roomActive"] = False
             obj["endDateTime"]   = now_iso
+            if _is_auto_cleaned_room(obj.get("roomNo") or obj.get("roomNumber")):
+                obj["is_roomCleaned"] = True
         updated_rooms.append(obj)
 
     admission.roomShitingDetails = updated_shiftings
