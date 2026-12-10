@@ -2781,3 +2781,198 @@ def pharmacy_item_purchase_history(request):
     except Exception as e:
         logger.error("[pharmacy_item_purchase_history] %s", e, exc_info=True)
         return Response({"success": False, "error": str(e)}, status=500)
+
+
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def outlet_stock_list(request):
+    """
+    List current pharmacy stock & available batches by outlet (IP, OP, Drug Purchase)
+    with medicine name, batch, HSN, available stock, MRP, taxable amount, CGST/SGST % and amounts.
+    """
+    try:
+        outlet_param = str(request.GET.get("outlet_code") or "ALL").strip().upper()
+        stock_filter = str(request.GET.get("stock_filter") or "available").strip().lower()
+        search_q = str(request.GET.get("search") or "").strip()
+        page = max(1, int(request.GET.get("page", 1)))
+        page_size = min(500, max(1, int(request.GET.get("page_size", 50))))
+
+        _, db = get_hms_db()
+
+        outlet_names = {
+            "OLET001": "IP PHARMACY",
+            "OLET002": "OP PHARMACY",
+            "OLET006": "DRUG PURCHASE",
+        }
+        for o in db["hospital_outlets"].find(
+            {"outlet_code": {"$in": ["OLET001", "OLET002", "OLET006"]}},
+            {"outlet_code": 1, "outlet_name": 1, "_id": 0},
+        ):
+            oc = str(o.get("outlet_code") or "").strip().upper()
+            if oc and o.get("outlet_name"):
+                outlet_names[oc] = str(o["outlet_name"]).strip()
+
+        stock_query = {}
+        if outlet_param and outlet_param != "ALL":
+            stock_query["outlet_code"] = outlet_param
+        else:
+            stock_query["outlet_code"] = {"$in": ["OLET001", "OLET002", "OLET006"]}
+
+        if search_q:
+            rgx = {"$regex": re.escape(search_q), "$options": "i"}
+            matched_items = list(db["hospital_pharmacyitem"].find(
+                {"$or": [{"item_name": rgx}, {"hsn": rgx}]},
+                {"item_id": 1, "_id": 0},
+            ))
+            matched_iids = []
+            for m in matched_items:
+                iid = m.get("item_id")
+                if iid is not None:
+                    matched_iids.append(iid)
+                    matched_iids.append(str(iid))
+            or_search = [
+                {"batch_number": rgx},
+                {"grn_number": rgx},
+            ]
+            if matched_iids:
+                or_search.append({"item_id": {"$in": matched_iids}})
+            if search_q.isdigit():
+                or_search.append({"item_id": {"$in": [int(search_q), search_q]}})
+            stock_query["$or"] = or_search
+
+        projection = {
+            "_id": 0,
+            "stock_id": 1,
+            "outlet_code": 1,
+            "item_id": 1,
+            "batch_number": 1,
+            "expiry_date": 1,
+            "grn_number": 1,
+            "mrp": 1,
+            "Selling_Price": 1,
+            "selling_price": 1,
+            "total_stock": 1,
+            "sold_quantity": 1,
+            "transferred_out_quantity": 1,
+            "grn_return_quantity": 1,
+            "blocked_quantity": 1,
+            "sales_return_quantity": 1,
+            "CGST_Percentage": 1,
+            "SGST_Percentage": 1,
+            "CGST_Amt": 1,
+            "SGST_Amt": 1,
+            "cgst_percent": 1,
+            "sgst_percent": 1,
+            "cgst_amt": 1,
+            "sgst_amt": 1,
+        }
+        raw_stocks = list(db["hospital_pharmacystock"].find(stock_query, projection))
+
+        # Prefetch item_name & hsn from hospital_pharmacyitem
+        item_ids_all = []
+        for s in raw_stocks:
+            iid = s.get("item_id")
+            if iid is not None:
+                item_ids_all.append(iid)
+                item_ids_all.append(str(iid))
+        item_map = {}
+        if item_ids_all:
+            for p in db["hospital_pharmacyitem"].find(
+                {"item_id": {"$in": list(set(item_ids_all))}},
+                {"item_id": 1, "item_name": 1, "hsn": 1, "_id": 0},
+            ):
+                item_map[str(p.get("item_id"))] = p
+
+        def _num(val, default=0.0):
+            if val is None or val == "":
+                return default
+            try:
+                return float(str(val))
+            except (ValueError, TypeError):
+                return default
+
+        records = []
+        total_avail_qty = 0.0
+        total_taxable_val = 0.0
+        total_mrp_val = 0.0
+
+        for s in raw_stocks:
+            tot = _num(s.get("total_stock"))
+            sold = _num(s.get("sold_quantity"))
+            trans = _num(s.get("transferred_out_quantity"))
+            grn_ret = _num(s.get("grn_return_quantity"))
+            blk = _num(s.get("blocked_quantity"))
+            s_ret = _num(s.get("sales_return_quantity"))
+            avail = round(tot - sold - trans - grn_ret - blk + s_ret, 2)
+
+            if stock_filter == "available" and avail <= 0:
+                continue
+            if stock_filter == "zero" and avail > 0:
+                continue
+
+            iid_str = str(s.get("item_id") or "")
+            p_info = item_map.get(iid_str) or {}
+            item_name = str(p_info.get("item_name") or f"Item #{iid_str}").strip()
+            hsn = str(p_info.get("hsn") or "—").strip() or "—"
+
+            mrp = round(_num(s.get("mrp")), 2)
+            taxable = round(_num(s.get("Selling_Price") if s.get("Selling_Price") is not None else s.get("selling_price")), 2)
+            cgst_pct = round(_num(s.get("CGST_Percentage") if s.get("CGST_Percentage") is not None else s.get("cgst_percent")), 2)
+            sgst_pct = round(_num(s.get("SGST_Percentage") if s.get("SGST_Percentage") is not None else s.get("sgst_percent")), 2)
+            cgst_amt = round(_num(s.get("CGST_Amt") if s.get("CGST_Amt") is not None else s.get("cgst_amt")), 2)
+            sgst_amt = round(_num(s.get("SGST_Amt") if s.get("SGST_Amt") is not None else s.get("sgst_amt")), 2)
+
+            exp = s.get("expiry_date")
+            exp_str = exp.strftime("%m/%Y") if hasattr(exp, "strftime") else (str(exp)[:7] if exp else "—")
+
+            oc = str(s.get("outlet_code") or "").strip().upper()
+            if avail > 0:
+                total_avail_qty += avail
+                total_taxable_val += taxable * avail
+                total_mrp_val += mrp * avail
+
+            records.append({
+                "stock_id": s.get("stock_id"),
+                "outlet_code": oc,
+                "outlet_name": outlet_names.get(oc, oc),
+                "item_id": s.get("item_id"),
+                "item_name": item_name,
+                "hsn": hsn,
+                "batch_number": str(s.get("batch_number") or "—").strip(),
+                "expiry_date": exp_str,
+                "grn_number": str(s.get("grn_number") or "—").strip(),
+                "available_stock": int(avail) if avail.is_integer() else avail,
+                "total_stock": int(tot) if tot.is_integer() else tot,
+                "mrp": mrp,
+                "taxable_amount": taxable,
+                "cgst_percent": cgst_pct,
+                "sgst_percent": sgst_pct,
+                "cgst_amount": cgst_amt,
+                "sgst_amount": sgst_amt,
+            })
+
+        records.sort(key=lambda r: (r["item_name"].upper(), r["outlet_code"], r["batch_number"]))
+
+        total_records = len(records)
+        import math
+        total_pages = max(1, math.ceil(total_records / page_size))
+        start = (page - 1) * page_size
+        paged = records[start:start + page_size]
+
+        return Response({
+            "success": True,
+            "total_records": total_records,
+            "total_pages": total_pages,
+            "current_page": page,
+            "page_size": page_size,
+            "summary": {
+                "total_batches": total_records,
+                "total_available_qty": int(total_avail_qty) if total_avail_qty.is_integer() else round(total_avail_qty, 2),
+                "total_taxable_value": round(total_taxable_val, 2),
+                "total_mrp_value": round(total_mrp_val, 2),
+            },
+            "records": paged,
+        })
+    except Exception as e:
+        logger.error("[outlet_stock_list] %s", e, exc_info=True)
+        return Response({"success": False, "error": str(e)}, status=500)

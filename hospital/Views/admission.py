@@ -855,7 +855,7 @@ def get_next_ip_number(request):
         client, hms_db = _get_hms_db()
         try:
             room_val = request.GET.get("roomNo") or request.GET.get("room_no") or request.GET.get("room") or ""
-            is_daycare = any(k in str(room_val).strip().upper() for k in ["DAYCARE", "DAY CARE", "CHEMO", "DIALYSIS"])
+            is_daycare = _is_auto_cleaned_room(room_val)
             # Read-only preview: do NOT increment the counter when opening the form
             next_ip = peek_next_admission_ip(db_instance=hms_db, is_daycare=is_daycare)
         finally:
@@ -876,6 +876,11 @@ def get_next_ip_number(request):
 # ─────────────────────────────────────────────────────────────────────────────
 # ROOM NUMBER NORMALIZATION HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
+def _is_auto_cleaned_room(room_no):
+    rn = re.sub(r'[\s\-_]+', '', str(room_no or '')).upper()
+    return rn == "DLS" or any(k in rn for k in ("CHEMO", "DAYCARE", "DIALYSIS", "DYLS"))
+
+
 def _clean_room_str(s):
     return re.sub(r'[\s\-_]+', '', str(s or '')).upper()
 
@@ -1103,7 +1108,7 @@ def search_rooms(request):
                     continue
                 canonical_room = room_resolver(raw_room)
                 s_active  = is_active_adm and bool(shift.get("is_roomActive",  False))
-                s_cleaned = bool(shift.get("is_roomCleaned", False))
+                s_cleaned = bool(shift.get("is_roomCleaned", False)) or _is_auto_cleaned_room(canonical_room or raw_room)
                 if active_shift and shift == active_shift:
                     status = "Occupied"; patient_data = patient_info
                 elif s_cleaned:
@@ -1126,7 +1131,7 @@ def search_rooms(request):
                     continue
                 canonical_room = room_resolver(raw_room)
                 e_active  = is_active_adm and bool(entry.get("is_roomActive",  False))
-                e_cleaned = bool(entry.get("is_roomCleaned", False))
+                e_cleaned = bool(entry.get("is_roomCleaned", False)) or _is_auto_cleaned_room(canonical_room or raw_room)
                 if e_active:
                     status = "Occupied"; patient_data = patient_info
                 elif e_cleaned:
@@ -1746,9 +1751,9 @@ def admission_view(request):
             attender_relationship = str(data.get("attender_relationship") or data.get("attenderRelationship") or data.get("relationship") or "").strip() or None
             attender_phone = str(data.get("attender_phone") or data.get("attenderPhone") or "").strip() or None
 
-            # Room type check for Daycare / Chemo / Dialysis series
+            # Room type check for Daycare / Chemo / Dialysis / DYLS-132 series
             room_no_str = str(data.get("roomNo") or "").strip().upper()
-            is_daycare_series = any(k in room_no_str for k in ["DAYCARE", "DAY CARE", "CHEMO", "DIALYSIS"])
+            is_daycare_series = _is_auto_cleaned_room(room_no_str)
 
             # Assign sequential IP number only right before creating the admission record
             _ip_client, _ip_db = _get_hms_db()
@@ -2149,7 +2154,7 @@ def admission_detail(request, ipNumber):
                 # Daycare Insurance check on edit
                 curr_room_str = str(new_room_no or (rd[0].get("roomNo") if rd and isinstance(rd[0], dict) else "")).strip().upper()
                 is_ins_cust = str(getattr(adm, "customer_type", "") or "").strip().lower() == "insurance"
-                is_dc_room = any(k in curr_room_str for k in ["DAYCARE", "DAY CARE", "CHEMO", "DIALYSIS"])
+                is_dc_room = _is_auto_cleaned_room(curr_room_str)
                 is_dc_flag = str(data.get("is_day_care") or "").strip().lower() in ["true", "1"]
                 if (is_ins_cust and is_dc_room) or is_dc_flag:
                     adm.is_day_care = True

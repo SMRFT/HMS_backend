@@ -268,12 +268,38 @@ def get_grn_items(request):
             "branch_code": branch_code,
             "grn_number": grn_number,
         }))
+        if not stock_docs:
+            stock_docs = list(hms_db["hospital_pharmacystock"].find({
+                "hospital_code": hospital_code,
+                "branch_code": branch_code,
+                "grn_number": {"$regex": f"^{re.escape(grn_number)}$", "$options": "i"},
+            }))
+
+        grn_item_price_map = {}
+        if grn_doc:
+            g_items = grn_doc.get("items") or []
+            if isinstance(g_items, str):
+                try:
+                    g_items = json.loads(g_items)
+                except Exception:
+                    g_items = []
+            for gi in (g_items if isinstance(g_items, list) else []):
+                if not isinstance(gi, dict):
+                    continue
+                gi_batch = str(gi.get("batch") or gi.get("batch_number") or "").strip().upper()
+                gi_iid = str(gi.get("item_id") or "").strip()
+                gi_val = gi.get("unit_price") or gi.get("purchase_cost") or gi.get("rate") or 0
+                if gi_batch:
+                    grn_item_price_map[(gi_iid, gi_batch)] = _dec(gi_val)
+                    grn_item_price_map[("", gi_batch)] = _dec(gi_val)
 
         item_ids = list({_int(s.get("item_id")) for s in stock_docs if s.get("item_id") is not None})
         item_map = {}
+        hsn_map = {}
         if item_ids:
-            for itm in hms_db["hospital_pharmacyitem"].find({"item_id": {"$in": item_ids}}, {"item_id": 1, "item_name": 1}):
+            for itm in hms_db["hospital_pharmacyitem"].find({"item_id": {"$in": item_ids}}, {"item_id": 1, "item_name": 1, "hsn": 1}):
                 item_map[str(itm.get("item_id"))] = itm.get("item_name", "")
+                hsn_map[str(itm.get("item_id"))] = str(itm.get("hsn") or "")
 
         results = []
         for s in stock_docs:
@@ -286,7 +312,9 @@ def get_grn_items(request):
             available = total - sold - trans_out - grn_ret - blocked + sales_ret
 
             iid = str(s.get("item_id", ""))
-            hsn = str(s.get("hsn_code", "") or s.get("hsn", "") or "")
+            hsn = str(s.get("hsn_code", "") or s.get("hsn", "") or hsn_map.get(iid, "") or "")
+            b_up = str(s.get("batch_number", "") or "").strip().upper()
+            unit_p = grn_item_price_map.get((iid, b_up)) or grn_item_price_map.get(("", b_up)) or _dec(s.get("Selling_Price") or s.get("selling_price") or 0)
 
             exp = s.get("expiry_date")
             try:
@@ -303,6 +331,7 @@ def get_grn_items(request):
                 "expiry_date":   exp_str,
                 "mrp":           str(_dec(s.get("mrp", 0))),
                 "Selling_Price": str(_dec(s.get("Selling_Price") or s.get("selling_price") or 0)),
+                "unit_price":    str(unit_p),
                 "total_stock":   total,
                 "available_qty": available,
                 "outlet_code":   str(s.get("outlet_code", "") or ""),
@@ -504,13 +533,23 @@ def purchase_return_view(request, pk=None):
             return Response({"success": False, "error": "At least one item is required"}, status=400)
 
         grn_numbers = set(str(item.get("grn_number", "")).strip() for item in raw_items)
-        if "" in grn_numbers: grn_numbers.remove("")
+        grn_numbers.discard("")
+        stock_ids = {_int(item.get("stock_id")) for item in raw_items if item.get("stock_id") not in (None, "")}
+        item_ids_q = {_int(item.get("item_id")) for item in raw_items if item.get("item_id") not in (None, "")}
+
+        stock_q = Q()
+        if grn_numbers:
+            stock_q |= Q(grn_number__in=grn_numbers)
+        if stock_ids:
+            stock_q |= Q(stock_id__in=stock_ids)
+        if item_ids_q:
+            stock_q |= Q(item_id__in=item_ids_q)
 
         all_stocks = list(PharmacyStock.objects.filter(
+            stock_q,
             hospital_code=hospital_code,
             branch_code=branch_code,
-            grn_number__in=grn_numbers,
-        ))
+        )) if (grn_numbers or stock_ids or item_ids_q) else []
 
         # Build item_name map for storing names in the document
         item_ids_in_request = {str(item.get("item_id", "")) for item in raw_items}
@@ -554,12 +593,23 @@ def purchase_return_view(request, pk=None):
                 if stock_id and str(getattr(s, "stock_id", "")) == stock_id:
                     source = s
                     break
-                if (
-                    str(getattr(s, "item_id",      "")) == item_id
-                    and str(getattr(s, "batch_number", "")).strip() == batch_number
-                ):
-                    source = s
-                    break
+            if source is None:
+                for s in all_stocks:
+                    if (
+                        str(getattr(s, "item_id", "")) == item_id
+                        and str(getattr(s, "batch_number", "")).strip() == batch_number
+                        and (not outlet_code_body or str(getattr(s, "outlet_code", "")).strip() == outlet_code_body)
+                    ):
+                        source = s
+                        break
+            if source is None:
+                for s in all_stocks:
+                    if (
+                        str(getattr(s, "item_id", "")) == item_id
+                        and str(getattr(s, "batch_number", "")).strip() == batch_number
+                    ):
+                        source = s
+                        break
 
             if source is None:
                 errors.append(
@@ -575,7 +625,14 @@ def purchase_return_view(request, pk=None):
                 )
                 continue
 
-            line_total = price * Decimal(str(return_qty))
+            raw_amt = item.get("amount")
+            if raw_amt not in (None, ""):
+                line_total = _dec(raw_amt)
+                if line_total < 0:
+                    errors.append(f"Item {idx + 1}: amount must be >= 0")
+                    continue
+            else:
+                line_total = price * Decimal(str(return_qty))
             total_return_amount += line_total
 
             processed_items.append({
@@ -585,8 +642,9 @@ def purchase_return_view(request, pk=None):
                 "batch_number":    batch_number,
                 "return_qty":      return_qty,
                 "price":           float(price),
+                "amount":          float(line_total.quantize(Decimal("0.01"))),
                 "cause_of_return": cause_of_return,
-                "grn_number":      str(item.get("grn_number", "")).strip(),
+                "grn_number":      str(item.get("grn_number", "") or getattr(source, "grn_number", "") or "").strip(),
             })
 
         if errors:
@@ -611,6 +669,21 @@ def purchase_return_view(request, pk=None):
             status="Pending",
             return_remark=str(data.get("return_remark", "")).strip()
         )
+
+        vendor_id_val = str(data.get("vendor_id") or "").strip()
+        vendor_name_val = str(data.get("vendor_name") or "").strip()
+        if vendor_id_val or vendor_name_val:
+            try:
+                client, hms_db = get_hms_db()
+                hms_db["hospital_purchasereturn"].update_one(
+                    {"purchase_return_bill_no": bill_no},
+                    {"$set": {
+                        "vendor_id": vendor_id_val,
+                        "vendor_name": vendor_name_val,
+                    }}
+                )
+            except Exception:
+                pass
 
         return Response({
             "success": True,
