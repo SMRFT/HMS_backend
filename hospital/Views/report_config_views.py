@@ -103,6 +103,17 @@ def serialize_doc(doc):
                 'permissions': {'Stock and Sale Report': 'HMS-P-DPRD'}
             })
 
+    elif str(group_name).strip().lower() in ['insurance reports', 'insurance report'] or str(group_id).strip() == '5':
+        if not any(p.get('route') == '/InsuranceDischargeBillsSummaryReport' for p in pages):
+            pages.append({
+                'page_id': 534,
+                'name': 'Insurance Discharge Patient Bills Summary',
+                'route': '/InsuranceDischargeBillsSummaryReport',
+                'icon': 'ClipboardList',
+                'description': 'Date-grouped insurance inpatient discharge bills summary with admission & discharge dates, advance adjustments, and cash/credit settlements.',
+                'permissions': {'Insurance Discharge Patient Bills Summary': 'HMS-RPT-INSURANCE'}
+            })
+
     elif str(group_name).strip().lower() in ['front office reports', 'front office'] or str(group_id).strip() == '4':
         fo_extra_pages = [
             {
@@ -182,6 +193,20 @@ def serialize_doc(doc):
                 pages.insert(bw_idx + 1, cons_card)
             else:
                 pages.append(cons_card)
+        if not any(p.get('route') == '/InsuranceDischargeBillsSummaryReport' for p in pages):
+            ins_dis_card = {
+                'page_id': 740,
+                'name': 'Insurance Discharge Patient Bills Summary',
+                'description': 'Insurance inpatient discharge bills summary with admission & discharge dates, advance adjustments, cash, card, and credit settlements.',
+                'icon': 'ShieldCheck',
+                'route': '/InsuranceDischargeBillsSummaryReport',
+                'permissions': {'Insurance Discharge Patient Bills Summary': 'HMS-MACC-INS-DISCHARGE-BILLS-RPT'}
+            }
+            db_idx = next((i for i, p in enumerate(pages) if p.get('route') == '/MasterDischargeBillsReport'), -1)
+            if db_idx != -1:
+                pages.insert(db_idx + 1, ins_dis_card)
+            else:
+                pages.append(ins_dis_card)
 
     d['pages'] = pages
 

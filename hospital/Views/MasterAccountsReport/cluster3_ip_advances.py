@@ -102,143 +102,227 @@ def insurance_advance_registration_api(request):
             f_d = parse_date(f_str) if f_str else None
             t_d = parse_date(t_str, is_end=True) if t_str else None
             
-            # Lookup insurance provider map
+            # Lookup insurance provider map (both code -> canonical name and lowercase name -> (canonical name, code))
             ins_docs = list(db["hospital_insuranceprovider"].find({}, {"company_code": 1, "company_name": 1}))
             ins_code_map = {}
+            ins_name_canon = {}
             ins_name_to_code = {}
             for p in ins_docs:
                 c_code = str(p.get("company_code") or "").strip()
                 c_name = str(p.get("company_name") or "").strip()
-                if c_code:
-                    ins_code_map[c_code] = c_name
                 if c_name:
-                    ins_name_to_code[c_name.lower()] = c_code
-            
-            # Query discharge bills in date range with insurance
-            q = {"is_cancelled": False}
+                    canon = c_name.upper()
+                    ins_name_canon[c_name.lower()] = canon
+                    if c_code:
+                        ins_code_map[c_code] = canon
+                        ins_name_to_code[canon.lower()] = c_code
+
+            def _valid_str(*vals):
+                for v in vals:
+                    s = str(v or "").strip()
+                    if s and s.lower() not in ("none", "null", "undefined", "n", "y", "-", "general", "self", "general ip"):
+                        return s
+                return ""
+
+            # Query discharge bills in date range (include cancelled; exclude Estimates without insurance_bill_number)
+            and_conds = [
+                {
+                    "$or": [
+                        {"status": {"$ne": "Estimate"}},
+                        {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+                    ]
+                },
+            ]
             if outlet_filter and outlet_filter != "all":
-                q["$or"] = [{"outlet_code": outlet_filter}, {"outlet": outlet_filter}, {"SelectedOutlet": outlet_filter}]
+                and_conds.append({"$or": [{"outlet_code": outlet_filter}, {"outlet": outlet_filter}, {"SelectedOutlet": outlet_filter}]})
             if f_d or t_d:
                 df = {}
-                if f_d: df["$gte"] = f_d - timedelta(hours=5, minutes=30)
-                if t_d: df["$lte"] = t_d - timedelta(hours=5, minutes=30)
-                date_filter = [{"bill_date": df}, {"created_date": df}]
-                if "$or" in q:
-                    q["$and"] = [{"$or": q.pop("$or")}, {"$or": date_filter}]
-                else:
-                    q["$or"] = date_filter
-                
-            dis_docs = list(db["hospital_dischargebilling"].find(q).sort("created_date", -1))
-            
-            # Admissions lookup
-            ip_nums = list(set([str(d.get("ip_number")) for d in dis_docs if d.get("ip_number")]))
-            uhids = list(set([str(d.get("uhid")) for d in dis_docs if d.get("uhid")]))
-            
-            adm_docs = list(db["hospital_admission"].find({
-                "$or": [{"ipNumber": {"$in": ip_nums}}, {"ip_number": {"$in": ip_nums}}, {"uhid": {"$in": uhids}}]
-            }))
-            adm_map = {}
-            for a in adm_docs:
-                if a.get("ipNumber"): adm_map[a["ipNumber"]] = a
-                if a.get("ip_number"): adm_map[a["ip_number"]] = a
-                if a.get("uhid"): adm_map[a["uhid"]] = a
-                
-            # Patients lookup
-            pat_docs = list(db["hospital_patient"].find({"uhid": {"$in": uhids}}))
+                if f_d:
+                    df["$gte"] = f_d - timedelta(hours=5, minutes=30)
+                if t_d:
+                    df["$lte"] = t_d - timedelta(hours=5, minutes=30)
+                and_conds.append({"$or": [{"bill_date": df}, {"created_date": df}]})
+
+            dis_docs = list(db["hospital_dischargebilling"].find({"$and": and_conds}).sort([("bill_date", 1), ("created_date", 1), ("_id", 1)]))
+
+            # Admissions, claims, and patients lookup (strictly match admission & claim by IP when IP exists)
+            ip_nums = list({str(d.get("ip_number") or d.get("ipNumber") or "").strip() for d in dis_docs if (d.get("ip_number") or d.get("ipNumber"))})
+            uhids = list({str(d.get("uhid") or "").strip() for d in dis_docs if d.get("uhid")})
+
+            adm_by_ip, adm_by_uhid = {}, {}
+            if ip_nums or uhids:
+                adm_or = []
+                if ip_nums:
+                    adm_or.extend([{"ipNumber": {"$in": ip_nums}}, {"ip_number": {"$in": ip_nums}}])
+                if uhids:
+                    adm_or.append({"uhid": {"$in": uhids}})
+                for a in db["hospital_admission"].find({"$or": adm_or}):
+                    ipk = str(a.get("ipNumber") or a.get("ip_number") or "").strip()
+                    uk = str(a.get("uhid") or "").strip()
+                    if ipk:
+                        adm_by_ip[ipk] = a
+                    if uk and uk not in adm_by_uhid:
+                        adm_by_uhid[uk] = a
+
+            claim_by_ip = {}
+            if ip_nums:
+                for c in db["hospital_insuranceclaim"].find({"is_active": {"$ne": False}, "ip_number": {"$in": ip_nums}}).sort([("claim_date", -1)]):
+                    cip = str(c.get("ip_number") or "").strip()
+                    if cip and cip not in claim_by_ip:
+                        claim_by_ip[cip] = c
+
+            pat_docs = list(db["hospital_patient"].find({"uhid": {"$in": uhids}})) if uhids else []
             pat_map = {p["uhid"]: f"{p.get('firstName', '')} {p.get('lastName', '')}".strip() for p in pat_docs if p.get("uhid")}
-            
-            records = []
+
+            all_records = []
             for d in dis_docs:
-                ip_n = str(d.get("ip_number") or "")
-                uhid_n = str(d.get("uhid") or "")
-                adm = adm_map.get(ip_n) or adm_map.get(uhid_n) or {}
-                
-                is_ins = (
-                    d.get("is_insurance_bill") is True or
-                    str(adm.get("customer_type") or "").upper() == "INSURANCE" or
-                    bool(adm.get("insurance_company") or d.get("company_name"))
+                ip_n = str(d.get("ip_number") or d.get("ipNumber") or "").strip()
+                uhid_n = str(d.get("uhid") or "").strip()
+                adm = (adm_by_ip.get(ip_n) if ip_n else adm_by_uhid.get(uhid_n)) or {}
+                ins_claim = claim_by_ip.get(ip_n) or {}
+
+                raw_bill_no = _valid_str(d.get("bill_no"), d.get("bill_number"), d.get("bill_id"), d.get("old_billno"))
+                sh_bill_no = _valid_str(d.get("insurance_bill_number"), d.get("sh_bill_number"), d.get("sh_bill_no"), raw_bill_no)
+                if not sh_bill_no and str(d.get("status") or "").strip().lower() == "estimate":
+                    continue
+
+                # Exclude explicit cash/general bills
+                is_explicit_cash = (
+                    d.get("is_insurance_bill") is False
+                    and not _valid_str(d.get("insurance_bill_number"), d.get("sh_bill_number"), d.get("sh_bill_no"), d.get("company_name"), d.get("insurance_company"))
+                    and str(d.get("customer_type") or "").strip().upper() in ("GENERAL", "GENERAL IP", "CASH", "SELF", "PRIVATE", "")
+                    and str(d.get("payment_method") or "").strip().lower() not in ("credit", "insurance")
+                    and not ins_claim
+                    and not _valid_str(adm.get("insurance_company"), adm.get("company_name"), adm.get("company_code"))
+                )
+                if is_explicit_cash:
+                    continue
+
+                raw_comp = _valid_str(
+                    d.get("company_name"),
+                    d.get("insurance_company"),
+                    ins_claim.get("insurance_company"),
+                    adm.get("insurance_company"),
+                    adm.get("company_name"),
+                    adm.get("company_code"),
+                    d.get("company_code"),
+                )
+                if sh_bill_no and "-" in sh_bill_no:
+                    bpfx = sh_bill_no.split("-", 1)[0].strip().upper()
+                    if bpfx == "RAILWAYCTSE" and (not raw_comp or raw_comp.strip().upper() == "RAILWAY"):
+                        raw_comp = "RAILWAY CTSE"
+
+                is_ins = bool(
+                    d.get("is_insurance_bill") is True
+                    or str(d.get("customer_type") or "").strip().upper() == "INSURANCE"
+                    or str(d.get("payment_method") or "").strip().lower() == "credit"
+                    or ins_claim
+                    or raw_comp
                 )
                 if not is_ins:
                     continue
-                    
-                comp_code = str(adm.get("company_code") or d.get("company_code") or adm.get("companyCode") or "").strip()
-                adm_ins = str(adm.get("insurance_company") or adm.get("insuranceCompanyName") or "").strip()
-                dis_ins = str(d.get("company_name") or d.get("insurance_company") or "").strip()
-                
-                comp_name = None
-                if dis_ins and not dis_ins.isdigit() and dis_ins not in ins_code_map:
-                    comp_name = dis_ins
-                elif adm_ins and not adm_ins.isdigit() and adm_ins not in ins_code_map:
-                    comp_name = adm_ins
+
+                comp_code = str(d.get("company_code") or adm.get("company_code") or adm.get("companyCode") or "").strip()
+                if raw_comp:
+                    comp_name = ins_code_map.get(raw_comp) or ins_name_canon.get(raw_comp.lower()) or raw_comp.strip().upper()
                 elif comp_code and ins_code_map.get(comp_code):
                     comp_name = ins_code_map[comp_code]
-                elif dis_ins and ins_code_map.get(dis_ins):
-                    comp_name = ins_code_map[dis_ins]
-                elif adm_ins and ins_code_map.get(adm_ins):
-                    comp_name = ins_code_map[adm_ins]
-                elif dis_ins:
-                    comp_name = dis_ins
-                elif adm_ins:
-                    comp_name = adm_ins
                 elif comp_code:
-                    comp_name = f"Company #{comp_code}"
+                    comp_name = f"COMPANY #{comp_code}"
                 else:
                     comp_name = "INSURANCE CLAIM"
 
                 if not comp_code and comp_name:
                     comp_code = ins_name_to_code.get(comp_name.lower(), "")
-                
-                if company_filter and company_filter.lower() != "all":
-                    c_filt_lower = company_filter.lower().strip()
-                    if comp_name.lower() != c_filt_lower and comp_code.lower() != c_filt_lower and c_filt_lower not in comp_name.lower():
-                        continue
-                    
-                p_name = pat_map.get(uhid_n) or str(d.get("patient_name") or adm.get("patient_name") or "Patient").strip()
-                bill_amt = clean_num(d.get("total_amount"))
-                adv_amt = clean_num(d.get("advance_amount"))
-                net_paid = clean_num(d.get("net_amount"))
-                disallow = clean_num(d.get("disallowed_amount"))
-                due_amt = clean_num(d.get("due") or (bill_amt - adv_amt - net_paid))
-                
+
+                is_cancelled = bool(d.get("is_cancelled")) or str(d.get("status") or "").strip().lower() == "cancelled"
+                is_estimate = (not is_cancelled) and (str(d.get("status") or "").strip().lower() == "estimate")
+                status_val = "CANCELLED" if is_cancelled else ("ESTIMATE / UNBILLED" if is_estimate else (_valid_str(ins_claim.get("claim_status"), d.get("status")) or "BILLED").upper())
+
+                p_name = (pat_map.get(uhid_n) or str(d.get("patient_name") or adm.get("patientName") or adm.get("patient_name") or "Patient")).strip().upper()
+                bill_amt = clean_num(d.get("total_amount") or d.get("bill_amount") or d.get("net_amount"))
+                adv_amt = clean_num(d.get("advance_amount") or 0.0)
+                settled_amt = clean_num(d.get("settled_amount") or ins_claim.get("approved_amount") or 0.0)
+                paid_by_pat = clean_num(d.get("paid_by_patient") if d.get("paid_by_patient") is not None else adv_amt)
+                disallow = clean_num(d.get("disallowed_amount") or ins_claim.get("disallowed_amount") or 0.0)
+                tds_amt = clean_num(d.get("tds") or d.get("tds_amount") or 0.0)
+                if is_cancelled:
+                    due_amt = 0.0
+                elif d.get("due_amount") is not None:
+                    due_amt = clean_num(d.get("due_amount"))
+                elif d.get("due") is not None:
+                    due_amt = clean_num(d.get("due"))
+                else:
+                    due_amt = max(0.0, bill_amt - settled_amt - disallow - paid_by_pat)
+
                 b_dt = format_ist_date(d.get("bill_date") or d.get("created_date"))
-                adm_dt = format_ist_date(adm.get("admissionDateTime") or adm.get("created_date") or b_dt)
-                
-                records.append({
+                adm_dt = format_ist_date(d.get("admissionDateTime") or d.get("admission_date") or adm.get("admissionDateTime") or adm.get("created_date") or b_dt)
+                dis_dt = format_ist_date(d.get("dischargeDateTime") or d.get("discharge_date") or adm.get("dischargeDateTime") or b_dt)
+                desp_raw = d.get("despatch_date")
+                desp_str = format_ist_date(desp_raw) if isinstance(desp_raw, datetime) else (_valid_str(desp_raw)[:10] if _valid_str(desp_raw) else "")
+                settle_raw = d.get("settlement_date") or ins_claim.get("approved_date")
+                settle_str = format_ist_date(settle_raw) if isinstance(settle_raw, datetime) else (_valid_str(settle_raw)[:10] if _valid_str(settle_raw) else "")
+
+                all_records.append({
                     "company_name": comp_name,
                     "company_code": comp_code,
                     "bill_date": b_dt,
                     "ip_number": ip_n,
-                    "bill_id": d.get("discharge_id") or d.get("bill_no"),
-                    "sh_bill_no": d.get("bill_no") or d.get("bill_number"),
-                    "bill_no": d.get("bill_no") or d.get("bill_number"),
+                    "bill_id": sh_bill_no,
+                    "sh_bill_no": sh_bill_no,
+                    "bill_no": raw_bill_no or sh_bill_no,
                     "uhid": uhid_n,
                     "mr_no": uhid_n,
                     "patient_name": p_name,
                     "admitting_date": adm_dt,
-                    "discharge_date": format_ist_date(d.get("discharge_date") or b_dt),
-                    "card_number": d.get("id_card_number") or adm.get("card_number") or adm.get("policy_no") or "-",
-                    "service_no": adm.get("service_no") or "-",
-                    "claim_reference": d.get("claim_number") or adm.get("claim_reference") or "-",
-                    "place": adm.get("place") or "Salem",
-                    "bill_amount": bill_amt,
-                    "total_amount": bill_amt,
-                    "advance": adv_amt,
-                    "advance_amount": adv_amt,
-                    "despatch_date": str(d.get("despatch_date") or "")[:10],
-                    "settlement_date": str(d.get("settlement_date") or "")[:10],
-                    "settled_amount": clean_num(d.get("settled_amount") or net_paid),
-                    "tds": clean_num(d.get("tds")),
-                    "bank": d.get("bank") or "HDFC",
-                    "paid_by_patient": net_paid,
-                    "disallowed_amount": disallow,
-                    "due": max(0.0, due_amt),
+                    "discharge_date": dis_dt,
+                    "card_number": _valid_str(d.get("card_number"), d.get("id_card_number"), adm.get("card_number"), adm.get("policy_no")) or "-",
+                    "service_no": _valid_str(d.get("service_no"), adm.get("service_no")) or "-",
+                    "claim_reference": _valid_str(d.get("claim_reference"), d.get("claim_number"), ins_claim.get("claim_id"), adm.get("claim_reference")) or "-",
+                    "place": (_valid_str(d.get("place"), adm.get("place")) or "SALEM").upper(),
+                    "bill_amount": round(bill_amt, 2),
+                    "total_amount": round(bill_amt, 2),
+                    "advance": round(adv_amt, 2),
+                    "advance_amount": round(adv_amt, 2),
+                    "despatch_date": desp_str,
+                    "settlement_date": settle_str,
+                    "settled_amount": round(settled_amt, 2),
+                    "tds": round(tds_amt, 2),
+                    "bank": d.get("bank") or "-",
+                    "paid_by_patient": round(paid_by_pat, 2),
+                    "disallowed_amount": round(disallow, 2),
+                    "due": round(max(0.0, due_amt), 2),
                     "settlement_duration": d.get("settlement_duration") or "",
-                    "status": d.get("status") or "Billed",
+                    "status": status_val,
+                    "is_cancelled": is_cancelled,
                     "has_insurance": True,
-                    "old_billno": ""
+                    "old_billno": str(d.get("old_billno") or "")
                 })
 
-            # Group records by Company Name (case-insensitive grouping)
+            # Build full unique_companies dropdown BEFORE applying company_filter
+            all_comp_counts = {}
+            for r in all_records:
+                ck = r["company_name"].upper()
+                if ck not in all_comp_counts:
+                    all_comp_counts[ck] = {"name": r["company_name"], "code": r.get("company_code") or "", "count": 0}
+                all_comp_counts[ck]["count"] += 1
+            unique_companies = sorted(list(all_comp_counts.values()), key=lambda g: g["name"].upper())
+
+            # Apply exact company_filter (with canonical code/name resolution)
+            if company_filter and company_filter.lower() != "all":
+                cf_raw = company_filter.strip()
+                cf_canon = (ins_code_map.get(cf_raw) or ins_name_canon.get(cf_raw.lower()) or cf_raw.upper()).lower()
+                cf_lower = cf_raw.lower()
+                records = [
+                    r for r in all_records
+                    if r["company_name"].lower() == cf_lower
+                    or r["company_name"].lower() == cf_canon
+                    or (r.get("company_code") and r["company_code"].lower() == cf_lower)
+                ]
+            else:
+                records = all_records
+
+            # Group filtered records by Company Name (case-insensitive grouping)
             company_groups_map = {}
             for r in records:
                 c_name = str(r["company_name"]).strip()
@@ -269,12 +353,6 @@ def insurance_advance_registration_api(request):
                     grp["company_code"] = r["company_code"]
 
             grouped_data = sorted(list(company_groups_map.values()), key=lambda g: g["company_name"].upper())
-
-            # Unique companies list for dropdown
-            unique_companies = [
-                {"name": g["company_name"], "code": g["company_code"], "count": g["count"]}
-                for g in grouped_data
-            ]
                 
             tot_bill = round(sum(r["bill_amount"] for r in records), 2)
             tot_adv = round(sum(r["advance"] for r in records), 2)
