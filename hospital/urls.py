@@ -527,6 +527,7 @@ urlpatterns = [
     path('report-insurance-branch-dues/', insurance_dedicated_apis.insurance_branch_dues_api, name='report_insurance_branch_dues'),
     path('report-companywise-registration/', insurance_dedicated_apis.companywise_registration_api, name='report_companywise_registration'),
     path('report-insurance-discharge-bill-all/', insurance_dedicated_apis.insurance_discharge_bill_all_api, name='report_insurance_discharge_bill_all'),
+    path('report-insurance-discharge-bills-summary/', insurance_dedicated_apis.insurance_discharge_bills_summary_api, name='report_insurance_discharge_bills_summary'),
     path('report-prescription-details/', insurance_dedicated_apis.prescription_details_api, name='report_prescription_details'),
     path('report-medicine-abstract/', insurance_dedicated_apis.medicine_abstract_api, name='report_medicine_abstract'),
     path('report-medicine-abstract-old/', insurance_dedicated_apis.medicine_abstract_old_api, name='report_medicine_abstract_old'),
