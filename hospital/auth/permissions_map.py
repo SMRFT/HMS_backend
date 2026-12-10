@@ -798,6 +798,7 @@ PAGE_MAPPING = DynamicPageMapping({
         r'^/_b_a_c_k_e_n_d/HMS/op-pharmacy-sales-report/?(\?.*)?$': 'HMS-P-CCC',   
         r'^/_b_a_c_k_e_n_d/HMS/unified-accounts-report/?(\?.*)?$': 'HMS-P-CCC',
         r'^/_b_a_c_k_e_n_d/HMS/master-accounts/.*$': 'HMS-P-CCC',
+        r'^(/_b_a_c_k_e_n_d/HMS)?/consolidated-bill-analysis/?(\?.*)?$': 'HMS-P-CBA',
 
         #complaints and Tickets
         '/_b_a_c_k_e_n_d/HMS/complaints/': 'HMS-P-CTI',

@@ -11,6 +11,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.core.mail import EmailMessage
 from django.conf import settings
 from django.utils.dateparse import parse_date
+from django.utils import timezone
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework import status
@@ -502,6 +503,40 @@ def send_email(request):
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
 
 
+IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
+def _to_ist_datetime(val):
+    """Convert a datetime to IST (+05:30), treating naive values as UTC."""
+    if not val:
+        return None
+    if isinstance(val, datetime.datetime):
+        dt = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(s)
+        except Exception:
+            return None
+    else:
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(IST_TZ)
+
+
+def _make_ist_aware(dt):
+    """Attach the configured Django timezone (Asia/Kolkata) to a naive datetime."""
+    if timezone.is_naive(dt):
+        return timezone.make_aware(dt, timezone.get_current_timezone())
+    return dt
+
+
 @api_view(['GET', 'POST'])
 @csrf_exempt
 def get_communication_logs(request):
@@ -509,36 +544,141 @@ def get_communication_logs(request):
         if request.method == 'POST':
             from_date_str = request.data.get('from_date')
             to_date_str = request.data.get('to_date')
+            date_str = request.data.get('date')
+            comm_type = request.data.get('type')
+            comm_status = request.data.get('status')
+            template_filter = request.data.get('template_name')
         else:
             from_date_str = request.GET.get('from_date')
             to_date_str = request.GET.get('to_date')
-        
+            date_str = request.GET.get('date')
+            comm_type = request.GET.get('type')
+            comm_status = request.GET.get('status')
+            template_filter = request.GET.get('template_name')
+
+        if date_str and not from_date_str and not to_date_str:
+            from_date_str = date_str
+            to_date_str = date_str
+
         filter_kwargs = {}
         if from_date_str:
-            d = parse_date(from_date_str)
+            d = parse_date(str(from_date_str).strip()[:10])
             if d:
-                filter_kwargs['created_date__gte'] = datetime.datetime.combine(d, datetime.time.min)
+                filter_kwargs['created_date__gte'] = _make_ist_aware(
+                    datetime.datetime.combine(d, datetime.time.min)
+                )
         if to_date_str:
-            d = parse_date(to_date_str)
+            d = parse_date(str(to_date_str).strip()[:10])
             if d:
-                filter_kwargs['created_date__lte'] = datetime.datetime.combine(d, datetime.time.max)
-            
+                filter_kwargs['created_date__lte'] = _make_ist_aware(
+                    datetime.datetime.combine(d, datetime.time.max)
+                )
+
         logs = CommunicationLog.objects.filter(**filter_kwargs).order_by('-created_date')
-            
-        data = [
-            {
+
+        comm_type_l = str(comm_type).strip().lower() if comm_type else ''
+        comm_status_l = str(comm_status).strip().lower() if comm_status else ''
+        template_filter_s = str(template_filter).strip() if template_filter else ''
+
+        data = []
+        template_map = {}
+        summary = {
+            "total": 0,
+            "email_total": 0,
+            "email_success": 0,
+            "email_failed": 0,
+            "whatsapp_total": 0,
+            "whatsapp_success": 0,
+            "whatsapp_failed": 0,
+            "success": 0,
+            "failed": 0,
+        }
+
+        for log in logs:
+            tpl = (getattr(log, 'template_name', None) or '').strip()
+            tpl_key = tpl or 'Unspecified'
+            log_type = (log.type or '').strip()
+            log_status = (log.status or '').strip()
+            type_lower = log_type.lower()
+            status_lower = log_status.lower()
+
+            if comm_type_l and comm_type_l != 'all' and type_lower != comm_type_l:
+                continue
+            if comm_status_l and comm_status_l != 'all' and status_lower != comm_status_l:
+                continue
+            if template_filter_s and template_filter_s.lower() != 'all' and tpl_key != template_filter_s:
+                continue
+
+            is_success = status_lower == 'success'
+            is_failed = status_lower == 'failed'
+
+            ist_dt = _to_ist_datetime(log.created_date)
+
+            data.append({
                 "id": log.id,
-                "date": log.created_date,
-                "patientId": log.patient_id,
-                "patientName": log.patient_name,
-                "type": log.type,
+                "date": ist_dt.isoformat() if ist_dt else log.created_date,
+                "patientId": log.patient_id or '',
+                "patientName": log.patient_name or '',
+                "template_name": tpl,
+                "templateName": tpl,
+                "type": log_type,
                 "sender": getattr(log, 'sender', '') or '',
-                "recipient": log.recipient,
-                "status": log.status,
-                "details": log.details
-            } for log in logs
-        ]
-            
-        return JsonResponse({"success": True, "data": data})
+                "recipient": log.recipient or '',
+                "status": log_status,
+                "details": log.details or '',
+                "created_by": getattr(log, 'created_by', '') or '',
+            })
+
+            if tpl_key not in template_map:
+                template_map[tpl_key] = {
+                    "template_name": tpl_key,
+                    "total": 0,
+                    "email": {"total": 0, "success": 0, "failed": 0},
+                    "whatsapp": {"total": 0, "success": 0, "failed": 0},
+                    "success": 0,
+                    "failed": 0,
+                }
+
+            entry = template_map[tpl_key]
+            entry["total"] += 1
+            summary["total"] += 1
+
+            if is_success:
+                entry["success"] += 1
+                summary["success"] += 1
+            elif is_failed:
+                entry["failed"] += 1
+                summary["failed"] += 1
+
+            if type_lower == 'email':
+                entry["email"]["total"] += 1
+                summary["email_total"] += 1
+                if is_success:
+                    entry["email"]["success"] += 1
+                    summary["email_success"] += 1
+                elif is_failed:
+                    entry["email"]["failed"] += 1
+                    summary["email_failed"] += 1
+            elif type_lower == 'whatsapp':
+                entry["whatsapp"]["total"] += 1
+                summary["whatsapp_total"] += 1
+                if is_success:
+                    entry["whatsapp"]["success"] += 1
+                    summary["whatsapp_success"] += 1
+                elif is_failed:
+                    entry["whatsapp"]["failed"] += 1
+                    summary["whatsapp_failed"] += 1
+
+        template_counts = sorted(
+            template_map.values(),
+            key=lambda x: (-x["total"], x["template_name"].lower())
+        )
+
+        return JsonResponse({
+            "success": True,
+            "data": data,
+            "template_counts": template_counts,
+            "summary": summary,
+        })
     except Exception as e:
         return JsonResponse({"success": False, "error": str(e)}, status=500)
