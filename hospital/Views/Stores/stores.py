@@ -333,7 +333,7 @@ def item_master_detail(request, pk):
         if 'is_VM' in data:
             data['is_VM'] = bool(data.get('is_VM'))
 
-        prev_opening_stock = float(item.opening_stock or 0.0)
+        prev_opening_stock = safe_float(item.opening_stock, 0.0)
         has_opening_stock_in_req = 'opening_stock' in data
         remark_val = data.get('remark') or data.get('opening_stock_remark') or ''
         
@@ -343,12 +343,12 @@ def item_master_detail(request, pk):
 
             if has_opening_stock_in_req or remark_val:
                 try:
-                    new_opening_stock = float(updated_item.opening_stock or 0.0)
+                    new_opening_stock = safe_float(updated_item.opening_stock, 0.0)
                     if abs(new_opening_stock - prev_opening_stock) > 0.0001 or remark_val:
                         diff = new_opening_stock - prev_opening_stock
                         if data.get('sync_total_quantity', True):
                             try:
-                                current_tot = float(updated_item.total_quantity or 0)
+                                current_tot = safe_float(updated_item.total_quantity, 0.0)
                                 if current_tot == 0 and prev_opening_stock == 0:
                                     updated_item.total_quantity = int(round(new_opening_stock))
                                 else:
