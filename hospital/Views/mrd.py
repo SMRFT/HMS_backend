@@ -12,7 +12,7 @@ from rest_framework import status
 from pymongo import MongoClient
 
 from pyauth.auth import HasRoleAndDataPermission
-from ..models import MRD, Admission, Patient
+from ..models import MRD, Admission, Patient, Summary
 
 
 def _get_db():
@@ -78,6 +78,39 @@ def _format_date(d):
     if isinstance(d, str):
         return d.strip().split("T")[0]
     return str(d)
+
+
+def _format_summary_dod(dod_val, dod_time_val=None):
+    """
+    Format Summary.dod (and optional Summary.dodTime) into an ISO date or IST datetime string.
+    Returns (combined_str, date_only_str).
+    """
+    date_str = _format_date(dod_val)
+    if not date_str:
+        return "", ""
+
+    time_str = ""
+    if dod_time_val:
+        if isinstance(dod_time_val, datetime.datetime):
+            time_str = dod_time_val.strftime("%H:%M:%S")
+        elif isinstance(dod_time_val, datetime.time):
+            time_str = dod_time_val.strftime("%H:%M:%S")
+        elif isinstance(dod_time_val, str):
+            raw_t = dod_time_val.strip()
+            if "T" in raw_t:
+                raw_t = raw_t.split("T", 1)[1]
+            raw_t = raw_t.rstrip("Z").split("+")[0].split(".")[0].strip()
+            m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", raw_t)
+            if m:
+                hh = int(m.group(1))
+                mm = int(m.group(2))
+                ss = int(m.group(3) or 0)
+                if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+                    time_str = f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+    if time_str:
+        return f"{date_str}T{time_str}+05:30", date_str
+    return date_str, date_str
 
 
 def _resolve_doctor_map(db, doc_ids=None):
@@ -261,6 +294,37 @@ def mrd_discharged_files(request):
                 if dt_cond:
                     date_conditions.append({"dischargeDateTime": dt_cond})
                     date_conditions.append({"lastmodified_date": dt_cond})
+
+                # Also match admissions whose Summary.dod falls within [from_d, to_d]
+                summary_table = Summary._meta.db_table or "hospital_summary"
+                sum_or = []
+                sum_dt_cond = {}
+                if from_d:
+                    sum_dt_cond["$gte"] = datetime.datetime.combine(from_d - datetime.timedelta(days=1), datetime.time.min)
+                if to_d:
+                    sum_dt_cond["$lt"] = datetime.datetime.combine(to_d + datetime.timedelta(days=2), datetime.time.min)
+                if sum_dt_cond:
+                    sum_or.append({"dod": sum_dt_cond})
+
+                sum_str_cond = {}
+                if from_d:
+                    sum_str_cond["$gte"] = (from_d - datetime.timedelta(days=1)).isoformat()
+                if to_d:
+                    sum_str_cond["$lte"] = (to_d + datetime.timedelta(days=1)).isoformat() + "~"
+                if sum_str_cond:
+                    sum_or.append({"dod": sum_str_cond})
+
+                if sum_or:
+                    sum_ips = [
+                        str(s.get("ipNo")).strip()
+                        for s in db[summary_table].find(
+                            {"is_active": {"$ne": False}, "$or": sum_or},
+                            {"ipNo": 1, "_id": 0},
+                        )
+                        if s.get("ipNo")
+                    ]
+                    if sum_ips:
+                        date_conditions.append({"ipNumber": {"$in": sum_ips}})
             except Exception as e:
                 print(f"[MRD] Date parse error: {e}")
 
@@ -320,6 +384,21 @@ def mrd_discharged_files(request):
             mrd_query["ip_no"] = {"$in": ip_list}
         mrd_records = list(db["hospital_mrd"].find(mrd_query))
         mrd_map = {str(m.get("ip_no", "")).strip(): m for m in mrd_records if m.get("ip_no")}
+
+        # 2b. Batch fetch Summary records (DOD & DOD Time) from Summary model collection
+        summary_table = Summary._meta.db_table or "hospital_summary"
+        summary_map = {}
+        if ip_list:
+            summary_docs = list(db[summary_table].find(
+                {"ipNo": {"$in": ip_list}, "is_active": {"$ne": False}},
+                {"ipNo": 1, "dod": 1, "dodTime": 1, "_id": 0},
+            ))
+            for sm in summary_docs:
+                s_ip = str(sm.get("ipNo") or "").strip()
+                if not s_ip:
+                    continue
+                if s_ip not in summary_map or (sm.get("dod") and not summary_map[s_ip].get("dod")):
+                    summary_map[s_ip] = sm
 
         # 3. Doctor lookup map based on employeeId
         doc_ids = set()
@@ -447,8 +526,14 @@ def mrd_discharged_files(request):
             block_name = str(room_doc.get("block") or "").strip() if room_doc else ""
             ward_name = adm_ward_name or room_category
 
-            # Prefer full timestamp dischargeDateTime over date-only discharge_date
-            discharge_dt = adm.get("dischargeDateTime") or adm.get("discharge_date") or adm.get("lastmodified_date") or adm.get("admissionDateTime")
+            # Resolve Date of Discharge (DOD) from Summary model first, fallback to Admission discharge datetime
+            sm_doc = summary_map.get(ip_no) or {}
+            summary_dod_formatted, summary_dod_date = _format_summary_dod(
+                sm_doc.get("dod"),
+                sm_doc.get("dodTime"),
+            )
+            adm_discharge_dt = adm.get("dischargeDateTime") or adm.get("discharge_date") or adm.get("lastmodified_date") or adm.get("admissionDateTime")
+            final_discharge_date = summary_dod_formatted or _format_datetime(adm_discharge_dt)
 
             # Patient Type & Company Name (strictly from admission + insurance provider lookup)
             customer_type = str(adm.get("customer_type") or adm.get("customerType") or "General").strip() or "General"
@@ -480,7 +565,8 @@ def mrd_discharged_files(request):
                 "doctor_id": doc_id,
                 "doctor_name": doc_name,
                 "admission_date": _format_datetime(adm.get("admissionDateTime") or adm.get("created_date")),
-                "discharge_date": _format_datetime(discharge_dt),
+                "discharge_date": final_discharge_date,
+                "dod": summary_dod_date,
                 "admitted_by": adm.get("created_by") or "",
                 "discharged_by": adm.get("lastmodified_by") or "",
                 "room_no": room_no,
