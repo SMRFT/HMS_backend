@@ -3383,19 +3383,32 @@ def apply_ward_request_dispatch_update(
                 key = str(iid).strip()
                 billed_qty_map[key] = billed_qty_map.get(key, 0.0) + billed_val
 
-    # 2a. Apply normal billed_qty to existing items
+    # 2a. Apply normal billed_qty to existing items (distribute across lines capped by each line's remaining qty)
     for itm in particulars:
         if not isinstance(itm, dict) or itm.get("is_deleted") or itm.get("deleted_is"):
             continue
         iid_key = str(itm.get("item_id") or "").strip()
-        add_qty = billed_qty_map.get(iid_key, 0.0)
-        if add_qty > 0:
+        avail_to_apply = billed_qty_map.get(iid_key, 0.0)
+        bills_list = list(itm.get("pharmacy_bills") or [])
+        if avail_to_apply > 0 and not (clean_bill_no and clean_bill_no in bills_list):
+            line_req = float(
+                itm.get("requested_qty")
+                if itm.get("requested_qty") is not None
+                else (itm.get("qty") or itm.get("quantity") or 0)
+            )
+            line_del = float(itm.get("deleted_qty") or 0)
+            line_sub = float(itm.get("substituted_qty") or 0)
             prev_disp = float(itm.get("dispatched_qty") or 0)
-            itm["dispatched_qty"] = round(prev_disp + add_qty, 3)
-            bills_list = list(itm.get("pharmacy_bills") or [])
-            if clean_bill_no and clean_bill_no not in bills_list:
-                bills_list.append(clean_bill_no)
-            itm["pharmacy_bills"] = bills_list
+            line_remaining = max(0.0, round(line_req - line_del - line_sub - prev_disp, 3))
+            take = min(avail_to_apply, line_remaining)
+            if take > 0:
+                itm["dispatched_qty"] = round(prev_disp + take, 3)
+                billed_qty_map[iid_key] = round(avail_to_apply - take, 3)
+                if clean_bill_no and clean_bill_no not in bills_list:
+                    bills_list.append(clean_bill_no)
+                itm["pharmacy_bills"] = bills_list
+            elif "pharmacy_bills" not in itm or itm.get("pharmacy_bills") is None:
+                itm["pharmacy_bills"] = []
         elif "pharmacy_bills" not in itm or itm.get("pharmacy_bills") is None:
             itm["pharmacy_bills"] = []
 
