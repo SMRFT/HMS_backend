@@ -6,7 +6,7 @@ from django.utils import timezone
 from django.db import transaction
 from datetime import datetime, timedelta
 from pymongo import MongoClient
-import calendar, pytz, os
+import calendar, pytz, os, re
 
 from ..models import JRDReport
 
@@ -126,21 +126,25 @@ def get_anc_register(request):
 
             all_reports = list(report_col.find(
                 report_filter_all,
-                {'_id': 0, 'type': 1, 'investBillNo': 1, 'item_id': 1,
+                {'_id': 0, 'type': 1, 'billTypeNo': 1, 'investBillNo': 1, 'item_id': 1,
                  'date': 1, 'itemName': 1, 'valuedetails': 1,
                  'approved_by': 1, 'approved_date': 1, 'uhid': 1}
             ))
 
-            # ── 2. Compute type counts ─────────────────────────────────────────
+            # ── 2. Compute type counts (USG01 only) ────────────────────────────
             from collections import Counter
+            usg_reports = [
+                r for r in all_reports
+                if str(r.get('billTypeNo') or '').strip().upper() == 'USG01'
+            ]
             type_counts = dict(Counter(
-                r.get('type', 'UNKNOWN') for r in all_reports
+                r.get('type', 'UNKNOWN') for r in usg_reports
             ))
-            total = len(all_reports)
+            total = len(usg_reports)
 
-            # ── 2b. Gender split for GENERAL type ─────────────────────────────
-            # Fetch billing → uhid → patient gender for all GENERAL reports
-            general_reports = [r for r in all_reports if r.get('type') == 'GENERAL']
+            # ── 2b. Gender split for GENERAL type (USG01 only) ────────────────
+            # Fetch billing → uhid → patient gender for all USG01 GENERAL reports
+            general_reports = [r for r in usg_reports if r.get('type') == 'GENERAL']
             general_gender_counts = {'Male': 0, 'Female': 0, 'Unknown': 0}
 
             if general_reports:
@@ -203,26 +207,71 @@ def get_anc_register(request):
             # ── 6. Collect uhids ──────────────────────────────────────────────
             uhid_list = list({b['uhid'] for b in billing_docs if b.get('uhid')})
 
+            def _get_bill_doctor(bill):
+                return (
+                    str(bill.get('doctor') or '').strip()
+                    or str(bill.get('referredBy') or '').strip()
+                )
+
             # ── 7. Collect employee IDs ───────────────────────────────────────
             emp_ids = set()
+            non_digit_ids = set()
             for r in reports:
                 bill = billing_map.get(r.get('investBillNo'), {})
-                ref  = str(bill.get('referredBy', '') or '').strip()
-                appr = str(r.get('approved_by',   '') or '').strip()
-                if ref.isdigit():  emp_ids.add(ref)
-                if appr.isdigit(): emp_ids.add(appr)
+                doc_val = _get_bill_doctor(bill)
+                appr    = str(r.get('approved_by', '') or '').strip()
+                for val in (doc_val, appr):
+                    if not val or val.upper() == 'SELF' or val in ('—', '-', 'None', 'null'):
+                        continue
+                    emp_ids.add(val)
+                    if val.isdigit():
+                        num = int(val)
+                        emp_ids.add(num)
+                        emp_ids.add(str(num))
+                        for width in (2, 3, 4, 5, 6):
+                            emp_ids.add(f"{num:0{width}d}")
+                    else:
+                        emp_ids.add(val.upper())
+                        emp_ids.add(val.lower())
+                        non_digit_ids.add(val)
 
-            emp_docs = list(profile_col.find(
-                {'employeeId': {'$in': list(emp_ids)}},
-                {'_id': 0, 'employeeId': 1, 'employeeName': 1, 'designation': 1}
-            ))
-            emp_map = {e['employeeId']: e for e in emp_docs}
+            emp_docs = []
+            if emp_ids or non_digit_ids:
+                or_clauses = []
+                if emp_ids:
+                    or_clauses.append({'employeeId': {'$in': list(emp_ids)}})
+                for nd_id in non_digit_ids:
+                    or_clauses.append({'employeeId': {'$regex': f'^{re.escape(nd_id)}$', '$options': 'i'}})
+                emp_query = or_clauses[0] if len(or_clauses) == 1 else {'$or': or_clauses}
+                emp_docs = list(profile_col.find(
+                    emp_query,
+                    {'_id': 0, 'employeeId': 1, 'employeeName': 1, 'designation': 1}
+                ))
+
+            emp_map = {}
+            for e in emp_docs:
+                eid = str(e.get('employeeId', '') or '').strip()
+                if eid:
+                    emp_map[eid] = e
+                    emp_map[eid.upper()] = e
+                    if eid.isdigit():
+                        emp_map[str(int(eid))] = e
 
             def _emp_name(emp_id):
-                if not emp_id: return '—'
+                if not emp_id:
+                    return '—'
                 sid = str(emp_id).strip()
-                if sid.isdigit():
-                    return emp_map.get(sid, {}).get('employeeName', sid)
+                if not sid or sid in ('—', '-', 'None', 'null'):
+                    return '—'
+                if sid.upper() == 'SELF':
+                    return 'SELF'
+                matched = (
+                    emp_map.get(sid)
+                    or emp_map.get(sid.upper())
+                    or (emp_map.get(str(int(sid))) if sid.isdigit() else None)
+                )
+                if matched:
+                    return matched.get('employeeName') or sid
                 return sid
 
             # ── 8. Fetch patient records ──────────────────────────────────────
@@ -264,8 +313,8 @@ def get_anc_register(request):
                 uhid    = bill.get('uhid') or r.get('uhid') or ''
                 patient = patient_map.get(uhid, {})
 
-                ref_id  = str(bill.get('referredBy', '') or '').strip()
-                appr_id = str(r.get('approved_by',   '') or '').strip()
+                doc_id  = _get_bill_doctor(bill)
+                appr_id = str(r.get('approved_by', '') or '').strip()
 
                 ga_usg = anc.get('ga_usg', '')
 
@@ -312,7 +361,7 @@ def get_anc_register(request):
                     'eddUsg':        anc.get('edd_usg', ''),
 
                     # Doctors
-                    'referredByDr':  _emp_name(ref_id),
+                    'referredByDr':  _emp_name(doc_id),
                     'receivedByDr':  _emp_name(appr_id),
 
                     # Meta

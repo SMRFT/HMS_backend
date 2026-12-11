@@ -306,7 +306,7 @@ def consolidated_bill_analysis_view(request):
                     ors.append({f: rx})
             return {"$or": ors} if len(ors) > 1 else ors[0]
 
-        # ── 2. Fetch Pharmacy & Investigation Bills + Refunds/Returns ──────────
+        # ── 2. Fetch Pharmacy, Investigation & Discharge Bills ────────────────────
         pharm_match = _ip_match(["inpatient_number", "ipNumber", "ip_number", "ip_no"])
         pharm_query = {
             "$and": [
@@ -321,7 +321,23 @@ def consolidated_bill_analysis_view(request):
         invest_match = _ip_match(["ipNumber", "inpatient_number", "ip_number", "ip_no"])
         invest_docs = list(db["hospital_investbilling"].find(invest_match).sort([("investBillDate", -1), ("created_date", -1)]))
 
-        if not admission_doc and not pharm_docs and not invest_docs:
+        disch_match = _ip_match(["ip_number", "ipNumber", "inpatient_number", "ip_no"])
+        disch_query = {
+            "$and": [
+                disch_match,
+                {"status": {"$nin": ["Estimate", "estimate", "ESTIMATE"]}},
+                {
+                    "$or": [
+                        {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                        {"bill_number": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                        {"insurance_bill_number": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                    ]
+                },
+            ]
+        }
+        disch_docs = list(db["hospital_dischargebilling"].find(disch_query).sort([("bill_date", -1), ("created_date", -1)]))
+
+        if not admission_doc and not pharm_docs and not invest_docs and not disch_docs:
             return Response(
                 {"success": False, "error": f"No admission or bills found for IP Number '{ip_input}'."},
                 status=status.HTTP_404_NOT_FOUND,
@@ -330,7 +346,7 @@ def consolidated_bill_analysis_view(request):
         # ── 3. Resolve Patient Info & Masters ──────────────────────────────────
         uhid = str((admission_doc or {}).get("uhid") or "").strip()
         if not uhid:
-            for d in pharm_docs + invest_docs:
+            for d in pharm_docs + invest_docs + disch_docs:
                 if d.get("uhid"):
                     uhid = str(d.get("uhid")).strip()
                     break
@@ -358,6 +374,10 @@ def consolidated_bill_analysis_view(request):
                     emp_ids.add(str(d[k]).strip())
         for d in invest_docs:
             for k in ("doctor", "referredBy", "created_by", "approved_by", "CashierID"):
+                if d.get(k) and str(d[k]).strip().upper() != "SELF":
+                    emp_ids.add(str(d[k]).strip())
+        for d in disch_docs:
+            for k in ("doctor", "created_by", "cancelled_by"):
                 if d.get(k) and str(d[k]).strip().upper() != "SELF":
                     emp_ids.add(str(d[k]).strip())
 
@@ -448,8 +468,9 @@ def consolidated_bill_analysis_view(request):
         disch_date_disp, _ = _fmt_ist_dt((admission_doc or {}).get("dischargeDateTime") or (admission_doc or {}).get("discharge_date"))
 
         # Check discharge bill if discharge date missing
-        disch_bill_doc = db["hospital_dischargebilling"].find_one(
-            {**_ip_match(["ip_number", "ipNumber"]), "is_cancelled": {"$ne": True}, "status": {"$ne": "Estimate"}}
+        disch_bill_doc = next(
+            (d for d in disch_docs if not d.get("is_cancelled") and str(d.get("status") or "").lower() != "cancelled"),
+            None,
         )
         if not disch_date_disp and disch_bill_doc:
             disch_date_disp, _ = _fmt_ist_dt(disch_bill_doc.get("discharge_date") or disch_bill_doc.get("bill_date"))
@@ -1069,102 +1090,139 @@ def consolidated_bill_analysis_view(request):
                 "payment_details": pd,
             })
 
-        # ── 7. Combine & Summarize ─────────────────────────────────────────────
-        all_bills = advance_bills + pharmacy_bills + investigation_bills
+        # ── 7. Process Discharge Billing (Cash + Credit) ───────────────────────
+        discharge_bills = []
+        for idx, dis in enumerate(disch_docs):
+            bno = str(dis.get("bill_no") or dis.get("bill_number") or dis.get("insurance_bill_number") or "").replace("/", "").strip()
+            if not bno:
+                continue
+
+            st_raw = str(dis.get("status") or "Billed").strip()
+            st_l = st_raw.lower()
+            is_cancelled = bool(dis.get("is_cancelled") is True or st_l == "cancelled")
+
+            pm_raw = str(dis.get("payment_method") or dis.get("payment_mode") or "Cash").strip()
+            pd = dis.get("payment_details") if isinstance(dis.get("payment_details"), dict) else {}
+            is_credit = bool(
+                dis.get("is_insurance_bill")
+                or any(k in pm_raw.lower() for k in ("credit", "insurance", "tpa", "scheme"))
+            )
+            bill_category = "Credit" if is_credit else "Cash"
+
+            raw_items = _parse_json_field(dis.get("items"))
+            if not isinstance(raw_items, list):
+                raw_items = []
+
+            items_clean = []
+            items_sum = 0.0
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                qty_v = _to_float(it.get("quantity") or it.get("qty") or 1)
+                rate_v = _to_float(it.get("rate") or it.get("price") or 0)
+                disc_v = _to_float(it.get("discount") or 0)
+                amt_v = _to_float(it.get("amount"))
+                if amt_v == 0.0 and rate_v > 0 and qty_v > 0:
+                    amt_v = max(0.0, round(rate_v * qty_v - disc_v, 2))
+                items_sum += amt_v
+                items_clean.append({
+                    "name": str(it.get("itemName") or it.get("name") or it.get("category") or "Service").strip(),
+                    "qty": qty_v,
+                    "rate": round(rate_v, 2),
+                    "discount": round(disc_v, 2),
+                    "amount": round(amt_v, 2),
+                    "status": "Cancelled" if is_cancelled else st_raw,
+                })
+
+            gross = _to_float(dis.get("total_amount"))
+            if gross == 0.0 and items_sum > 0:
+                gross = round(items_sum, 2)
+            discount = _to_float(dis.get("discount_amount"))
+            adv_adj = _to_float(dis.get("advance_amount"))
+            sales_ret_adj = _to_float(dis.get("sales_return"))
+            net = _to_float(dis.get("net_amount"))
+            if net == 0.0 and gross > 0 and not is_cancelled:
+                net = max(0.0, round(gross - discount - adv_adj - sales_ret_adj, 2))
+
+            if is_cancelled:
+                derived_status = "Cancelled"
+                effective_amt = 0.0
+            elif st_l in ("paid", "settled", "completed"):
+                derived_status = "Paid"
+                effective_amt = net
+            elif is_credit or st_l == "pending":
+                derived_status = "Credit Pending" if is_credit else "Cash Pending"
+                effective_amt = net
+            else:
+                derived_status = "Paid"
+                effective_amt = net
+
+            cash_v, card_v, credit_v = _split_payment_amounts(
+                effective_amt if not is_cancelled else 0.0,
+                pm_raw,
+                pd,
+                is_credit=is_credit,
+            )
+
+            dt_disp, dt_sort, dt_dstr, dt_tstr, dt_dkey = _fmt_ist_parts(
+                dis.get("bill_date") or dis.get("discharge_date") or dis.get("created_date")
+            )
+            bt_id = str(dis.get("bill_type") or "").strip()
+            bt_no = str(dis.get("billTypeNo") or "").strip().upper()
+            comp_str = str(dis.get("company_name") or company_name or "").strip()
+            bt_name = bt_id_map.get(bt_id) or bt_no_map.get(bt_no) or "Discharge Bill"
+            if is_credit and comp_str and comp_str.lower() not in bt_name.lower():
+                bt_name = f"{bt_name} ({comp_str})"
+
+            discharge_bills.append({
+                "id": f"DISCH_{dis.get('_id') or dis.get('discharge_id') or idx}_{bno}",
+                "module": "Discharge Billing",
+                "bill_no": bno,
+                "date_time": dt_disp or "—",
+                "bill_date_str": dt_dstr or "Undated",
+                "bill_time_str": dt_tstr or "",
+                "bill_date_key": dt_dkey or "0000-00-00",
+                "_sort": dt_sort or "",
+                "bill_type": bt_name,
+                "billing_mode": "INSURANCE" if dis.get("is_insurance_bill") else "DISCHARGE",
+                "bill_category": bill_category,
+                "payment_mode": _format_payment_label(pm_raw, pd, fallback=pm_raw or "Cash"),
+                "bill_status": derived_status,
+                "is_cancelled": is_cancelled,
+                "gross_amount": round(gross, 2),
+                "discount_amount": round(discount, 2),
+                "advance_adjusted": round(adv_adj, 2),
+                "net_amount": round(net, 2),
+                "return_refund_amount": round(sales_ret_adj, 2),
+                "effective_amount": round(effective_amt, 2),
+                "cash_amount": cash_v,
+                "card_upi_amount": card_v,
+                "credit_amount": credit_v,
+                "outlet_code": str(dis.get("outlet_code") or "—"),
+                "shift_no": str(dis.get("shiftno") or "—"),
+                "created_by": _resolve_emp(dis.get("created_by") or ""),
+                "doctor": _resolve_emp(dis.get("doctor") or ""),
+                "remarks": str(dis.get("cancelled_reason") or dis.get("remarks") or "").strip(),
+                "items": items_clean,
+                "refunds_returns": [],
+                "payment_details": pd,
+            })
+
+        # ── 8. Combine ─────────────────────────────────────────────────────────
+        all_bills = advance_bills + pharmacy_bills + investigation_bills + discharge_bills
         all_bills.sort(key=lambda x: (x.get("_sort") or "", x.get("bill_no") or ""), reverse=True)
         for row in all_bills:
             row.pop("_sort", None)
-
-        def _summarize_module(rows):
-            active = [r for r in rows if not r["is_cancelled"]]
-            cancelled = [r for r in rows if r["is_cancelled"]]
-            cash_rows = [r for r in active if r["bill_category"] == "Cash"]
-            credit_rows = [r for r in active if r["bill_category"] == "Credit"]
-            return {
-                "total_count": len(rows),
-                "active_count": len(active),
-                "cancelled_count": len(cancelled),
-                "cancelled_amount": round(sum(r["net_amount"] for r in cancelled), 2),
-                "cash_count": len(cash_rows),
-                "cash_gross": round(sum(r["gross_amount"] for r in cash_rows), 2),
-                "cash_discount": round(sum(r["discount_amount"] for r in cash_rows), 2),
-                "cash_net": round(sum(r["net_amount"] for r in cash_rows), 2),
-                "cash_return_refund": round(sum(r["return_refund_amount"] for r in cash_rows), 2),
-                "cash_effective": round(sum(r["effective_amount"] for r in cash_rows), 2),
-                "credit_count": len(credit_rows),
-                "credit_gross": round(sum(r["gross_amount"] for r in credit_rows), 2),
-                "credit_discount": round(sum(r["discount_amount"] for r in credit_rows), 2),
-                "credit_net": round(sum(r["net_amount"] for r in credit_rows), 2),
-                "credit_return_refund": round(sum(r["return_refund_amount"] for r in credit_rows), 2),
-                "credit_effective": round(sum(r["effective_amount"] for r in credit_rows), 2),
-                "total_gross": round(sum(r["gross_amount"] for r in active), 2),
-                "total_discount": round(sum(r["discount_amount"] for r in active), 2),
-                "total_net": round(sum(r["net_amount"] for r in active), 2),
-                "total_return_refund": round(sum(r["return_refund_amount"] for r in active), 2),
-                "total_effective": round(sum(r["effective_amount"] for r in active), 2),
-            }
-
-        adv_sum = _summarize_module(advance_bills)
-        adv_paid_amount = round(
-            sum(r["effective_amount"] for r in advance_bills if not r["is_cancelled"] and r["bill_status"] == "Paid"),
-            2,
-        )
-        adv_pending_amount = round(
-            sum(r["effective_amount"] for r in advance_bills if not r["is_cancelled"] and r["bill_status"] == "Pending"),
-            2,
-        )
-        adv_sum["paid_amount"] = adv_paid_amount
-        adv_sum["pending_amount"] = adv_pending_amount
-
-        pharm_sum = _summarize_module(pharmacy_bills)
-        invest_sum = _summarize_module(investigation_bills)
-
-        active_all = [r for r in all_bills if not r["is_cancelled"]]
-        active_services = [r for r in (pharmacy_bills + investigation_bills) if not r["is_cancelled"]]
-        cash_all = [r for r in active_all if r["bill_category"] == "Cash"]
-        credit_all = [r for r in active_all if r["bill_category"] == "Credit"]
-        cash_services = [r for r in active_services if r["bill_category"] == "Cash"]
-        credit_services = [r for r in active_services if r["bill_category"] == "Credit"]
-
-        summary = {
-            "advance": adv_sum,
-            "pharmacy": pharm_sum,
-            "investigation": invest_sum,
-            "overall": {
-                "total_bills": len(all_bills),
-                "active_bills": len(active_all),
-                "cancelled_bills": len(all_bills) - len(active_all),
-                "cash_bills_count": len(cash_all),
-                "cash_bills_amount": round(sum(r["effective_amount"] for r in cash_all), 2),
-                "credit_bills_count": len(credit_all),
-                "credit_bills_amount": round(sum(r["effective_amount"] for r in credit_all), 2),
-                "service_cash_count": len(cash_services),
-                "service_cash_amount": round(sum(r["effective_amount"] for r in cash_services), 2),
-                "service_credit_count": len(credit_services),
-                "service_credit_amount": round(sum(r["effective_amount"] for r in credit_services), 2),
-                "total_advance_paid": adv_paid_amount,
-                "total_advance_pending": adv_pending_amount,
-                "total_advance_net": adv_sum["total_effective"],
-                "total_services_gross": round(pharm_sum["total_gross"] + invest_sum["total_gross"], 2),
-                "total_services_discount": round(pharm_sum["total_discount"] + invest_sum["total_discount"], 2),
-                "total_services_return_refund": round(pharm_sum["total_return_refund"] + invest_sum["total_return_refund"], 2),
-                "total_services_net": round(pharm_sum["total_effective"] + invest_sum["total_effective"], 2),
-                "net_credit_after_advance": round(
-                    sum(r["effective_amount"] for r in credit_services) - adv_paid_amount,
-                    2,
-                ),
-            },
-        }
 
         return Response(
             {
                 "success": True,
                 "ip_number": canonical_ip,
                 "patient": patient_info,
-                "summary": summary,
                 "advances": advance_bills,
                 "pharmacy_bills": pharmacy_bills,
                 "investigation_bills": investigation_bills,
+                "discharge_bills": discharge_bills,
                 "bills": all_bills,
             },
             status=status.HTTP_200_OK,
