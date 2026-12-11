@@ -3303,7 +3303,9 @@ def stores_grn_date_report(request):
     for grn in grn_qs:
         if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
             continue
-        d_str = _format_date(grn.date)
+        d_str = _format_date(grn.invoice_date)
+        if not d_str:
+            d_str = _format_date(grn.date)
         if not d_str:
             d_str = _format_date(grn.created_date)
         if not d_str:
