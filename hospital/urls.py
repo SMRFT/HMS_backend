@@ -68,6 +68,17 @@ from .Views import (
     consolidated_bill_analysis,
 )
 from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr, abdm_audit
+from .Views.chairman_dashboard import (
+    common as chairman_common,
+    home_snapshot as chairman_home,
+    revenue_billing as chairman_rev,
+    beds_patient_flow as chairman_beds,
+    specialty_services as chairman_spec,
+    insurance_receivables as chairman_ins,
+    doctors_referrals as chairman_doc,
+    costs_inventory_nabh as chairman_fin,
+    marketing_investor_projects as chairman_growth,
+)
 from .auth import permissions_map
 from .Views.AccountsReport import (
     shift_basis_report,
@@ -837,6 +848,18 @@ urlpatterns = [
     path('hr/internships/edit/<str:pk>/', hr.detail_or_update_internship, name='detail_or_update_internship'),
     path('hr/internships/payment/<str:pk>/', hr.add_payment, name='add_payment'),
     path('hr/internships/approve/<str:pk>/', hr.approve_internship_certificate, name="approve_internship_certificate"),
+
+    # Chairman's Dashboard (Standalone Module)
+    path('chairman/home-snapshot/', chairman_home.chairman_home_snapshot_api, name='chairman_home_snapshot'),
+    path('chairman/targets/', chairman_common.chairman_targets_api, name='chairman_targets'),
+    path('chairman/dictionary/', chairman_common.chairman_dictionary_api, name='chairman_dictionary'),
+    path('chairman/revenue/', chairman_rev.chairman_revenue_api, name='chairman_revenue'),
+    path('chairman/beds-flow/', chairman_beds.chairman_beds_flow_api, name='chairman_beds_flow'),
+    path('chairman/specialty/', chairman_spec.chairman_specialty_api, name='chairman_specialty'),
+    path('chairman/insurance/', chairman_ins.chairman_insurance_api, name='chairman_insurance'),
+    path('chairman/doctors/', chairman_doc.chairman_doctors_api, name='chairman_doctors'),
+    path('chairman/finance-ops/', chairman_fin.chairman_finance_ops_api, name='chairman_finance_ops'),
+    path('chairman/growth-board/', chairman_growth.chairman_growth_board_api, name='chairman_growth_board'),
 
     # ABDM Integration API
     path('abdm/update-bridge-url/', abdm_integration.update_bridge_url_api, name='update_bridge_url_api'),

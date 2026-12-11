@@ -218,7 +218,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/pharmacy_items/[^/]+/?(\?.*)?$': 'HMS-P-PID',
     r'^/_b_a_c_k_e_n_d/HMS/get_pharmacy_item_tracking/?(\?.*)?$': 'HMS-P-PID',
     r'^/_b_a_c_k_e_n_d/HMS/pharmacy_item_purchase_history/?(\?.*)?$': 'HMS-P-PID',
-    r'^/_b_a_c_k_e_n_d/HMS/outlet_stock_list/?(\?.*)?$': 'HMS-P-PID',
+    r'^/_b_a_c_k_e_n_d/HMS/outlet_stock_list/?(\?.*)?$': 'HMS-P-OSL',
 
     r'^/_b_a_c_k_e_n_d/HMS/grn/?(\?.*)?$': 'HMS-P-GRN',
     r'^/_b_a_c_k_e_n_d/HMS/grn(?:/[^/]+)+/$': 'HMS-P-GRNA',
@@ -907,6 +907,9 @@ PAGE_MAPPING = DynamicPageMapping({
         # Tanuh (Publicly accessible like QRScan / InPatientFeedback)
         r'/_b_a_c_k_e_n_d/HMS/tanuh_breast_cancer_screening/?(\?.*)?$'     : 'HMS-P-TBCS',
         r'/_b_a_c_k_e_n_d/HMS/tanuh_student_surveyor_registration/?(\?.*)?$'     : 'HMS-P-TSSR',
+
+        # Chairman's Dashboard (Standalone Module)
+        r'^(/_b_a_c_k_e_n_d/HMS)?/chairman/(home-snapshot|targets|dictionary|revenue|beds-flow|specialty|insurance|doctors|finance-ops|growth-board)/?(\?.*)?$': 'HMS-P-CDASH',
 })
 
  

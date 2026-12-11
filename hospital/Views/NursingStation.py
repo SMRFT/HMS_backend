@@ -583,7 +583,7 @@ def get_admission_list(request):
                     {
                         "ipNumber": {"$in": active_ips},
                         "is_ward_request": True,
-                        "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "cancelled", "completed", "outsourced", "printed", "dispatched"]},
+                        "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "Rejected", "cancelled", "completed", "outsourced", "printed", "dispatched", "rejected"]},
                         "is_active": True
                     },
                     {"ipNumber": 1, "ward_request_type": 1, "item": 1, "status": 1, "_id": 0}
@@ -627,7 +627,7 @@ def get_admission_list(request):
                     if isinstance(raw_items, list) and raw_items:
                         has_pending = any(
                             isinstance(it, dict)
-                            and str(it.get("status") or doc_st).strip().lower() not in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched"]
+                            and str(it.get("status") or doc_st).strip().lower() not in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched", "rejected"]
                             and not it.get("cancelled")
                             and not (w_type != "RADIOLOGY" and is_microbiology_test(it.get("test_id") or it.get("testId") or it.get("item_id")))
                             for it in raw_items
@@ -3383,19 +3383,32 @@ def apply_ward_request_dispatch_update(
                 key = str(iid).strip()
                 billed_qty_map[key] = billed_qty_map.get(key, 0.0) + billed_val
 
-    # 2a. Apply normal billed_qty to existing items
+    # 2a. Apply normal billed_qty to existing items (distribute across lines capped by each line's remaining qty)
     for itm in particulars:
         if not isinstance(itm, dict) or itm.get("is_deleted") or itm.get("deleted_is"):
             continue
         iid_key = str(itm.get("item_id") or "").strip()
-        add_qty = billed_qty_map.get(iid_key, 0.0)
-        if add_qty > 0:
+        avail_to_apply = billed_qty_map.get(iid_key, 0.0)
+        bills_list = list(itm.get("pharmacy_bills") or [])
+        if avail_to_apply > 0 and not (clean_bill_no and clean_bill_no in bills_list):
+            line_req = float(
+                itm.get("requested_qty")
+                if itm.get("requested_qty") is not None
+                else (itm.get("qty") or itm.get("quantity") or 0)
+            )
+            line_del = float(itm.get("deleted_qty") or 0)
+            line_sub = float(itm.get("substituted_qty") or 0)
             prev_disp = float(itm.get("dispatched_qty") or 0)
-            itm["dispatched_qty"] = round(prev_disp + add_qty, 3)
-            bills_list = list(itm.get("pharmacy_bills") or [])
-            if clean_bill_no and clean_bill_no not in bills_list:
-                bills_list.append(clean_bill_no)
-            itm["pharmacy_bills"] = bills_list
+            line_remaining = max(0.0, round(line_req - line_del - line_sub - prev_disp, 3))
+            take = min(avail_to_apply, line_remaining)
+            if take > 0:
+                itm["dispatched_qty"] = round(prev_disp + take, 3)
+                billed_qty_map[iid_key] = round(avail_to_apply - take, 3)
+                if clean_bill_no and clean_bill_no not in bills_list:
+                    bills_list.append(clean_bill_no)
+                itm["pharmacy_bills"] = bills_list
+            elif "pharmacy_bills" not in itm or itm.get("pharmacy_bills") is None:
+                itm["pharmacy_bills"] = []
         elif "pharmacy_bills" not in itm or itm.get("pharmacy_bills") is None:
             itm["pharmacy_bills"] = []
 
@@ -4808,7 +4821,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
                 "is_ward_request": True,
                 "ward_request_type": "LAB",
                 "is_active": True,
-                "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "cancelled", "completed", "outsourced", "printed", "dispatched"]}
+                "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "Rejected", "cancelled", "completed", "outsourced", "printed", "dispatched", "rejected"]}
             }
         ]
     }
@@ -4836,7 +4849,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         for it in (raw_items if isinstance(raw_items, list) else []):
             if isinstance(it, dict) and it.get("itemName"):
                 it_st = str(it.get("status") or status_str or "").strip().lower()
-                if it_st in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched"] or it.get("cancelled"):
+                if it_st in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched", "rejected"] or it.get("cancelled"):
                     continue
                 # Skip Microbiology tests from blocking clearance
                 t_id = it.get("test_id") or it.get("testId") or it.get("item_id")

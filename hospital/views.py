@@ -198,6 +198,7 @@ def patientCreateView(request):
 
         uhid = post_data.get('uhid')
         patient = None
+        is_existing_patient = False
 
         # If customer type is not insurance, explicitly reset company_code
         cust_type = str(post_data.get('customer_type') or post_data.get('customerType') or '').strip().lower()
@@ -214,6 +215,7 @@ def patientCreateView(request):
         if uhid:
             try:
                 patient = Patient.objects.get(uhid=uhid)
+                is_existing_patient = True
                 print(f"Found existing patient: {patient}")
                 serializer = PatientSerializer(patient, data=post_data, partial=True)
             except Patient.DoesNotExist:
@@ -268,12 +270,49 @@ def patientCreateView(request):
                 raise e
 
 
-            # ✅ Automatically create Billing record
+            # ✅ Create Billing record only when appropriate (skip blank demographic-only edits)
             registration_fee = clean_decimal(request.data.get('registrationFee'))
             consulting_fee = clean_decimal(request.data.get('consultingFee'))
             total_fees = clean_decimal(request.data.get('totalFees'))
             payment_method = request.data.get('payment_method', None)
             doctor_id = request.data.get('employeeId', None)
+            if isinstance(doctor_id, str):
+                doctor_id = doctor_id.strip() or None
+
+            has_visit_billing = bool(doctor_id) or any(
+                v is not None and v > 0 for v in (registration_fee, consulting_fee, total_fees)
+            )
+            if is_existing_patient and not has_visit_billing:
+                return Response({
+                    "message": "Patient details updated successfully.",
+                    "uhid": patient.uhid,
+                    "bill_number": None,
+                    "bill_created": False,
+                    "patient": serializer.data
+                }, status=status.HTTP_200_OK)
+
+            # Rapid double-submit guard (60s window for exact same UHID + doctor + total_fees)
+            # Allows legitimate revisits for a different doctor even seconds later.
+            try:
+                from datetime import timedelta
+                cutoff = timezone.now() - timedelta(seconds=60)
+                recent_dup = Billing.objects.filter(
+                    uhid=patient.uhid,
+                    doctor_id=doctor_id,
+                    total_fees=total_fees,
+                    created_date__gte=cutoff,
+                    is_active=True
+                ).order_by('-created_date').first()
+                if recent_dup:
+                    return Response({
+                        "message": "Patient registered successfully.",
+                        "uhid": patient.uhid,
+                        "bill_number": recent_dup.bill_number,
+                        "bill_created": False,
+                        "patient": serializer.data
+                    }, status=status.HTTP_200_OK)
+            except Exception as dup_err:
+                print("Duplicate billing check warning:", dup_err)
 
             # Determine payment status, timing and method
             payment_timing = request.data.get('payment_timing', 'pay_now')

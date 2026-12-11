@@ -913,10 +913,9 @@ def _enrich_grn_items(data_list):
             except Exception:
                 pass
 
-        # Vendor name enrichment
+        # Vendor name enrichment: always match by vendor_id first
         vid = r.get("vendor_id") or r.get("vendor")
-        curr_vname = r.get("vendor_name")
-        if (not curr_vname or str(curr_vname).strip().isdigit() or str(curr_vname).strip().startswith("Vendor #")) and vid is not None:
+        if vid is not None:
             resolved_vendor = vendor_name_map.get(str(vid).strip()) or vendor_name_map.get(vid)
             if resolved_vendor:
                 r["vendor_name"] = resolved_vendor
@@ -1425,18 +1424,21 @@ def grn_view(request, pk=None):
                 created_date=timezone.now(),
                 is_active=True,
             )
-            v_name = payload.get("vendor_name")
-            if not v_name and payload.get("vendor_id"):
+            v_name = None
+            vid = payload.get("vendor_id")
+            if vid is not None:
                 try:
                     _, db = get_hms_db()
                     v_doc = db["hospital_vendor"].find_one(
-                        {"vendor_id": {"$in": [payload.get("vendor_id"), str(payload.get("vendor_id"))]}},
+                        {"vendor_id": {"$in": [vid, str(vid).strip()]}},
                         {"name": 1}
                     )
-                    if v_doc:
+                    if v_doc and v_doc.get("name"):
                         v_name = v_doc.get("name")
                 except Exception:
                     pass
+            if not v_name:
+                v_name = payload.get("vendor_name")
             if v_name:
                 try:
                     _, db = get_hms_db()
@@ -1565,18 +1567,21 @@ def grn_view(request, pk=None):
         now_ts = timezone.now()
         client, hms_db = get_hms_db()
 
-        # Ensure vendor_name is persisted on MongoDB document
-        v_name = incoming.get("vendor_name")
-        if not v_name and incoming.get("vendor_id") and hms_db is not None:
+        # Ensure vendor_name is persisted on MongoDB document (authoritative from hospital_vendor by vendor_id)
+        v_name = None
+        vid = incoming.get("vendor_id") or getattr(saved, "vendor_id", None)
+        if vid is not None and hms_db is not None:
             try:
                 v_doc = hms_db["hospital_vendor"].find_one(
-                    {"vendor_id": {"$in": [incoming.get("vendor_id"), str(incoming.get("vendor_id"))]}},
+                    {"vendor_id": {"$in": [vid, str(vid).strip()]}},
                     {"name": 1}
                 )
-                if v_doc:
+                if v_doc and v_doc.get("name"):
                     v_name = v_doc.get("name")
             except Exception:
                 pass
+        if not v_name:
+            v_name = incoming.get("vendor_name")
         if v_name and hms_db is not None:
             try:
                 hms_db["hospital_grn"].update_one(
@@ -2794,6 +2799,7 @@ def outlet_stock_list(request):
         outlet_param = str(request.GET.get("outlet_code") or "ALL").strip().upper()
         stock_filter = str(request.GET.get("stock_filter") or "available").strip().lower()
         search_q = str(request.GET.get("search") or "").strip()
+        item_id_param = str(request.GET.get("item_id") or "").strip()
         page = max(1, int(request.GET.get("page", 1)))
         page_size = min(500, max(1, int(request.GET.get("page_size", 50))))
 
@@ -2817,6 +2823,12 @@ def outlet_stock_list(request):
             stock_query["outlet_code"] = outlet_param
         else:
             stock_query["outlet_code"] = {"$in": ["OLET001", "OLET002", "OLET006"]}
+
+        if item_id_param:
+            if item_id_param.isdigit():
+                stock_query["item_id"] = {"$in": [int(item_id_param), item_id_param]}
+            else:
+                stock_query["item_id"] = item_id_param
 
         if search_q:
             rgx = {"$regex": re.escape(search_q), "$options": "i"}

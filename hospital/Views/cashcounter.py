@@ -3514,8 +3514,8 @@ def update_mainblock_pendingbills(request):
         )
         target_category = str(data.get("type") or data.get("bill_category") or data.get("category") or "").strip().lower()
 
-        # Resolve target_category to discharge if indicated by bill_type or bill record
-        if target_category != "discharge":
+        # Resolve target_category to discharge or investigation if indicated by bill_type or bill record
+        if target_category not in ("discharge", "investigation"):
             req_bt = data.get("bill_type")
             if str(req_bt).strip() in ["2", "discharge"] or str(data.get("bill_type_name") or "").strip().lower() == "discharge":
                 target_category = "discharge"
@@ -3523,11 +3523,16 @@ def update_mainblock_pendingbills(request):
                 d_check = discharge_col.find_one({"$or": [{"bill_no": bill_no}, {"bill_number": bill_no}]})
                 if d_check:
                     target_category = "discharge"
+                else:
+                    i_check = invest_col.find_one({"investBillNo": bill_no})
+                    if i_check:
+                        target_category = "investigation"
 
         is_discharge = (target_category == "discharge")
+        is_investigation = (target_category == "investigation")
 
-        # Allow 0 amount collection for discharge bills (e.g. fully covered by advance/insurance)
-        if paid_amount_raw == 0 and not is_discharge:
+        # Allow 0 amount collection for discharge and investigation bills (e.g. 100% discount / covered by advance)
+        if paid_amount_raw == 0 and not (is_discharge or is_investigation):
             return Response(
                 {
                     "status": "error",
