@@ -348,12 +348,24 @@ def item_master_detail(request, pk):
                         diff = new_opening_stock - prev_opening_stock
                         if data.get('sync_total_quantity', True):
                             try:
-                                current_tot = safe_float(updated_item.total_quantity, 0.0)
+                                from ..dbcollection import hms_db
+                                raw_doc = hms_db['hospital_itemmaster'].find_one(
+                                    {'item_id': updated_item.item_id},
+                                    {'total_quantity': 1, '_id': 0}
+                                ) or {}
+                                current_tot = safe_float(
+                                    raw_doc.get('total_quantity') if 'total_quantity' in raw_doc else updated_item.total_quantity,
+                                    0.0
+                                )
                                 if current_tot == 0 and prev_opening_stock == 0:
-                                    updated_item.total_quantity = int(round(new_opening_stock))
+                                    new_tot = int(round(new_opening_stock))
                                 else:
-                                    updated_item.total_quantity = max(0, int(round(current_tot + diff)))
-                                updated_item.save(update_fields=['total_quantity'])
+                                    new_tot = max(0, int(round(current_tot + diff)))
+                                hms_db['hospital_itemmaster'].update_one(
+                                    {'item_id': updated_item.item_id},
+                                    {'$set': {'total_quantity': new_tot}}
+                                )
+                                updated_item.total_quantity = new_tot
                             except Exception as sync_err:
                                 print(f"Error syncing total_quantity: {sync_err}")
 
@@ -378,7 +390,9 @@ def item_master_detail(request, pk):
                 except Exception as log_err:
                     print(f"Error creating ItemOpeningStockLog on update: {log_err}")
 
-            return Response(serializer.data)
+            resp_data = dict(serializer.data)
+            resp_data['total_quantity'] = updated_item.total_quantity
+            return Response(resp_data)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == 'DELETE':
