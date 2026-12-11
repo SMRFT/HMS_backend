@@ -583,7 +583,7 @@ def get_admission_list(request):
                     {
                         "ipNumber": {"$in": active_ips},
                         "is_ward_request": True,
-                        "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "cancelled", "completed", "outsourced", "printed", "dispatched"]},
+                        "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "Rejected", "cancelled", "completed", "outsourced", "printed", "dispatched", "rejected"]},
                         "is_active": True
                     },
                     {"ipNumber": 1, "ward_request_type": 1, "item": 1, "status": 1, "_id": 0}
@@ -627,7 +627,7 @@ def get_admission_list(request):
                     if isinstance(raw_items, list) and raw_items:
                         has_pending = any(
                             isinstance(it, dict)
-                            and str(it.get("status") or doc_st).strip().lower() not in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched"]
+                            and str(it.get("status") or doc_st).strip().lower() not in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched", "rejected"]
                             and not it.get("cancelled")
                             and not (w_type != "RADIOLOGY" and is_microbiology_test(it.get("test_id") or it.get("testId") or it.get("item_id")))
                             for it in raw_items
@@ -4808,7 +4808,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
                 "is_ward_request": True,
                 "ward_request_type": "LAB",
                 "is_active": True,
-                "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "cancelled", "completed", "outsourced", "printed", "dispatched"]}
+                "status": {"$nin": ["Cancelled", "Completed", "Result Entered", "Outsourced", "Printed", "Dispatched", "Rejected", "cancelled", "completed", "outsourced", "printed", "dispatched", "rejected"]}
             }
         ]
     }
@@ -4836,7 +4836,7 @@ def get_patient_billing_clearance_data(ip_number, uhid=None):
         for it in (raw_items if isinstance(raw_items, list) else []):
             if isinstance(it, dict) and it.get("itemName"):
                 it_st = str(it.get("status") or status_str or "").strip().lower()
-                if it_st in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched"] or it.get("cancelled"):
+                if it_st in ["cancelled", "completed", "result entered", "outsourced", "printed", "dispatched", "rejected"] or it.get("cancelled"):
                     continue
                 # Skip Microbiology tests from blocking clearance
                 t_id = it.get("test_id") or it.get("testId") or it.get("item_id")
