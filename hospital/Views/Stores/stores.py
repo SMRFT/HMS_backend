@@ -198,6 +198,7 @@ def item_master_list_create(request):
                 'item_id': 1, 'itemName': 1, 'department': 1, 'department_code': 1,
                 'department_name': 1, 'category': 1, 'group': 1, 'group_type': 1,
                 'hsn': 1, 'hsn_code': 1, 'total_quantity': 1, 'approved_quantity': 1,
+                'opening_stock': 1, 'stockReorderLevel': 1,
                 'unit_price': 1, 'rate': 1, 'mrp': 1, 'tax': 1, 'ved_category': 1,
                 'abc_category': 1, 'is_VM': 1, 'barcode': 1
             }
@@ -270,10 +271,6 @@ def item_master_list_create(request):
 
             if op_stock > 0 or remark_val:
                 try:
-                    if op_stock > 0 and (data.get('total_quantity') in (None, 0, '0', '')):
-                        created_item.total_quantity = int(round(op_stock))
-                        created_item.save(update_fields=['total_quantity'])
-
                     log_id = generate_custom_id_without_fy(ItemOpeningStockLog, 'log_id', 'OSL', 6)
                     ItemOpeningStockLog.objects.create(
                         log_id=log_id,
@@ -345,30 +342,6 @@ def item_master_detail(request, pk):
                 try:
                     new_opening_stock = safe_float(updated_item.opening_stock, 0.0)
                     if abs(new_opening_stock - prev_opening_stock) > 0.0001 or remark_val:
-                        diff = new_opening_stock - prev_opening_stock
-                        if data.get('sync_total_quantity', True):
-                            try:
-                                from ..dbcollection import hms_db
-                                raw_doc = hms_db['hospital_itemmaster'].find_one(
-                                    {'item_id': updated_item.item_id},
-                                    {'total_quantity': 1, '_id': 0}
-                                ) or {}
-                                current_tot = safe_float(
-                                    raw_doc.get('total_quantity') if 'total_quantity' in raw_doc else updated_item.total_quantity,
-                                    0.0
-                                )
-                                if current_tot == 0 and prev_opening_stock == 0:
-                                    new_tot = int(round(new_opening_stock))
-                                else:
-                                    new_tot = max(0, int(round(current_tot + diff)))
-                                hms_db['hospital_itemmaster'].update_one(
-                                    {'item_id': updated_item.item_id},
-                                    {'$set': {'total_quantity': new_tot}}
-                                )
-                                updated_item.total_quantity = new_tot
-                            except Exception as sync_err:
-                                print(f"Error syncing total_quantity: {sync_err}")
-
                         log_id = generate_custom_id_without_fy(ItemOpeningStockLog, 'log_id', 'OSL', 6)
                         ItemOpeningStockLog.objects.create(
                             log_id=log_id,
@@ -390,9 +363,7 @@ def item_master_detail(request, pk):
                 except Exception as log_err:
                     print(f"Error creating ItemOpeningStockLog on update: {log_err}")
 
-            resp_data = dict(serializer.data)
-            resp_data['total_quantity'] = updated_item.total_quantity
-            return Response(resp_data)
+            return Response(serializer.data)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == 'DELETE':
@@ -1713,9 +1684,10 @@ def get_stores_intents(request):
     item_map = {
         i["item_id"]: {
             "total_quantity": i.get("total_quantity", 0),
+            "opening_stock": i.get("opening_stock", 0),
             "approved_quantity": i.get("approved_quantity", 0)
         }
-        for i in item_collection.find({"is_active": True}, {"item_id": 1, "total_quantity": 1, "approved_quantity": 1, "_id": 0})
+        for i in item_collection.find({"is_active": True}, {"item_id": 1, "total_quantity": 1, "opening_stock": 1, "approved_quantity": 1, "_id": 0})
         if "item_id" in i
     }
 
@@ -1765,12 +1737,13 @@ def get_stores_intents(request):
 
             stock_data = item_map.get(item_id, {})
 
-            total_qty = stock_data.get("total_quantity", 0)
-            approved_qty = stock_data.get("approved_quantity", 0)
+            total_qty = safe_float(stock_data.get("total_quantity", 0))
+            opening_qty = safe_float(stock_data.get("opening_stock", 0))
+            approved_qty = safe_float(stock_data.get("approved_quantity", 0))
 
-            # ✅ Calculate available stock
-            item["available_stock"] = total_qty - approved_qty
-            item["total_stock"] = total_qty
+            # ✅ Calculate available stock: total_quantity + opening_stock - approved_quantity
+            item["available_stock"] = total_qty + opening_qty - approved_qty
+            item["total_stock"] = total_qty + opening_qty
 
     return Response(data)
 
@@ -2965,9 +2938,10 @@ def vending_machine_report(request):
         g_val = g_info.get('grn_value', 0.0)
         avg_grn_unit_cost = round(g_val / g_qty, 2) if g_qty > 0 else 0.0
 
-        total_qty = int(item_master.total_quantity or 0) if item_master else 0
-        approved_qty = int(item_master.approved_quantity or 0) if item_master else 0
-        available_stock = max(0, total_qty - approved_qty)
+        total_qty = safe_float(getattr(item_master, 'total_quantity', 0) if item_master else 0)
+        opening_qty = safe_float(getattr(item_master, 'opening_stock', 0) if item_master else 0)
+        approved_qty = safe_float(getattr(item_master, 'approved_quantity', 0) if item_master else 0)
+        available_stock = max(0, total_qty + opening_qty - approved_qty)
 
         cost_per_unit = avg_grn_unit_cost if avg_grn_unit_cost > 0 else 0.0
         cogs = s_qty * cost_per_unit
@@ -4485,7 +4459,7 @@ def stores_item_master_stock_report(request):
 
         item_projection = {
             'item_id': 1, 'itemName': 1, 'department': 1, 'category': 1, 'group': 1,
-            'hsn': 1, 'total_quantity': 1, 'approved_quantity': 1, 'unit_price': 1,
+            'hsn': 1, 'total_quantity': 1, 'opening_stock': 1, 'approved_quantity': 1, 'unit_price': 1,
             'mrp': 1, 'rack_no': 1, 'shelf_no': 1
         }
 
@@ -4502,7 +4476,7 @@ def stores_item_master_stock_report(request):
             iid = str(it.get('item_id') or it.get('_id') or '')
             price_info = grn_prices.get(iid, {})
 
-            stock_val = safe_float(it.get('total_quantity'))
+            stock_val = max(0.0, safe_float(it.get('total_quantity')) + safe_float(it.get('opening_stock')) - safe_float(it.get('approved_quantity')))
             raw_mrp = it.get('mrp') or price_info.get('mrp') or it.get('unit_price') or 0
             raw_price = it.get('unit_price') or price_info.get('price') or 0
 
