@@ -210,6 +210,17 @@ def get_pharmacy_stock(request):
         if not is_include_zero and not search_query:
             match_stage["total_stock"] = {"$gt": 0}
 
+        raw_item_ids = data.get("item_ids")
+        if not search_query and isinstance(raw_item_ids, (list, tuple)) and raw_item_ids:
+            parsed_ids = []
+            for x in raw_item_ids:
+                try:
+                    parsed_ids.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+            if parsed_ids:
+                match_stage["item_id"] = {"$in": parsed_ids}
+
         # Fast search filter: if search query is provided, find matching item_ids first
         # Prioritizing items whose names start with the search query ("starting letter filter")
         if search_query:
