@@ -666,6 +666,32 @@ def patient_bill_update(request, bill_number):
             update_set["total_fees"] = t_fee
             update_set["totalAmount"] = t_fee
 
+        # 3. Update Payment Method (Cash <-> Credit) only before Paid
+        old_payment_method = str(bill_doc.get("payment_method") or bill_doc.get("paymentMethod") or "Cash").strip()
+        raw_pm = str(data.get("payment_method") or data.get("paymentMethod") or "").strip()
+        new_payment_method = old_payment_method
+        if raw_pm:
+            pm_low = raw_pm.lower()
+            if pm_low == "cash":
+                new_payment_method = "Cash"
+            elif pm_low == "credit":
+                new_payment_method = "Credit"
+            else:
+                return Response(
+                    {"success": False, "error": "Payment method must be 'Cash' or 'Credit'."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if new_payment_method.lower() != old_payment_method.lower():
+                pay_status = str(bill_doc.get("payment_status") or bill_doc.get("paymentStatus") or "").strip().lower()
+                if pay_status == "paid":
+                    return Response(
+                        {"success": False, "error": "Cannot change payment method for an already Paid bill. Refund/cancel at Cash Counter first."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+                update_set["payment_method"] = new_payment_method
+                update_set["paymentMethod"] = new_payment_method
+
         # Audit information
         user_id = str(getattr(request.user, "username", "") or getattr(request.user, "id", "") or "Staff")
         now_utc = datetime.utcnow()
@@ -673,13 +699,15 @@ def patient_bill_update(request, bill_number):
         update_set["lastmodified_by"] = user_id
 
         # Prepare audit history entry
-        reason = str(data.get("reason") or data.get("remarks") or "Doctor updated via Patients Master").strip()
+        reason = str(data.get("reason") or data.get("remarks") or "Bill updated via Patients Master").strip()
         history_entry = {
-            "action": "doctor_change",
+            "action": "bill_update",
             "from_doctor_id": old_doctor_id,
             "from_doctor_name": old_doctor_name,
             "to_doctor_id": new_doctor_id or old_doctor_id,
             "to_doctor_name": new_doctor_name or old_doctor_name,
+            "from_payment_method": old_payment_method,
+            "to_payment_method": new_payment_method,
             "changed_at": now_utc,
             "changed_by": user_id,
             "reason": reason
@@ -696,11 +724,12 @@ def patient_bill_update(request, bill_number):
 
         return Response({
             "success": True,
-            "message": "Bill and Doctor details updated successfully",
+            "message": "Bill details updated successfully",
             "bill_number": bill_doc.get("bill_number") or clean_b_num,
             "doctor_id": new_doctor_id or old_doctor_id,
             "doctorName": new_doctor_name or old_doctor_name,
-            "department": new_department or bill_doc.get("department", "")
+            "department": new_department or bill_doc.get("department", ""),
+            "payment_method": new_payment_method,
         }, status=status.HTTP_200_OK)
 
     except Exception as e:
