@@ -2169,10 +2169,9 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
             except Exception:
                 pass
 
-        # ── 6. Update Cathlab Intent (hospital_cathlabintent) & hospital_itemmaster ──
+        # ── 6. Update Cathlab Intent (hospital_cathlabintent) ──
         # Criteria: matching ONLY IP Number, is_approved: True, is_active: True, is_billed: False / != True
-        # Update: hospital_cathlabintent.is_billed -> True
-        # Update: hospital_itemmaster.approved_quantity -> increased using item_id
+        # Update: hospital_cathlabintent.is_billed -> True (do NOT modify hospital_itemmaster.approved_quantity)
         cathlab_ip_filter = []
         if ip_number:
             raw_ip = str(ip_number).strip()
@@ -2226,11 +2225,11 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                 except Exception:
                     pass
 
-                # 2. Atomically mark each intent as billed first, then increment approved_quantity only once for unapproved qty
+                # 2. Atomically mark each intent as billed (do not update hospital_itemmaster.approved_quantity)
                 for intent_doc in matching_intents:
                     if "_id" not in intent_doc:
                         continue
-                    claim_res = db["hospital_cathlabintent"].update_one(
+                    db["hospital_cathlabintent"].update_one(
                         {"_id": intent_doc["_id"], "is_billed": {"$ne": True}},
                         {"$set": {
                             "is_billed": True,
@@ -2238,38 +2237,8 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                             "lastmodified_date": now_dt,
                         }}
                     )
-                    if claim_res.modified_count != 1:
-                        continue
-
-                    raw_items = intent_doc.get("items") or []
-                    if isinstance(raw_items, str):
-                        try:
-                            raw_items = _json.loads(raw_items)
-                        except Exception:
-                            raw_items = []
-                    for itm in (raw_items if isinstance(raw_items, list) else []):
-                        if not isinstance(itm, dict):
-                            continue
-                        item_id = itm.get("item_id")
-                        if not item_id:
-                            continue
-                        qty = _to_float(itm.get("approved_quantity") or itm.get("quantity") or 0)
-                        already_appr = _to_float(itm.get("approved_quantity") or 0)
-                        is_already_store_approved = (
-                            str(itm.get("status") or "").strip().lower() == "approved"
-                            and already_appr > 0
-                        )
-                        inc_qty = int(max(0, qty - already_appr)) if is_already_store_approved else int(qty)
-                        if inc_qty > 0:
-                            try:
-                                db["hospital_itemmaster"].update_one(
-                                    {"item_id": str(item_id).strip()},
-                                    {"$inc": {"approved_quantity": inc_qty}}
-                                )
-                            except Exception as ex:
-                                logger.error(f"Error incrementing hospital_itemmaster approved_quantity for {item_id}: {ex}")
             except Exception as e:
-                logger.error(f"Error in updating cathlab intent and itemmaster for IP {ip_number}: {e}")
+                logger.error(f"Error in updating cathlab intent for IP {ip_number}: {e}")
 
     except Exception as e:
         import traceback
@@ -2303,9 +2272,8 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
        - paymentStatus: "Completed" -> "Pending"
        - payment_status: "Completed" -> "Pending"
 
-    4. Cathlab Intent (hospital_cathlabintent) & Item Master (hospital_itemmaster & ItemMaster model):
-       - is_billed: True -> False
-       - Decrements approved_quantity by the approved/billed quantity in hospital_itemmaster
+    4. Cathlab Intent (hospital_cathlabintent):
+       - is_billed: True -> False (does NOT modify hospital_itemmaster.approved_quantity)
 
     5. Implant Request (hospital_implant_request):
        - status: "Completed" -> "Pending"
@@ -2585,54 +2553,7 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
                         except Exception:
                             pass
 
-        # Revert approved_quantity on item master for each matched intent
-        for intent_doc in matching_intents:
-            raw_items = intent_doc.get("items") or []
-            if isinstance(raw_items, str):
-                try:
-                    raw_items = _json.loads(raw_items)
-                except Exception:
-                    raw_items = []
-            for itm in (raw_items if isinstance(raw_items, list) else []):
-                if not isinstance(itm, dict):
-                    continue
-                item_id = itm.get("item_id")
-                qty = int(_to_float(itm.get("approved_quantity") or itm.get("quantity") or 0))
-                if item_id and qty > 0:
-                    try:
-                        db["hospital_itemmaster"].update_one(
-                            {"item_id": str(item_id).strip()},
-                            {"$inc": {"approved_quantity": -qty}}
-                        )
-                        db["hospital_itemmaster"].update_one(
-                            {"item_id": str(item_id).strip(), "approved_quantity": {"$lt": 0}},
-                            {"$set": {"approved_quantity": 0}}
-                        )
-                    except Exception as ex:
-                        logger.error(f"Error decrementing hospital_itemmaster approved_quantity for {item_id}: {ex}")
-
-        # Also check items in billing directly in case intent document wasn't matched above
-        if billing:
-            for itm in getattr(billing, "items", []) or []:
-                if isinstance(itm, dict) and itm.get("source") == "hospital_cathlabintent":
-                    c_item_id = itm.get("test_id") or itm.get("item_id")
-                    c_qty = int(_to_float(itm.get("quantity") or 0))
-                    obj_id_str = itm.get("bill_object_id")
-                    if obj_id_str and not any(str(d.get("_id")) == str(obj_id_str) for d in matching_intents):
-                        if c_item_id and c_qty > 0:
-                            try:
-                                db["hospital_itemmaster"].update_one(
-                                    {"item_id": str(c_item_id).strip()},
-                                    {"$inc": {"approved_quantity": -c_qty}}
-                                )
-                                db["hospital_itemmaster"].update_one(
-                                    {"item_id": str(c_item_id).strip(), "approved_quantity": {"$lt": 0}},
-                                    {"$set": {"approved_quantity": 0}}
-                                )
-                            except Exception:
-                                pass
-
-        # Mark matched cathlab intents is_billed -> False
+        # Mark matched cathlab intents is_billed -> False (do not modify hospital_itemmaster.approved_quantity)
         matched_intent_ids = [d["_id"] for d in matching_intents if "_id" in d]
         if matched_intent_ids:
             db["hospital_cathlabintent"].update_many(
@@ -5075,7 +4996,7 @@ def discharge_billing_list_create(request):
             existing_billed = db["hospital_dischargebilling"].find_one(
                 {
                     "ip_number": req_ip,
-                    "status": "Billed",
+                    "status": {"$in": ["Billed", "Paid", "Partial"]},
                     "is_active": {"$ne": False},
                     "is_cancelled": {"$ne": True},
                 },
@@ -5114,7 +5035,8 @@ def discharge_billing_list_create(request):
                     )
                 existing_billed = db["hospital_dischargebilling"].find_one({
                     "ip_number": str(ip_num).strip(),
-                    "status": "Billed",
+                    "status": {"$in": ["Billed", "Paid", "Partial"]},
+                    "is_active": {"$ne": False},
                     "is_cancelled": {"$ne": True}
                 })
                 if existing_billed:
@@ -5185,7 +5107,7 @@ def _assign_bill_numbers(obj, target_status):
         obj.insurance_bill_number = ""
         return
 
-    if target_status == "Billed":
+    if target_status in ("Billed", "Paid", "Partial"):
         is_ins = bool(getattr(obj, "customer_type", None) == "INSURANCE" or getattr(obj, "is_insurance_bill", False))
         if is_ins:
             if not str(getattr(obj, "insurance_bill_number", None) or "").strip():
@@ -5228,14 +5150,21 @@ def discharge_billing_detail(request, pk):
     if request.method in ["PUT", "PATCH"]:
         curr_status = billing.status
         req_status = str(request.data.get("status") or "").strip()
-        if curr_status == "Billed" and req_status == "Estimate":
+        if str(curr_status or "").strip().lower() == "paid":
+            return Response(
+                {"error": "Paid bills cannot be edited."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if curr_status in ("Billed", "Paid", "Partial") and req_status == "Estimate":
             return Response(
                 {"error": "Cannot save as Estimate once already Billed."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         _apply_fields(billing, request.data, existing=billing, request=request)
-        if request.data.get("status"):
-            billing.status = request.data.get("status")
+        if curr_status in ("Paid", "Partial") and req_status in ("", "Billed"):
+            billing.status = curr_status
+        elif req_status:
+            billing.status = req_status
         else:
             billing.status = curr_status
 
@@ -5251,7 +5180,7 @@ def discharge_billing_detail(request, pk):
             if parsed_bd:
                 billing.bill_date = parsed_bd
 
-        if billing.status in ("Estimate", "Billed"):
+        if billing.status in ("Estimate", "Billed", "Paid", "Partial"):
             _assign_bill_numbers(billing, billing.status)
 
         _normalise_decimals(billing)
@@ -5259,7 +5188,7 @@ def discharge_billing_detail(request, pk):
         try:
             billing.save()
             _sync_mongo_items_array(billing)
-            if billing.status == "Billed":
+            if billing.status in ("Billed", "Paid", "Partial"):
                 _mark_admission_discharged(
                     billing.ip_number,
                     user_id=billing.lastmodified_by,
@@ -5345,7 +5274,7 @@ def convert_estimate_to_bill(request, pk):
 
     existing_billed = [
         b for b in DischargeBilling.objects.all()
-        if b.ip_number == estimate.ip_number and b.status == "Billed" and getattr(b, "discharge_id", None) != estimate.discharge_id and not getattr(b, "is_cancelled", False)
+        if b.ip_number == estimate.ip_number and b.status in ("Billed", "Paid", "Partial") and getattr(b, "discharge_id", None) != estimate.discharge_id and not getattr(b, "is_cancelled", False)
     ]
     if existing_billed:
         return Response(
