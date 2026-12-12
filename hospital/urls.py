@@ -301,6 +301,8 @@ urlpatterns = [
     path('get_active_admission/', room.get_active_admission, name='get_active_admission'), 
     path("room-shifting/", room.room_shifting_view, name="room_shifting"),
     path("room-shifting/<path:ip_number>/update/", room.room_shifting_detail_view, name="room_shifting_detail"),
+    path("room-cleaning-checklist/", room.room_cleaning_checklist_view, name="room_cleaning_checklist"),
+    path("room-cleaning-checklist/<str:pk>/", room.room_cleaning_checklist_view, name="room_cleaning_checklist_detail"),
 
     # Discharge URLs
     path("search-discharge-patient/", discharge.search_discharge_patient, name="search-discharge-patient"),

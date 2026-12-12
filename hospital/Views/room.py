@@ -2789,3 +2789,266 @@ def room_shifting_detail_view(request, ip_number):
         },
         status=status.HTTP_200_OK,
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PATIENT ROOM DISCHARGE CLEANING CHECKLIST
+# GET  /room-cleaning-checklist/       -> list admitted/discharged patients + saved checklist
+# POST /room-cleaning-checklist/       -> create checklist in hospital_room_cleaning_checklist
+# PUT  /room-cleaning-checklist/<pk>/  -> update existing checklist in-place
+# DELETE /room-cleaning-checklist/<pk>/ -> soft delete checklist
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(["GET", "POST", "PUT", "PATCH", "DELETE"])
+@permission_classes([HasRoleAndDataPermission])
+@csrf_exempt
+def room_cleaning_checklist_view(request, pk=None):
+    employee_id, hospital_code, branch_code = _get_auth(request)
+    outlet_code = (
+        request.data.get("auth-outlet-code")
+        or request.headers.get("auth-outlet-code")
+        or "OLET003"
+    )
+    client = None
+    try:
+        client, hms_db = _get_hms_db()
+        col = hms_db["hospital_room_cleaning_checklist"]
+
+        def _serialize_checklist(doc):
+            if not doc:
+                return None
+            out = dict(doc)
+            if "_id" in out:
+                out["_id"] = str(out["_id"])
+            for dt_k in ("created_date", "lastmodified_date"):
+                if hasattr(out.get(dt_k), "isoformat"):
+                    out[dt_k] = out[dt_k].isoformat()
+            return out
+
+        if request.method == "GET":
+            if pk:
+                doc = col.find_one({"checklist_id": str(pk), "is_active": {"$ne": False}})
+                if not doc:
+                    return Response({"success": False, "error": "Checklist not found"}, status=status.HTTP_404_NOT_FOUND)
+                return Response({"success": True, "data": _serialize_checklist(doc)}, status=status.HTTP_200_OK)
+
+            status_filter = str(request.GET.get("status_filter") or "admitted").strip().lower()
+            search_q = str(request.GET.get("search") or "").strip()
+            page = max(1, int(request.GET.get("page") or 1))
+            page_size = min(200, max(1, int(request.GET.get("page_size") or 25)))
+
+            # Build room metadata map (room_number -> floor, block, room_category)
+            room_meta = {}
+            for r in hms_db["hospital_room"].find({}, {"room_number": 1, "floor": 1, "block": 1, "room_category": 1, "_id": 0}):
+                rn = str(r.get("room_number") or "").strip()
+                if rn:
+                    room_meta[rn.upper()] = {
+                        "floor": str(r.get("floor") or "").strip(),
+                        "block": str(r.get("block") or "").strip(),
+                        "room_category": str(r.get("room_category") or "").strip(),
+                    }
+
+            adm_q = {"is_cancelled": {"$ne": True}}
+            if status_filter == "admitted":
+                adm_q["is_admitted"] = True
+                adm_q["is_discharged"] = {"$ne": True}
+            elif status_filter == "discharged":
+                adm_q["is_discharged"] = True
+
+            # Fetch admissions sorted newest first
+            adm_docs = list(
+                hms_db["hospital_admission"]
+                .find(adm_q, {
+                    "_id": 0,
+                    "uhid": 1,
+                    "ipNumber": 1,
+                    "ip_number": 1,
+                    "admissionDateTime": 1,
+                    "dischargeDateTime": 1,
+                    "is_admitted": 1,
+                    "is_discharged": 1,
+                    "ward_status": 1,
+                    "room_details": 1,
+                    "roomShitingDetails": 1,
+                    "room_category": 1,
+                    "customer_type": 1,
+                })
+                .sort("_id", -1)
+                .limit(1000)
+            )
+
+            uhids = list({str(a.get("uhid") or "").strip() for a in adm_docs if a.get("uhid")})
+            patient_map = {}
+            if uhids:
+                for p in hms_db["hospital_patient"].find(
+                    {"uhid": {"$in": uhids}},
+                    {"uhid": 1, "patient_name": 1, "mobile": 1, "age": 1, "gender": 1, "_id": 0},
+                ):
+                    u = str(p.get("uhid") or "").strip()
+                    if u:
+                        patient_map[u] = p
+
+            ip_list = list({str(a.get("ipNumber") or a.get("ip_number") or "").strip() for a in adm_docs if (a.get("ipNumber") or a.get("ip_number"))})
+            checklist_by_ip_room = {}
+            checklist_by_ip = {}
+            if ip_list:
+                for cl in col.find(
+                    {"ip_number": {"$in": ip_list}, "is_active": {"$ne": False}}
+                ).sort("created_date", -1):
+                    s_cl = _serialize_checklist(cl)
+                    ip_k = str(cl.get("ip_number") or "").strip()
+                    rm_k = str(cl.get("room_no") or "").strip().upper()
+                    if ip_k and rm_k and (ip_k, rm_k) not in checklist_by_ip_room:
+                        checklist_by_ip_room[(ip_k, rm_k)] = s_cl
+                    if ip_k and ip_k not in checklist_by_ip:
+                        checklist_by_ip[ip_k] = s_cl
+
+            rows = []
+            for adm in adm_docs:
+                uhid = str(adm.get("uhid") or "").strip()
+                ip_no = str(adm.get("ipNumber") or adm.get("ip_number") or "").strip()
+                pat = patient_map.get(uhid, {})
+                pat_name = str(pat.get("patient_name") or "").strip()
+
+                r_details = _safe_list(adm.get("room_details"))
+                active_rm = next((r for r in reversed(r_details) if isinstance(r, dict) and r.get("is_roomActive")), None)
+                if not active_rm and r_details:
+                    last_rm = r_details[-1]
+                    active_rm = last_rm if isinstance(last_rm, dict) else None
+
+                room_no = str((active_rm or {}).get("roomNo") or (active_rm or {}).get("roomNumber") or "").strip()
+                bed_no = str((active_rm or {}).get("bedNo") or (active_rm or {}).get("bedNumber") or "").strip()
+                rm_info = room_meta.get(room_no.upper(), {})
+                floor = rm_info.get("floor") or ""
+                block = rm_info.get("block") or ""
+                room_cat = str((active_rm or {}).get("room_category") or adm.get("room_category") or rm_info.get("room_category") or "").strip()
+
+                if search_q:
+                    sq = search_q.lower()
+                    if not (
+                        sq in uhid.lower()
+                        or sq in ip_no.lower()
+                        or sq in pat_name.lower()
+                        or sq in room_no.lower()
+                        or sq in floor.lower()
+                    ):
+                        continue
+
+                cl_doc = checklist_by_ip_room.get((ip_no, room_no.upper())) or checklist_by_ip.get(ip_no)
+                adm_dt = adm.get("admissionDateTime")
+                dis_dt = adm.get("dischargeDateTime")
+                rows.append({
+                    "uhid": uhid,
+                    "ip_number": ip_no,
+                    "patient_name": pat_name,
+                    "mobile": pat.get("mobile") or "",
+                    "age": pat.get("age") or "",
+                    "gender": pat.get("gender") or "",
+                    "room_no": room_no,
+                    "bed_no": bed_no,
+                    "floor": floor,
+                    "block": block,
+                    "room_category": room_cat,
+                    "is_admitted": bool(adm.get("is_admitted")),
+                    "is_discharged": bool(adm.get("is_discharged")),
+                    "ward_status": adm.get("ward_status") or "",
+                    "admission_date": adm_dt.isoformat() if hasattr(adm_dt, "isoformat") else (str(adm_dt) if adm_dt else ""),
+                    "discharge_date": dis_dt.isoformat() if hasattr(dis_dt, "isoformat") else (str(dis_dt) if dis_dt else ""),
+                    "checklist": cl_doc,
+                })
+
+            total = len(rows)
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            start = (page - 1) * page_size
+            paged = rows[start:start + page_size]
+
+            return Response({
+                "success": True,
+                "data": paged,
+                "count": total,
+                "total_pages": total_pages,
+                "current_page": page,
+            }, status=status.HTTP_200_OK)
+
+        if request.method == "POST":
+            data = request.data if isinstance(request.data, dict) else {}
+            ip_no = str(data.get("ip_number") or "").strip()
+            room_no = str(data.get("room_no") or "").strip()
+            if not ip_no and not room_no:
+                return Response({"success": False, "error": "IP Number or Room No is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+            now_dt = _now_ist()
+            checklist_id = f"RCC-{uuid4().hex[:10].upper()}"
+            doc = {
+                "checklist_id": checklist_id,
+                "hospital_code": hospital_code,
+                "branch_code": branch_code,
+                "outlet_code": outlet_code,
+                "uhid": str(data.get("uhid") or "").strip(),
+                "ip_number": ip_no,
+                "patient_name": str(data.get("patient_name") or "").strip(),
+                "room_no": room_no,
+                "bed_no": str(data.get("bed_no") or "").strip(),
+                "floor": str(data.get("floor") or "").strip(),
+                "block": str(data.get("block") or "").strip(),
+                "room_category": str(data.get("room_category") or "").strip(),
+                "inspection_details": data.get("inspection_details") or {},
+                "missing_damaged_details": str(data.get("missing_damaged_details") or "").strip(),
+                "time_details": data.get("time_details") or {},
+                "verification": data.get("verification") or {},
+                "final_room_status": str(data.get("final_room_status") or "Ready for Next Patient").strip(),
+                "remarks": str(data.get("remarks") or "").strip(),
+                "created_by": str(employee_id),
+                "created_date": now_dt,
+                "lastmodified_by": str(employee_id),
+                "lastmodified_date": now_dt,
+                "is_active": True,
+            }
+            col.insert_one(doc)
+            return Response({"success": True, "data": _serialize_checklist(doc)}, status=status.HTTP_201_CREATED)
+
+        if request.method in ("PUT", "PATCH"):
+            target_id = str(pk or (request.data or {}).get("checklist_id") or "").strip()
+            if not target_id:
+                return Response({"success": False, "error": "checklist_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+            data = request.data if isinstance(request.data, dict) else {}
+            now_dt = _now_ist()
+            update_fields = {
+                "room_no": str(data.get("room_no") or "").strip(),
+                "bed_no": str(data.get("bed_no") or "").strip(),
+                "floor": str(data.get("floor") or "").strip(),
+                "block": str(data.get("block") or "").strip(),
+                "room_category": str(data.get("room_category") or "").strip(),
+                "inspection_details": data.get("inspection_details") or {},
+                "missing_damaged_details": str(data.get("missing_damaged_details") or "").strip(),
+                "time_details": data.get("time_details") or {},
+                "verification": data.get("verification") or {},
+                "final_room_status": str(data.get("final_room_status") or "Ready for Next Patient").strip(),
+                "remarks": str(data.get("remarks") or "").strip(),
+                "lastmodified_by": str(employee_id),
+                "lastmodified_date": now_dt,
+            }
+            res = col.update_one(
+                {"checklist_id": target_id, "is_active": {"$ne": False}},
+                {"$set": update_fields},
+            )
+            if res.matched_count == 0:
+                return Response({"success": False, "error": "Checklist not found"}, status=status.HTTP_404_NOT_FOUND)
+            updated = col.find_one({"checklist_id": target_id})
+            return Response({"success": True, "data": _serialize_checklist(updated)}, status=status.HTTP_200_OK)
+
+        if request.method == "DELETE":
+            target_id = str(pk or "").strip()
+            if not target_id:
+                return Response({"success": False, "error": "checklist_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+            col.update_one(
+                {"checklist_id": target_id},
+                {"$set": {"is_active": False, "lastmodified_by": str(employee_id), "lastmodified_date": _now_ist()}},
+            )
+            return Response({"success": True, "message": "Checklist deleted"}, status=status.HTTP_200_OK)
+
+    except Exception as e:
+        traceback.print_exc()
+        return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        if client:
+            client.close()

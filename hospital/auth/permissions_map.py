@@ -187,6 +187,8 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/get_active_admission/?(\?.*)?$': 'HMS-P-GADM',
     r'^/_b_a_c_k_e_n_d/HMS/room-shifting/?(\?.*)?$': 'HMS-P-RSHFT',
     r'^/_b_a_c_k_e_n_d/HMS/room-shifting/.+/update/?(\?.*)?$': 'HMS-P-RSHFTD',
+    r'^/_b_a_c_k_e_n_d/HMS/room-cleaning-checklist/?(\?.*)?$': ['HMS-P-RENQ', 'HMS-P-RCLN', 'HMS-P-ADML', 'HMS-P-RCC'],
+    r'^/_b_a_c_k_e_n_d/HMS/room-cleaning-checklist/[^/]+/?(\?.*)?$': ['HMS-P-RENQ', 'HMS-P-RCLN', 'HMS-P-ADML', 'HMS-P-RCC'],
 
     # ==================== ADMISSION ====================
     r'^/_b_a_c_k_e_n_d/HMS/autoipNumber/?(\?.*)?$': 'HMS-P-AIN',
