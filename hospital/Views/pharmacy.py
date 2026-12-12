@@ -7439,21 +7439,15 @@ def searchby_ip(request):
 
     employee_id   = (
         request.headers.get("User-Id")
-        or request.META.get("HTTP_USER_ID")
-        or request.GET.get("employee_id")
-        or data.get("auth-user-id")
+        
     )
     hospital_code = (
         request.headers.get("Hospital-Code")
-        or request.META.get("HTTP_HOSPITAL_CODE")
-        or request.GET.get("hospital_code")
-        or data.get("auth-hospital-code")
+        
     )
     branch_code   = (
         request.headers.get("Branch-Code")
-        or request.META.get("HTTP_BRANCH_CODE")
-        or request.GET.get("branch_code")
-        or data.get("auth-branch-code")
+       
     )
 
     # ── GET ───────────────────────────────────────────────────────────────────
@@ -7988,6 +7982,61 @@ def pharmacy_view_bills(request):
             pass
 
     # =========================================================
+    # ✅ Bulk Join 7: Approved Ward Returns (exclude/reduce returned items in View Bills)
+    # =========================================================
+    wr_return_by_ref = {}  # ref_key -> {(item_id_str, batch_upper): qty}
+    try:
+        ref_bill_nos = set()
+        ref_bill_ids = set()
+        for b in bills:
+            for k in ("bill_no", "request_no"):
+                v = b.get(k)
+                if v:
+                    ref_bill_nos.add(str(v).strip())
+            for k in ("Bill_id", "ward_request_id"):
+                v = b.get(k)
+                if v is not None and str(v).strip() != "":
+                    ref_bill_ids.add(v)
+                    try:
+                        ref_bill_ids.add(int(v))
+                    except (TypeError, ValueError):
+                        pass
+        wr_or = []
+        if ref_bill_nos:
+            wr_or.append({"bill_no": {"$in": list(ref_bill_nos)}})
+        if ref_bill_ids:
+            wr_or.append({"Bill_id": {"$in": list(ref_bill_ids)}})
+        if wr_or:
+            for wret in hms_db["hospital_wardreturndetails"].find(
+                {
+                    "hospital_code": hospital_code,
+                    "branch_code": branch_code,
+                    "status": "Approved",
+                    "$or": wr_or,
+                },
+                {"bill_no": 1, "Bill_id": 1, "medicine_particulars": 1, "_id": 0},
+            ):
+                refs = set()
+                if wret.get("bill_no"):
+                    refs.add(("NO", str(wret["bill_no"]).strip()))
+                if wret.get("Bill_id") is not None and str(wret.get("Bill_id")).strip() != "":
+                    refs.add(("ID", str(wret["Bill_id"]).strip()))
+                for wm in (wret.get("medicine_particulars") or []):
+                    if not isinstance(wm, dict) or wm.get("item_id") is None:
+                        continue
+                    rqty = float(wm.get("return_qty") or wm.get("qty") or 0)
+                    if rqty <= 0:
+                        continue
+                    iid_s = str(wm.get("item_id")).strip()
+                    bn_s = str(wm.get("batch_number") or wm.get("batch_no") or "").strip().upper()
+                    for rkey in refs:
+                        bucket = wr_return_by_ref.setdefault(rkey, {})
+                        k_item = (iid_s, bn_s)
+                        bucket[k_item] = bucket.get(k_item, 0.0) + rqty
+    except Exception:
+        pass
+
+    # =========================================================
     # ✅ Helpers for serialization
     # =========================================================
     def to_num(val):
@@ -8110,7 +8159,20 @@ def pharmacy_view_bills(request):
             if active_r:
                 serialized["room_no"] = " | ".join(filter(None, [active_r.get("ward"), active_r.get("room_no") or active_r.get("room")]))
 
-        # Line items (exclude deleted medicines)
+        # Collect any approved ward returns for this bill (consumable per-bill budget)
+        bill_wr_rem = {}
+        for rk in (
+            ("NO", str(b.get("bill_no") or "").strip()),
+            ("NO", str(b.get("request_no") or "").strip()),
+            ("ID", str(b.get("Bill_id") if b.get("Bill_id") is not None else "").strip()),
+            ("ID", str(b.get("ward_request_id") if b.get("ward_request_id") is not None else "").strip()),
+        ):
+            if rk[1] and rk in wr_return_by_ref:
+                for k_ib, q_ret in wr_return_by_ref[rk].items():
+                    bill_wr_rem[k_ib] = max(bill_wr_rem.get(k_ib, 0.0), q_ret)
+        had_ward_return = False
+
+        # Line items (exclude deleted medicines and approved ward-returned items)
         updated_items = []
         for item in (b.get("medicine_particulars") or []):
             if not isinstance(item, dict):
@@ -8136,6 +8198,28 @@ def pharmacy_view_bills(request):
             orig_qty = float(it.get("qty") or it.get("quantity") or 0)
             if del_qty >= orig_qty and orig_qty > 0:
                 continue
+
+            # Exclude / reduce approved ward-returned quantity
+            if bill_wr_rem and orig_qty > 0 and it.get("item_id") is not None:
+                iid_key = str(it.get("item_id")).strip()
+                bn_key = str(it.get("batch_number") or it.get("batch_no") or it.get("batch") or "").strip().upper()
+                ret_key = (iid_key, bn_key) if (iid_key, bn_key) in bill_wr_rem else ((iid_key, "") if (iid_key, "") in bill_wr_rem else None)
+                if ret_key and bill_wr_rem.get(ret_key, 0.0) > 0:
+                    ret_take = min(orig_qty, bill_wr_rem[ret_key])
+                    bill_wr_rem[ret_key] = round(bill_wr_rem[ret_key] - ret_take, 4)
+                    new_qty = round(orig_qty - ret_take, 4)
+                    had_ward_return = True
+                    if new_qty <= 0:
+                        continue
+                    ratio = new_qty / orig_qty
+                    it["qty"] = new_qty
+                    if it.get("quantity") is not None:
+                        it["quantity"] = new_qty
+                    if it.get("dispatched_qty") is not None:
+                        it["dispatched_qty"] = new_qty
+                    for amt_fld in ("calculated_price", "product_value", "taxable_value", "discount_amount", "CGST_Amt", "SGST_Amt", "total"):
+                        if it.get(amt_fld) is not None:
+                            it[amt_fld] = round(to_num(it.get(amt_fld)) * ratio, 2)
 
             item_id_val = it.get("item_id")
             bn_val = str(it.get("batch_number") or it.get("batch_no") or it.get("batch") or "").strip()
@@ -8250,12 +8334,23 @@ def pharmacy_view_bills(request):
             it["edit_history"]     = it.get("edit_history", [])
             updated_items.append(it)
 
-        # Recalculate bill total if 0
-        items_total = sum(to_num(it.get("calculated_price", 0)) for it in updated_items)
-        if to_num(serialized.get("total_amount", 0)) == 0.0 and items_total > 0:
-            serialized["total_amount"] = round(items_total, 2)
-        if to_num(serialized.get("net_amount", 0)) == 0.0 and items_total > 0:
-            serialized["net_amount"] = round(items_total, 2)
+        # Recalculate bill total if 0 or if ward returns were applied
+        items_total = sum(to_num(it.get("total", 0)) or to_num(it.get("calculated_price", 0)) for it in updated_items)
+        if had_ward_return:
+            new_tot = round(items_total, 2)
+            new_cgst = round(sum(to_num(it.get("CGST_Amt", 0)) for it in updated_items), 2)
+            new_sgst = round(sum(to_num(it.get("SGST_Amt", 0)) for it in updated_items), 2)
+            new_net = float(round(new_tot))
+            serialized["total_amount"] = new_tot
+            serialized["total_cgst_amount"] = new_cgst
+            serialized["total_sgst_amount"] = new_sgst
+            serialized["net_amount"] = new_net
+            serialized["round_off"] = round(new_net - new_tot, 2)
+        else:
+            if to_num(serialized.get("total_amount", 0)) == 0.0 and items_total > 0:
+                serialized["total_amount"] = round(items_total, 2)
+            if to_num(serialized.get("net_amount", 0)) == 0.0 and items_total > 0:
+                serialized["net_amount"] = round(items_total, 2)
 
         # Preserve actual billing_status from DB (Billed / Paid / etc.)
         raw_bs = str(b.get("billing_status") or serialized.get("billing_status") or "").strip()
