@@ -175,6 +175,7 @@ def get_cathlab_items(request):
                 "category": 1,
                 "unit_price": 1,
                 "total_quantity": 1,
+                "opening_stock": 1,
                 "approved_quantity": 1
             }
         ).sort("itemName", 1))
@@ -186,10 +187,14 @@ def get_cathlab_items(request):
             except Exception:
                 tot = 0
             try:
+                op = int(float(str(it.get("opening_stock") or 0)))
+            except Exception:
+                op = 0
+            try:
                 appr = int(float(str(it.get("approved_quantity") or 0)))
             except Exception:
                 appr = 0
-            avail = max(0, tot - appr)
+            avail = max(0, tot + op - appr)
 
             formatted.append({
                 "item_id": it.get("item_id"),
@@ -198,7 +203,7 @@ def get_cathlab_items(request):
                 "hsn": it.get("hsn") or "-",
                 "department": it.get("department") or "DEPT027",
                 "unit_price": it.get("unit_price") or 0,
-                "total_quantity": tot,
+                "total_quantity": tot + op,
                 "approved_quantity": appr,
                 "available_stock": avail,
                 "stock": avail
@@ -338,7 +343,7 @@ def create_cathlab_intent(request):
             str(d.get("item_id", "")).strip(): d
             for d in hms_db["hospital_itemmaster"].find(
                 {"item_id": {"$in": item_ids_req}, "is_active": True},
-                {"item_id": 1, "itemName": 1, "total_quantity": 1, "approved_quantity": 1}
+                {"item_id": 1, "itemName": 1, "total_quantity": 1, "opening_stock": 1, "approved_quantity": 1}
             )
         }
 
@@ -353,8 +358,9 @@ def create_cathlab_intent(request):
                     status=status.HTTP_400_BAD_REQUEST
                 )
             tot = int(float(str(sdoc.get("total_quantity") or 0)))
+            op = int(float(str(sdoc.get("opening_stock") or 0)))
             appr = int(float(str(sdoc.get("approved_quantity") or 0)))
-            avail = max(0, tot - appr)
+            avail = max(0, tot + op - appr)
             if avail <= 0 or qty > avail:
                 return Response(
                     {"error": f"Insufficient stock for '{sdoc.get('itemName') or it.get('name') or iid}' (Available: {avail}, Requested: {qty})."},
@@ -367,8 +373,10 @@ def create_cathlab_intent(request):
                 "batch": str(it.get("batch") or ""),
                 "mrp": it.get("mrp") if it.get("mrp") is not None else "",
                 "quantity": qty,
-                "status": "Pending",
-                "approved_quantity": 0
+                "issued_quantity": qty,
+                "returned_quantity": 0,
+                "status": "Approved",
+                "approved_quantity": qty
             })
 
         intent_id = generate_cathlab_intent_id()
@@ -404,6 +412,16 @@ def create_cathlab_intent(request):
 
         col = hms_db["hospital_cathlabintent"]
         result = col.insert_one(doc)
+
+        # Immediately reserve/deduct stock by incrementing approved_quantity on hospital_itemmaster
+        for ci in clean_items:
+            iid = ci.get("item_id")
+            q = int(ci.get("quantity") or 0)
+            if iid and q > 0:
+                hms_db["hospital_itemmaster"].update_one(
+                    {"item_id": iid},
+                    {"$inc": {"approved_quantity": q}}
+                )
         doc["_id"] = str(result.inserted_id)
         doc["date"] = doc["date"].isoformat() if hasattr(doc["date"], "isoformat") else str(doc["date"])
         doc["created_date"] = doc["created_date"].isoformat() if hasattr(doc["created_date"], "isoformat") else str(doc["created_date"])
@@ -733,10 +751,147 @@ def delete_cathlab_intent(request, pk=None):
         except Exception:
             pass
 
+        # Restore approved_quantity on hospital_itemmaster for unreturned items
+        for it in (doc.get("items") or []):
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("item_id") or "").strip()
+            rem_qty = int(it.get("approved_quantity") if it.get("approved_quantity") is not None else (it.get("quantity") or 0))
+            if iid and rem_qty > 0:
+                hms_db["hospital_itemmaster"].update_one(
+                    {"item_id": iid},
+                    {"$inc": {"approved_quantity": -rem_qty}}
+                )
+                hms_db["hospital_itemmaster"].update_one(
+                    {"item_id": iid, "approved_quantity": {"$lt": 0}},
+                    {"$set": {"approved_quantity": 0}}
+                )
+
         return Response(clean_mongo_value({
             "status": "success",
             "message": "Cath Lab Intent requisition deleted successfully",
             "intent_id": doc.get("intent_id")
+        }), status=status.HTTP_200_OK)
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def return_cathlab_intent(request, pk=None):
+    """
+    Return items from an active, unbilled Cath Lab Intent requisition and decrement
+    hospital_itemmaster.approved_quantity accordingly for accurate stock & billing calculation.
+    """
+    try:
+        intent_pk = pk or request.data.get("intent_id")
+        if not intent_pk:
+            return Response({"error": "Intent ID is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        employee_id, _, _, _ = extract_auth_info_from_token(request)
+        col = hms_db["hospital_cathlabintent"]
+        or_conds = [{"intent_id": str(intent_pk).strip()}]
+        if ObjectId.is_valid(str(intent_pk).strip()):
+            or_conds.append({"_id": ObjectId(str(intent_pk).strip())})
+
+        doc = col.find_one({"$or": or_conds, "is_active": True})
+        if not doc:
+            return Response({"error": "Cath Lab requisition not found or inactive"}, status=status.HTTP_404_NOT_FOUND)
+
+        if doc.get("is_billed") is True:
+            return Response(
+                {"error": "Cannot return items: Requisition has already been billed."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        req_items = request.data.get("items") or []
+        if isinstance(req_items, str):
+            try:
+                req_items = json.loads(req_items)
+            except Exception:
+                req_items = []
+
+        ret_map = {}
+        for ri in req_items:
+            if not isinstance(ri, dict):
+                continue
+            iid = str(ri.get("item_id") or "").strip()
+            rqty = int(float(str(ri.get("return_qty") or ri.get("returned_quantity") or 0)))
+            if iid and rqty > 0:
+                ret_map[iid] = ret_map.get(iid, 0) + rqty
+
+        if not ret_map:
+            return Response({"error": "Please enter at least one valid return quantity (> 0)."}, status=status.HTTP_400_BAD_REQUEST)
+
+        doc_items = doc.get("items") or []
+        updated_items = []
+        stock_restores = []
+
+        for it in doc_items:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("item_id") or "").strip()
+            curr_qty = int(it.get("quantity") or 0)
+            prev_ret = int(it.get("returned_quantity") or 0)
+            issued_qty = int(it.get("issued_quantity") if it.get("issued_quantity") is not None else (curr_qty + prev_ret))
+
+            rqty = ret_map.get(iid, 0)
+            if rqty > 0:
+                if rqty > curr_qty:
+                    return Response(
+                        {"error": f"Return qty ({rqty}) exceeds remaining qty ({curr_qty}) for '{it.get('name') or iid}'."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+                new_curr = curr_qty - rqty
+                new_ret = prev_ret + rqty
+                it["issued_quantity"] = issued_qty
+                it["returned_quantity"] = new_ret
+                it["quantity"] = new_curr
+                it["approved_quantity"] = new_curr
+                it["status"] = "Returned" if new_curr <= 0 else "Approved"
+                stock_restores.append((iid, rqty))
+                ret_map[iid] = 0
+            updated_items.append(it)
+
+        if not stock_restores:
+            return Response({"error": "No matching items found to return."}, status=status.HTTP_400_BAD_REQUEST)
+
+        now_dt = timezone.now()
+        remarks = str(request.data.get("remarks") or "").strip()
+        return_history = list(doc.get("return_history") or [])
+        return_history.append({
+            "returned_by": str(employee_id),
+            "returned_date": now_dt.isoformat(),
+            "remarks": remarks,
+            "items": [{"item_id": iid, "return_qty": rq} for iid, rq in stock_restores]
+        })
+
+        col.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {
+                "items": updated_items,
+                "return_history": return_history,
+                "lastmodified_by": str(employee_id),
+                "lastmodified_date": now_dt
+            }}
+        )
+
+        for iid, rq in stock_restores:
+            hms_db["hospital_itemmaster"].update_one(
+                {"item_id": iid},
+                {"$inc": {"approved_quantity": -rq}}
+            )
+            hms_db["hospital_itemmaster"].update_one(
+                {"item_id": iid, "approved_quantity": {"$lt": 0}},
+                {"$set": {"approved_quantity": 0}}
+            )
+
+        return Response(clean_mongo_value({
+            "status": "success",
+            "message": "Cath Lab items returned successfully",
+            "intent_id": doc.get("intent_id"),
+            "items": updated_items
         }), status=status.HTTP_200_OK)
 
     except Exception as e:
@@ -768,6 +923,7 @@ def get_cathlab_stock_report(request):
                 "item_id": 1,
                 "itemName": 1,
                 "total_quantity": 1,
+                "opening_stock": 1,
                 "approved_quantity": 1,
                 "unit_price": 1,
                 "hsn": 1,
@@ -788,7 +944,7 @@ def get_cathlab_stock_report(request):
             iid = str(it.get("item_id", "")).strip()
             if not iid:
                 continue
-            tot_stock = it.get("total_quantity", 0) or 0
+            tot_stock = (it.get("total_quantity", 0) or 0) + (it.get("opening_stock", 0) or 0)
             appr_stock = it.get("approved_quantity", 0) or 0
             if in_stock_only and max(0, tot_stock - appr_stock) <= 0:
                 continue
@@ -868,7 +1024,7 @@ def get_cathlab_stock_report(request):
         # Build clean item-wise report rows with up to last 5 batches
         report_data = []
         for iid, it in item_map.items():
-            tot_stock = it.get("total_quantity", 0) or 0
+            tot_stock = (it.get("total_quantity", 0) or 0) + (it.get("opening_stock", 0) or 0)
             appr_stock = it.get("approved_quantity", 0) or 0
             avail_stock = max(0, tot_stock - appr_stock)
             item_name = it.get("itemName") or ""

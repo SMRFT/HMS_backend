@@ -666,6 +666,7 @@ urlpatterns = [
     path('cathlab-intent/create/', cathlab_intent.create_cathlab_intent, name='create_cathlab_intent'),
     path('cathlab-intent/update/<str:pk>/', cathlab_intent.update_cathlab_intent, name='update_cathlab_intent'),
     path('cathlab-intent/delete/<str:pk>/', cathlab_intent.delete_cathlab_intent, name='delete_cathlab_intent'),
+    path('cathlab-intent/return/<str:pk>/', cathlab_intent.return_cathlab_intent, name='return_cathlab_intent'),
     path('cathlab-stock-report/', cathlab_intent.get_cathlab_stock_report, name='get_cathlab_stock_report'),
     path('stores-intent-department-approval/', stores.stores_intent_department_approval_view, name='stores_intent_department_approval_view'),
     path('stores-intent-department-approval/<str:employee_id>/', stores.stores_intent_department_approval_view, name='stores_intent_department_approval_detail'),
