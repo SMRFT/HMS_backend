@@ -5739,42 +5739,7 @@ def substitute_medicine(request):
 
 
 
-@api_view(["POST"])
-@permission_classes([HasRoleAndDataPermission])
-def convert_to_bill(request):
-    try:
-        Bill_id = request.data.get("Bill_id")
-        try:
-            b_id_int = int(Bill_id)
-        except (ValueError, TypeError):
-            b_id_int = None
-        id_clause = {"$in": [b_id_int, str(Bill_id)]} if b_id_int is not None else str(Bill_id)
 
-        existing_bill = bill_collection.find_one({"Bill_id": id_clause})
-        if not existing_bill:
-            return Response({"error": "Bill not found"}, status=404)
-        if existing_bill.get("billing_status") == "Cancelled" or existing_bill.get("is_cancelled") is True or existing_bill.get("is_deleted") is True:
-            return Response({"error": "Cannot convert a cancelled ward request / bill to Processing"}, status=400)
-
-        result = bill_collection.update_one(
-            {"Bill_id": id_clause},
-            {
-                "$set": {
-                    "billing_status": "Processing",
-                    "is_active": True,
-                    "lastmodified_date": datetime.utcnow()
-                }
-            }
-        )
-
-        if result.matched_count == 0:
-            return Response({"error": "Bill not found"}, status=404)
-
-        return Response({"status": "success", "message": "Converted to Processing"})
-
-    except Exception as e:
-        return Response({"error": str(e)}, status=500)
-    
 
 
 
