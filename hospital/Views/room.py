@@ -2396,13 +2396,9 @@ def room_shifting_view(request):
                     "is_discharged": {"$ne": True},
                     "is_cancelled": {"$ne": True},
                 }, {"ipNumber": 1}, sort=[("admissionDateTime", -1), ("_id", -1)])
-            if not active_doc:
-                search_vals = list({v for v in [ip_number, uhid] if v})
+            if not active_doc and not ip_number and uhid:
                 active_doc = hms_db["hospital_admission"].find_one({
-                    "$or": [
-                        {"ipNumber": {"$in": search_vals}},
-                        {"uhid": {"$in": search_vals}},
-                    ],
+                    "uhid": uhid,
                     "is_admitted": True,
                     "is_discharged": {"$ne": True},
                     "is_cancelled": {"$ne": True},
@@ -2412,15 +2408,18 @@ def room_shifting_view(request):
                 admission = Admission.objects.filter(ipNumber=str(active_doc["ipNumber"])).first()
 
             if not admission:
-                # Check if an inactive/discharged admission exists to give a clear error
-                search_vals = list({v for v in [ip_number, uhid] if v})
-                existing_adm = hms_db["hospital_admission"].find_one({
-                    "$or": [
-                        {"ipNumber": {"$in": search_vals}},
-                        {"uhid": {"$in": search_vals}},
-                    ]
-                }, {"ipNumber": 1, "is_discharged": 1, "is_cancelled": 1, "is_admitted": 1},
-                   sort=[("admissionDateTime", -1), ("_id", -1)])
+                # Check if an inactive/discharged admission exists (strictly ipNumber vs uhid, never cross-match)
+                if ip_number:
+                    existing_query = {"ipNumber": ip_number}
+                elif uhid:
+                    existing_query = {"uhid": uhid}
+                else:
+                    existing_query = None
+                existing_adm = hms_db["hospital_admission"].find_one(
+                    existing_query,
+                    {"ipNumber": 1, "is_discharged": 1, "is_cancelled": 1, "is_admitted": 1},
+                    sort=[("admissionDateTime", -1), ("_id", -1)]
+                ) if existing_query else None
                 if existing_adm:
                     status_desc = (
                         "discharged" if existing_adm.get("is_discharged") is True
