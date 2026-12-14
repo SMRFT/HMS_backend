@@ -10,6 +10,7 @@ class StoresAssetsManagement(AuditModel):
     barcode = models.CharField(max_length=255)
     date = models.DateField()
     department = models.CharField(max_length=50,null=True,blank=True)
+    nursing_station = models.CharField(max_length=100,null=True,blank=True)
     deactivate_remarks = models.TextField(blank=True, null=True)
     deactivated_date = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)

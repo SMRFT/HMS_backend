@@ -1290,6 +1290,10 @@ def doctor_wise_ip_collection_api(request):
                 item_nm = str(it.get("itemName") or "OTHER CHARGES").strip()
                 head_name = (pkg if pkg else item_nm).upper()
 
+                # Surgery & Anaesthesia fees are sourced from hospital_doctorfeecuts (Approved)
+                if head_name.startswith(("SURGERY", "ANAESTHESIA", "ANASTHESIA")):
+                    continue
+
                 doc_name = _resolve_doc_name(raw_doc, doctor_map).upper()
 
                 raw_rows.append({
@@ -1304,6 +1308,131 @@ def doctor_wise_ip_collection_api(request):
                     "amount": round(doc_fee, 2),
                     "cash_bill": cash_bill,
                 })
+
+        # Fetch SURGERY / ANAESTHESIA from hospital_doctorfeecuts (status: Approved)
+        f_str_iso = f_dt_utc.strftime("%Y-%m-%dT%H:%M:%S")
+        t_str_iso = t_dt_utc.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+        fc_q = {
+            "is_active": {"$ne": False},
+            "status": {"$regex": "^approved$", "$options": "i"},
+            "$or": [
+                {"date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                {"date": {"$gte": f_str_iso, "$lte": t_str_iso}},
+            ],
+        }
+        feecut_docs = list(db["hospital_doctorfeecuts"].find(fc_q, {
+            "ip_number": 1, "uhid": 1, "date": 1, "approved_date": 1,
+            "status": 1, "doctor_breakdown": 1, "outlet_code": 1
+        }))
+
+        if feecut_docs:
+            # Index already-fetched discharge bills by ip_number
+            dis_by_ip = {}
+            for d in discharge_docs:
+                ip_k = str(d.get("ipNumber") or d.get("ip_number") or "").strip()
+                if ip_k and ip_k not in dis_by_ip:
+                    dis_by_ip[ip_k] = d
+
+            missing_fc_ips = list({
+                str(fc.get("ip_number") or "").strip()
+                for fc in feecut_docs
+                if str(fc.get("ip_number") or "").strip() and str(fc.get("ip_number") or "").strip() not in dis_by_ip
+            })
+            if missing_fc_ips:
+                for d in db["hospital_dischargebilling"].find(
+                    {
+                        "$or": [{"ipNumber": {"$in": missing_fc_ips}}, {"ip_number": {"$in": missing_fc_ips}}],
+                        "is_cancelled": {"$ne": True},
+                        "status": {"$nin": ["Estimate", "Cancelled"]},
+                    },
+                    {
+                        "bill_no": 1, "bill_date": 1, "discharge_date": 1, "uhid": 1,
+                        "ipNumber": 1, "ip_number": 1, "patient_name": 1, "patientname": 1,
+                        "payment_method": 1, "payment_mode": 1, "customer_type": 1,
+                        "is_insurance_bill": 1, "outlet_code": 1
+                    }
+                ):
+                    ip_k = str(d.get("ipNumber") or d.get("ip_number") or "").strip()
+                    if ip_k and ip_k not in dis_by_ip:
+                        dis_by_ip[ip_k] = d
+
+            missing_fc_uhids = list({
+                str(fc.get("uhid") or "").strip()
+                for fc in feecut_docs
+                if str(fc.get("uhid") or "").strip() and str(fc.get("uhid") or "").strip() not in patient_map
+            })
+            if missing_fc_uhids:
+                for pat in db["hospital_patient"].find(
+                    {"uhid": {"$in": missing_fc_uhids}},
+                    {"uhid": 1, "firstName": 1, "lastName": 1, "patient_name": 1, "patientname": 1}
+                ):
+                    u_k = str(pat.get("uhid") or "").strip()
+                    if u_k:
+                        patient_map[u_k] = pat
+
+            for fc in feecut_docs:
+                ip_no = str(fc.get("ip_number") or "").strip()
+                dis = dis_by_ip.get(ip_no, {})
+                if outlet_code.lower() != "all":
+                    fc_outlet = str(dis.get("outlet_code") or fc.get("outlet_code") or "").strip()
+                    if fc_outlet and fc_outlet != outlet_code:
+                        continue
+
+                uhid = str(fc.get("uhid") or dis.get("uhid") or "").strip()
+                pat = patient_map.get(uhid, {})
+                pat_name = str(
+                    pat.get("patient_name")
+                    or pat.get("patientname")
+                    or f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip()
+                    or dis.get("patient_name")
+                    or dis.get("patientname")
+                    or "GENERAL PATIENT"
+                ).strip().upper()
+
+                pm = str(dis.get("payment_method") or dis.get("payment_mode") or "").strip().lower()
+                if "multiple" in pm:
+                    cash_bill = "M"
+                elif "credit" in pm or dis.get("is_insurance_bill") or str(dis.get("customer_type") or "").upper() == "INSURANCE":
+                    cash_bill = "N"
+                else:
+                    cash_bill = "Y"
+
+                bill_no = str(dis.get("bill_no") or "").strip()
+                dt_ist = to_ist(fc.get("date") or dis.get("bill_date") or dis.get("discharge_date"))
+                bill_date_str = dt_ist.strftime("%d/%m/%Y") if isinstance(dt_ist, datetime) else ""
+                sort_dt_str = dt_ist.strftime("%Y-%m-%d %H:%M:%S") if isinstance(dt_ist, datetime) else ""
+
+                for entry in (fc.get("doctor_breakdown") or []):
+                    if not isinstance(entry, dict):
+                        continue
+                    doc_id = str(entry.get("doctor_id") or "").strip()
+                    approved_amt = clean_num(entry.get("approved_amount"))
+                    if not doc_id or approved_amt <= 0:
+                        continue
+
+                    role_u = str(entry.get("role") or "").strip().upper()
+                    if "ANAES" in role_u or "ANAS" in role_u:
+                        fc_head = "ANAESTHESIA"
+                    elif "SURG" in role_u:
+                        fc_head = "SURGERY"
+                    elif role_u:
+                        fc_head = role_u if role_u.endswith("FEE") else f"{role_u} FEE"
+                    else:
+                        fc_head = "DOCTOR FEE"
+
+                    doc_name = _resolve_doc_name(doc_id, doctor_map).upper()
+                    raw_rows.append({
+                        "doctor_name": doc_name,
+                        "head_name": fc_head,
+                        "bill_date": bill_date_str,
+                        "_sort_dt": sort_dt_str,
+                        "bill_number": bill_no or ip_no,
+                        "ip_number": ip_no,
+                        "op_number": uhid,
+                        "patient_name": pat_name,
+                        "amount": round(approved_amt, 2),
+                        "cash_bill": cash_bill,
+                    })
 
         doctors_options = sorted({r["doctor_name"] for r in raw_rows})
         heads_options = sorted({r["head_name"] for r in raw_rows})
