@@ -775,9 +775,27 @@ def doctor_revenue_report_api(request):
             }))
 
         def _fetch_pharmacy():
+            f_str_iso = f_dt_utc.strftime("%Y-%m-%dT%H:%M:%S")
+            t_str_iso = t_dt_utc.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+            f_str_spc = f_dt_utc.strftime("%Y-%m-%d %H:%M:%S")
+            t_str_spc = t_dt_utc.strftime("%Y-%m-%d %H:%M:%S")
             q = {
-                "bill_date": {"$gte": f_dt_utc, "$lte": t_dt_utc},
-                "billing_mode": "DIRECT",
+                "$and": [
+                    {
+                        "$or": [
+                            {"bill_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                            {"bill_date": {"$gte": f_str_iso, "$lte": t_str_iso}},
+                            {"bill_date": {"$gte": f_str_spc, "$lte": t_str_spc}},
+                        ]
+                    },
+                    {
+                        "$or": [
+                            {"billing_mode": "DIRECT"},
+                            {"billing_mode": "ESTIMATE", "billing_status": "Paid"},
+                            {"outlet_code": "OLET002", "billing_mode": {"$ne": "IP CREDIT"}, "billing_status": "Paid"},
+                        ]
+                    },
+                ],
                 "is_deleted": {"$ne": True},
                 "billing_status": {"$nin": ["Cancelled", "Estimate", "deleted"]},
             }
@@ -785,7 +803,7 @@ def doctor_revenue_report_api(request):
                 q["outlet_code"] = outlet_code
             return list(db["hospital_pharmacybilling"].find(q, {
                 "bill_no": 1, "sh_bill_no": 1, "bill_date": 1, "uhid": 1,
-                "patientname": 1, "patient_name": 1, "doctor_id": 1,
+                "patientname": 1, "patient_name": 1, "doctor_id": 1, "doctor": 1, "doctor_name": 1,
                 "net_amount": 1, "total_amount": 1, "payment_mode": 1,
                 "payment_details": 1, "customer_type": 1, "company_name": 1,
                 "is_insurance": 1, "medicine_particulars": 1, "items": 1,
@@ -992,8 +1010,8 @@ def doctor_revenue_report_api(request):
             pv = _calc_items_purchase_value(meds, batch_cost_map, item_cost_map)
             uhid = str(pb.get("uhid") or "").strip()
             pat_name, pat_comp = _resolve_patient(uhid, pb.get("patientname") or pb.get("patient_name"))
-            doc_id = str(pb.get("doctor_id") or "").strip()
-            doc_name = _resolve_doc_name(doc_id, doctor_map)
+            doc_id = str(pb.get("doctor_id") or pb.get("doctor") or "").strip()
+            doc_name = _resolve_doc_name(doc_id, doctor_map, fallback_name=pb.get("doctor_name") or "")
             dt_ist = to_ist(pb.get("bill_date"))
             pm_comp = _format_payment_mode_company(
                 pb.get("payment_mode"),

@@ -380,6 +380,7 @@ def item_price_history(request, item_id):
     hospital_code = request.data.get('auth-hospital-code', 'system')
 
     try:
+        import json
         from ..dbcollection import hms_db
         from datetime import datetime, date
 
@@ -397,7 +398,7 @@ def item_price_history(request, item_id):
             id_queries.append({'items.id': int(item_id_str)})
 
         query = {
-            'is_active': {'$in': [True, 1, 'True', 'true']},
+            'is_active': {'$ne': False},
             '$or': id_queries
         }
 
@@ -417,39 +418,97 @@ def item_price_history(request, item_id):
 
         cursor = hms_db['hospital_storesgrn'].find(
             query,
-            {'grn_number': 1, 'date': 1, 'vendor_id': 1, 'items': 1}
+            {'grn_number': 1, 'date': 1, 'vendor_id': 1, 'vendor_name': 1, 'supplier': 1, 'supplier_name': 1, 'items': 1}
         ).sort('date', -1).limit(250)
 
+        grn_docs = list(cursor)
+
+        # Build vendor lookup from hospital_generalstorevendor and hospital_vendor for any missing vendor_name
+        missing_vids = set()
+        for grn in grn_docs:
+            v_name = str(grn.get('vendor_name') or grn.get('supplier_name') or '').strip()
+            vid = str(grn.get('vendor_id') or grn.get('supplier') or '').strip()
+            if not v_name and vid:
+                missing_vids.add(vid)
+
+        vendor_name_map = {}
+        if missing_vids:
+            vid_list = list(missing_vids)
+            for col_name in ('hospital_generalstorevendor', 'hospital_vendor', 'hospital_velavan_vendors'):
+                for vdoc in hms_db[col_name].find(
+                    {'$or': [{'vendor_id': {'$in': vid_list}}, {'vendor_code': {'$in': vid_list}}]},
+                    {'vendor_id': 1, 'vendor_code': 1, 'name': 1, 'vendor_name': 1}
+                ):
+                    vname = str(vdoc.get('name') or vdoc.get('vendor_name') or '').strip()
+                    if not vname:
+                        continue
+                    for key_field in ('vendor_id', 'vendor_code'):
+                        k = str(vdoc.get(key_field) or '').strip()
+                        if k and k not in vendor_name_map:
+                            vendor_name_map[k] = vname
+
+        def _safe_float(val, default=0.0):
+            if val is None or val == '':
+                return default
+            try:
+                return float(str(val))
+            except (ValueError, TypeError):
+                return default
+
         history = []
-        for grn in cursor:
+        for grn in grn_docs:
             items = grn.get('items', [])
+            if isinstance(items, str):
+                try:
+                    items = json.loads(items)
+                except Exception:
+                    items = []
             if isinstance(items, list):
+                vid = str(grn.get('vendor_id') or grn.get('supplier') or '').strip()
+                resolved_vname = (
+                    str(grn.get('vendor_name') or grn.get('supplier_name') or '').strip()
+                    or vendor_name_map.get(vid)
+                    or vid
+                )
                 for itm in items:
                     if not isinstance(itm, dict):
                         continue
-                    i_id = str(itm.get('item_id') or itm.get('id') or itm.get('itemId') or '')
+                    i_id = str(itm.get('item_id') or itm.get('id') or itm.get('itemId') or '').strip()
                     if i_id == item_id_str:
-                        rate_val = itm.get('purchaseCost') or itm.get('unitPrice') or itm.get('rate') or itm.get('purchase_price') or itm.get('unit_price') or itm.get('price') or itm.get('net_amount')
+                        rate_val = (
+                            itm.get('purchaseCost')
+                            if itm.get('purchaseCost') not in (None, '', 0, '0')
+                            else None
+                        )
+                        if rate_val is None:
+                            for k in ('unitPrice', 'rate', 'purchase_price', 'unit_price', 'price', 'net_amount'):
+                                v = itm.get(k)
+                                if v not in (None, '', 0, '0'):
+                                    rate_val = v
+                                    break
                         if rate_val is not None:
-                            try:
-                                rate = float(rate_val)
-                                g_date = grn.get('date')
-                                if isinstance(g_date, (datetime, date)):
-                                    date_str = g_date.strftime("%Y-%m-%d")
-                                elif g_date:
-                                    date_str = str(g_date)[:10]
-                                else:
-                                    date_str = None
+                            rate = _safe_float(rate_val, None)
+                            if rate is None:
+                                continue
+                            g_date = grn.get('date')
+                            if isinstance(g_date, (datetime, date)):
+                                date_str = g_date.strftime("%Y-%m-%d")
+                            elif g_date:
+                                date_str = str(g_date)[:10]
+                            else:
+                                date_str = None
 
-                                history.append({
-                                    "grn_number": grn.get('grn_number'),
-                                    "date": date_str,
-                                    "vendor_id": grn.get('vendor_id'),
-                                    "rate": round(rate, 2),
-                                    "quantity": itm.get('quantity') or 0
-                                })
-                            except (ValueError, TypeError):
-                                pass
+                            qty_val = _safe_float(itm.get('quantity') or 0, 0)
+                            history.append({
+                                "grn_number": grn.get('grn_number'),
+                                "date": date_str,
+                                "vendor_id": vid,
+                                "vendor_name": resolved_vname,
+                                "rate": round(rate, 2),
+                                "quantity": int(qty_val) if qty_val.is_integer() else round(qty_val, 2)
+                            })
+
+        history.sort(key=lambda h: h.get('date') or '', reverse=True)
 
         if not history:
             return Response({"history": [], "lowest": 0, "highest": 0, "average": 0})

@@ -2406,7 +2406,11 @@ def update_medicine_ward_request(request):
 
         updated_medicines = data.get("medicine_particulars", [])
 
-        changed_by = data.get("auth-user-id", "system")
+        changed_by = (
+            request.headers.get("User-Id")
+            or data.get("auth-user-id")
+            or "system"
+        )
 
         if not bill_id:
 
@@ -2645,13 +2649,13 @@ def save_medicine_ward_request(request):
 
         print(data)
 
-        current_user = data.get('auth-user-id', "system")
+        current_user = data.get('auth-user-id')
 
-        branch_code = data.get('auth-branch-code', 'system')
+        branch_code = data.get('auth-branch-code')
 
-        hospital_code = data.get('auth-hospital-code', 'system')
+        hospital_code = data.get('auth-hospital-code')
 
-        outlet_code = data.get('outlet_code', 'system')
+        outlet_code = data.get('outlet_code')
 
         
 
@@ -5478,7 +5482,7 @@ def return_medicine_ward_request(request):
             data.get("requested_by")
             or data.get("auth-user-id")
             or request.headers.get("auth-user-id")
-            or request.META.get("HTTP_AUTH_USER_ID")
+           
         )
 
         if not bill_id:
@@ -5791,7 +5795,7 @@ def get_pending_ward_returns(request):
 
 @api_view(["POST"])
 
-# @permission_classes([HasRoleAndDataPermission])
+@permission_classes([HasRoleAndDataPermission])
 
 def approve_ward_return(request):
 
@@ -5821,7 +5825,11 @@ def approve_ward_return(request):
 
         action = data.get("action", "Approve") # "Approve" or "Reject"
 
-        changed_by = data.get("auth-user-id", "system")
+        changed_by = (
+           
+             data.get("auth-user-id")
+           
+        )
 
         if not bill_id or not return_request_id:
 
@@ -6306,7 +6314,37 @@ def approve_ward_return(request):
                 pass
 
         # 4. Save using WardReturnDetails Model
-        bill_no = (bill_doc.get("bill_no") if bill_doc else None) or (bill_doc.get("request_no") if bill_doc else None) or getattr(bill, "bill_no", None)
+        linked_pb = None
+        if is_wr_doc:
+            pb_candidates = []
+            for m_in in target_pr.get("items", []):
+                m_entry = existing_map.get((str(m_in.get("item_id", "")).strip(), str(m_in.get("batch_number", "")).strip())) or existing_by_id.get(str(m_in.get("item_id", "")).strip())
+                if m_entry and m_entry[1].get("pharmacy_bills"):
+                    pb_candidates.extend([str(x).strip() for x in m_entry[1].get("pharmacy_bills") if x])
+            pb_or = []
+            if pb_candidates:
+                pb_or.append({"bill_no": {"$in": pb_candidates}})
+            if bill_doc.get("ward_request_id") is not None:
+                pb_or.append({"ward_request_id": bill_doc.get("ward_request_id")})
+            if bill_doc.get("request_no"):
+                pb_or.append({"request_no": bill_doc.get("request_no")})
+            if pb_or:
+                linked_pb = mongo_db["hospital_pharmacybilling"].find_one(
+                    {"hospital_code": hospital_code, "branch_code": branch_code, "is_deleted": {"$ne": True}, "$or": pb_or},
+                    sort=[("Bill_id", -1)],
+                )
+            if linked_pb:
+                pb_orig = _to_float(linked_pb.get("net_amount") or linked_pb.get("total_amount") or 0.0)
+                if pb_orig > 0:
+                    original_bill_total = pb_orig
+                    remaining_bill_amount = round(max(0.0, original_bill_total - total_return_amount), 2)
+
+        bill_no = (
+            (linked_pb.get("bill_no") if linked_pb else None)
+            or (bill_doc.get("bill_no") if bill_doc else None)
+            or (bill_doc.get("request_no") if bill_doc else None)
+            or getattr(bill, "bill_no", None)
+        )
 
         uhid = (bill_doc.get("uhid") if bill_doc else None) or getattr(bill, "uhid", None)
 
@@ -6320,22 +6358,16 @@ def approve_ward_return(request):
 
         patient_name = get_patient_name_by_uhid(uhid, inpatient_number)
 
+        employee_id = data.get("auth-user-id")
         auth_emp_id = (
-
-            data.get("auth-user-id")
-
+            employee_id
+            or request.headers.get("User-Id")
             or data.get("employee_id")
-
             or data.get("changed_by")
-
             or request.headers.get("auth-user-id")
-
             or getattr(request.user, "username", "")
-
             or changed_by
-
             or ""
-
         )
 
         pharmacist_id = data.get("pharmacist_id") or auth_emp_id
@@ -6393,6 +6425,19 @@ def approve_ward_return(request):
         )
 
         serializer = WardReturnDetailsSerializer(ward_return_obj)
+        wr_details_data = dict(serializer.data)
+        orig_bill_dt = (
+            (linked_pb.get("bill_date") or linked_pb.get("created_date")) if linked_pb else None
+        ) or (
+            (bill_doc.get("bill_date") or bill_doc.get("created_date")) if bill_doc else None
+        ) or (
+            getattr(bill, "bill_date", None) or getattr(bill, "created_date", None)
+        )
+        if isinstance(orig_bill_dt, datetime) and orig_bill_dt.tzinfo is None:
+            orig_bill_dt = orig_bill_dt.replace(tzinfo=timezone.utc).isoformat()
+        elif isinstance(orig_bill_dt, datetime):
+            orig_bill_dt = orig_bill_dt.isoformat()
+        wr_details_data["bill_date"] = orig_bill_dt
 
         return Response({
 
@@ -6404,7 +6449,11 @@ def approve_ward_return(request):
 
             "ward_return_bill_no": ward_return_bill_no,
 
-            "ward_return_details": serializer.data
+            "auth-user-id": str(auth_emp_id) if auth_emp_id else "",
+
+            "employee_id": str(auth_emp_id) if auth_emp_id else "",
+
+            "ward_return_details": wr_details_data
 
         })
 
@@ -6538,11 +6587,49 @@ def get_ward_return_details(request):
 
             orig_bill = None
 
+            orig_pb_doc = None
+
             if orig_bill_no:
 
                 orig_bill = PharmacyBilling.objects.filter(bill_no=orig_bill_no).first()
 
-            orig_amt = float(r.get("original_bill_amount") or (orig_bill.total_amount if orig_bill else 0.0) or (orig_bill.net_amount if orig_bill else 0.0) or 0.0)
+            if not orig_bill or not getattr(orig_bill, "bill_date", None):
+                pb_or_q = []
+                if orig_bill_no:
+                    pb_or_q.append({"bill_no": orig_bill_no})
+                    pb_or_q.append({"request_no": orig_bill_no})
+                if r.get("Bill_id") is not None:
+                    pb_or_q.append({"ward_request_id": r.get("Bill_id")})
+                if pb_or_q:
+                    orig_pb_doc = mongo_db["hospital_pharmacybilling"].find_one(
+                        {"is_deleted": {"$ne": True}, "$or": pb_or_q},
+                        sort=[("Bill_id", -1)],
+                    )
+                    if orig_pb_doc and orig_pb_doc.get("bill_no"):
+                        orig_bill_no = orig_pb_doc.get("bill_no")
+
+            orig_bill_date = (
+                (getattr(orig_bill, "bill_date", None) if orig_bill else None)
+                or (orig_pb_doc.get("bill_date") if orig_pb_doc else None)
+                or (orig_pb_doc.get("created_date") if orig_pb_doc else None)
+                or (getattr(orig_bill, "created_date", None) if orig_bill else None)
+            )
+            if isinstance(orig_bill_date, datetime) and orig_bill_date.tzinfo is None:
+                orig_bill_date = orig_bill_date.replace(tzinfo=timezone.utc).isoformat()
+            elif isinstance(orig_bill_date, datetime):
+                orig_bill_date = orig_bill_date.isoformat()
+
+            orig_amt = float(
+                r.get("original_bill_amount")
+                or (orig_bill.net_amount if orig_bill else 0.0)
+                or (orig_bill.total_amount if orig_bill else 0.0)
+                or (orig_pb_doc.get("net_amount") if orig_pb_doc else 0.0)
+                or (orig_pb_doc.get("total_amount") if orig_pb_doc else 0.0)
+                or 0.0
+            )
+
+            if orig_amt <= 0 and orig_pb_doc:
+                orig_amt = float(orig_pb_doc.get("net_amount") or orig_pb_doc.get("total_amount") or 0.0)
 
             if orig_bill and orig_amt <= return_amt and float(orig_bill.net_amount or 0) > 0:
 
@@ -6558,15 +6645,15 @@ def get_ward_return_details(request):
 
                 "bill_no": orig_bill_no,
 
-                "Bill_id": r.get("Bill_id") or (orig_bill.Bill_id if orig_bill else None),
+                "Bill_id": (orig_pb_doc.get("Bill_id") if orig_pb_doc else None) or r.get("Bill_id") or (orig_bill.Bill_id if orig_bill else None),
 
                 "uhid": uhid_val,
 
-                "inpatient_number": ip_val or (orig_bill.inpatient_number if orig_bill else ""),
+                "inpatient_number": ip_val or (orig_bill.inpatient_number if orig_bill else "") or (orig_pb_doc.get("inpatient_number") if orig_pb_doc else ""),
 
                 "patient_name": pat_name,
 
-                "room_no": r.get("room_no") or (orig_bill.room_no if orig_bill else ""),
+                "room_no": r.get("room_no") or (orig_bill.room_no if orig_bill else "") or (orig_pb_doc.get("room_no") if orig_pb_doc else ""),
 
                 "doctor_name": doc_name or (orig_bill.doctor_id if orig_bill else ""),
 
@@ -6586,7 +6673,7 @@ def get_ward_return_details(request):
 
                 "medicine_particulars": meds,
 
-                "bill_date": orig_bill.bill_date if orig_bill else None,
+                "bill_date": orig_bill_date,
 
             })
 
