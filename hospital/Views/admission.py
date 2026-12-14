@@ -1872,14 +1872,14 @@ def admission_detail(request, ipNumber):
         branch_code   = (request.data.get("auth-branch-code")   or request.headers.get("Branch-Code")        or "system")
         outlet_code   = request.data.get('auth-outlet-code')
 
-        from django.db.models import Q
+        # Strictly match by ipNumber only (never fall back to uhid, since one patient's UHID can equal another patient's IP number)
         adm = Admission.objects.filter(
-            Q(ipNumber=str(ipNumber)) | Q(uhid=str(ipNumber)),
+            ipNumber=str(ipNumber),
             hospital_code=hospital_code, branch_code=branch_code, outlet_code=outlet_code,
         ).first()
         if not adm:
-            # Fallback without hospital/branch/outlet
-            adm = Admission.objects.filter(Q(ipNumber=str(ipNumber)) | Q(uhid=str(ipNumber))).first()
+            # Fallback without hospital/branch/outlet — strictly by ipNumber only
+            adm = Admission.objects.filter(ipNumber=str(ipNumber)).first()
 
         if not adm:
             return JsonResponse({'success': False, 'error': 'Admission not found'}, status=404)
@@ -2500,8 +2500,8 @@ def admission_advance(request, ipNumber=None):
             if not adm:
                 adm = Admission.objects.filter(ipNumber=target_ip).first()
 
-        # If not found by IP or no IP provided, search for active admission by UHID
-        if not adm and target_uhid:
+        # Only search active admission by UHID when no IP number was provided
+        elif target_uhid:
             adm = Admission.objects.filter(
                 uhid=target_uhid,
                 is_admitted=True,
