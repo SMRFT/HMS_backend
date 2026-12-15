@@ -1318,6 +1318,15 @@ def OP_salesreturn_billdetails(request):
             created_by           = employee_id,
             status               = "Pending"
         )
+
+        # Ensure MongoDB stores medicine_particulars as a native array (not JSON string)
+        try:
+            db["hospital_salesreturn"].update_one(
+                {"return_bill_no": return_bill_no},
+                {"$set": {"medicine_particulars": particulars_to_store}},
+            )
+        except Exception:
+            pass
  
         serializer = SalesReturnSerializer(sales_return)
 
@@ -1837,6 +1846,12 @@ def get_return_bills(request):
                     doc.get("outlet_code")
                     or outlet_code
                 )
+
+                if isinstance(doc.get("medicine_particulars"), str):
+                    try:
+                        doc["medicine_particulars"] = json.loads(doc["medicine_particulars"])
+                    except Exception:
+                        doc["medicine_particulars"] = []
 
                 if isinstance(doc.get("medicine_particulars"), list) and doc["medicine_particulars"]:
                     from .dbcollection import pharmacy_item_collection as _pi_col
