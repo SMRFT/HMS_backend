@@ -2222,8 +2222,8 @@ def stores_lab_used_qty_report(request):
     (from dbcollection.py) on employeeId to return employeeName.
     """
     try:
-        from_date = request.query_params.get('from_date') or request.query_params.get('startDate')
-        to_date = request.query_params.get('to_date') or request.query_params.get('endDate')
+        from_date = request.query_params.get('from_date') 
+        to_date = request.query_params.get('to_date') 
         single_date = request.query_params.get('date')
 
         if single_date and not from_date and not to_date:

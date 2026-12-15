@@ -1063,6 +1063,9 @@ def lab_abstract_api(request):
             for it in raw_items:
                 if not isinstance(it, dict) or it.get('is_deleted') is True:
                     continue
+                item_status = str(it.get('status') or '').strip().lower()
+                if item_status in ('cancelled', 'rejected'):
+                    continue
                 btype = str(it.get('billTypeNo') or b.get('billTypeNo') or '').strip().upper()
                 # Filter: All Lab bill types (LAB01, LAB02, LAB03, RLAB01, CLL01)
                 if not (btype.startswith('LAB') or btype in ('RLAB01', 'CLL01')):
@@ -1079,35 +1082,18 @@ def lab_abstract_api(request):
                 if cost <= 0 and raw_total > 0:
                     cost = round(raw_total / qty, 2)
 
-                # Resolve NABH rate & name from hospital_lab_nabh_rate (matching discharge billing)
-                test_id = it.get('test_id')
-                nabh_code = str(it.get('nabh_code') or '').strip()
-                norm_orig = re.sub(r"[^a-zA-Z0-9]", "", item_name.lower())
-                t_s = str(test_id).strip() if test_id is not None else ""
+                # Resolve NABH code & name strictly from item.nabh_code -> hospital_lab_nabh_rate.nabh_code;
+                # if item has no nabh_code or it is not in hospital_lab_nabh_rate, fallback to "-".
+                raw_nabh_code = str(it.get('nabh_code') or '').strip()
+                matched_rec = lab_map_code.get(raw_nabh_code.upper()) if raw_nabh_code else None
 
-                matched_rec = None
-                if t_s and t_s in lab_map_tid:
-                    matched_rec = lab_map_tid[t_s]
-                elif nabh_code and nabh_code.upper() in lab_map_code:
-                    matched_rec = lab_map_code[nabh_code.upper()]
-                elif norm_orig in lab_map_name:
-                    matched_rec = lab_map_name[norm_orig]
-                elif "hcv" in norm_orig or "hepatitisc" in norm_orig:
-                    matched_rec = lab_map_code.get("LB043")
-                elif "urea" in norm_orig and "bun" not in norm_orig:
-                    matched_rec = lab_map_code.get("LB057")
-                elif "creatinine" in norm_orig:
-                    matched_rec = lab_map_code.get("LB058")
-                elif "hba1c" in norm_orig:
-                    matched_rec = lab_map_code.get("LB122")
-
-                if matched_rec:
-                    if matched_rec.get("nabh_code"):
-                        nabh_code = str(matched_rec.get("nabh_code")).strip()
-                    if nabh_code:
-                        lab_name = matched_rec.get("test_name") or matched_rec.get("name")
-                        if lab_name:
-                            item_name = str(lab_name).strip()
+                if matched_rec and matched_rec.get("nabh_code"):
+                    nabh_code = str(matched_rec.get("nabh_code")).strip()
+                    lab_name = matched_rec.get("test_name") or matched_rec.get("name")
+                    if lab_name: 
+                        item_name = str(lab_name).strip()
+                else:
+                    nabh_code = "-"
 
                 amt = round(raw_total if (raw_total > 0 and cost <= 0) else (cost * qty), 2)
 
