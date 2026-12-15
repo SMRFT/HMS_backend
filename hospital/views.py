@@ -519,7 +519,7 @@ def get_user_permissions(request):
 
         user_profile = diag_collection.find_one(
             emp_query,
-            {"primaryRole": 1, "additionalRoles": 1, "hms_pages": 1, "allowed_pages": 1, "hms_outlets": 1, "page_outlets": 1, "_id": 0}
+            {"primaryRole": 1, "additionalRoles": 1, "hms_pages": 1, "allowed_pages": 1, "hms_outlets": 1, "page_outlets": 1, "assigned_nursing_stations": 1, "_id": 0}
         )
         
         # 1. Fetch data from user profile
@@ -528,6 +528,7 @@ def get_user_permissions(request):
         allowed_pages = None
         hms_outlets = []
         page_outlets = {}
+        assigned_nursing_stations = []
         
         if user_profile:
             p_role = user_profile.get("primaryRole")
@@ -536,6 +537,7 @@ def get_user_permissions(request):
             allowed_pages = user_profile.get("allowed_pages")
             hms_outlets = user_profile.get("hms_outlets", [])
             page_outlets = user_profile.get("page_outlets", {})
+            assigned_nursing_stations = user_profile.get("assigned_nursing_stations", [])
             
             if p_role:
                 roles.append(p_role)
@@ -555,7 +557,8 @@ def get_user_permissions(request):
             "roles": list(set(roles)),
             "hms_pages": list(set(hms_pages)) if isinstance(hms_pages, list) else [],
             "hms_outlets": list(set(hms_outlets)) if isinstance(hms_outlets, list) else [],
-            "page_outlets": page_outlets if isinstance(page_outlets, dict) else {}
+            "page_outlets": page_outlets if isinstance(page_outlets, dict) else {},
+            "assigned_nursing_stations": list(assigned_nursing_stations) if isinstance(assigned_nursing_stations, list) else []
         }, status=200)
 
     except Exception as e:
@@ -603,6 +606,10 @@ def update_user_permissions(request):
         page_outlets = request.data.get('page_outlets')
         if isinstance(page_outlets, dict):
             update_fields["page_outlets"] = page_outlets
+
+        assigned_nursing_stations = request.data.get('assigned_nursing_stations')
+        if isinstance(assigned_nursing_stations, list):
+            update_fields["assigned_nursing_stations"] = assigned_nursing_stations
 
         query_ids = [employee_id, str(employee_id)]
         try:
