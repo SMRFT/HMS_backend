@@ -1858,23 +1858,21 @@ def get_active_account_heads(request):
 
 
 
-def generate_voucher_no():
+def generate_voucher_no(receipt_type=None):
 
-    last_record = ReceiptAndPayment.objects.order_by('-voucher_no').first()
+    prefix = "P" if str(receipt_type or "").strip().lower() == "payment" else "R"
 
+    last_record = ReceiptAndPayment.objects.filter(voucher_no__startswith=prefix).order_by('-voucher_no').first()
 
+    if last_record and last_record.voucher_no and last_record.voucher_no[1:].isdigit():
 
-    if last_record and last_record.voucher_no.isdigit():
-
-        next_no = int(last_record.voucher_no) + 1
+        next_no = int(last_record.voucher_no[1:]) + 1
 
     else:
 
         next_no = 1
 
-
-
-    return str(next_no).zfill(8)  # 00000001 format
+    return f"{prefix}{str(next_no).zfill(7)}"  # R0000001 / P0000001 format
 
 
 
@@ -1902,12 +1900,10 @@ def post_receipt_payments(request):
 
         data = request.data
 
-        # ✅ AUTH DATA
-
-        employee_id   = data.get("auth-user-id") 
-        hospital_code = data.get("auth-hospital-code") 
-        branch_code   = data.get("auth-branch-code") 
-        outlet_code   = data.get("auth-outlet-code") 
+        hospital_code = data.get("auth-hospital-code")
+        branch_code   = data.get("auth-branch-code")
+        outlet_code   = data.get("auth-outlet-code")
+        employee_id   = data.get("auth-user-id")
 
         # ✅ REQUIRED FIELDS FROM FRONTEND
 
@@ -1940,7 +1936,7 @@ def post_receipt_payments(request):
         if emp_cashcounter:
             cash_counter = emp_cashcounter
         else:
-            cash_counter = data.get("CashCounter") or request.META.get("HTTP_OUTLET_CODE")
+            cash_counter = data.get("CashCounter") 
 
         shiftno      = data.get("shiftno")
 
@@ -1968,7 +1964,7 @@ def post_receipt_payments(request):
             }, status=400)
 
         # ✅ Generate voucher number
-        voucher_no = generate_voucher_no()
+        voucher_no = generate_voucher_no(receipt_type)
 
         # ✅ Create record (Counter code should not be stored)
         obj = ReceiptAndPayment.objects.create(
@@ -2021,8 +2017,7 @@ def post_receipt_payments(request):
             # Resolve counter code
             resolved_counter_code = (
                 getattr(active_shift, "CashCounter", None)
-                or cash_counter
-                or "CC0001"
+                
             )
 
             # Format remarks
@@ -2033,11 +2028,11 @@ def post_receipt_payments(request):
                 remarks_str = str(description or f"{receipt_type} - {account_head}").strip()
 
             cash_counter_data = {
-                "hospital_code": str(hospital_code[0] if isinstance(hospital_code, (list, tuple)) else (hospital_code or "SH001")).strip(),
-                "branch_code": str(branch_code[0] if isinstance(branch_code, (list, tuple)) else (branch_code or "SHB001")).strip(),
-                "outlet_code": str(outlet_code[0] if isinstance(outlet_code, (list, tuple)) else (outlet_code or "OLET001")).strip(),
-                "created_by": str(employee_id[0] if isinstance(employee_id, (list, tuple)) else (employee_id or "admin")).strip(),
-                "lastmodified_by": str(employee_id[0] if isinstance(employee_id, (list, tuple)) else (employee_id or "admin")).strip(),
+                "hospital_code": str(hospital_code or "").strip(),
+                "branch_code": str(branch_code or "").strip(),
+                "outlet_code": str(outlet_code or "").strip(),
+                "created_by": str(employee_id or "").strip(),
+                "lastmodified_by": str(employee_id or "").strip(),
 
                 "Bill_id": getattr(obj, "id", None) if isinstance(getattr(obj, "id", None), int) else None,
                 "bill_no": voucher_no,
