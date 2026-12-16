@@ -74,6 +74,101 @@ from ..ward_request_guard import (
 )
 
 
+def _get_user_assigned_stations(request):
+    """Return lowercase set of allowed nursing_station names for the user, or None if unrestricted."""
+    try:
+        emp_id = None
+        if hasattr(request, "headers"):
+            emp_id = request.headers.get("auth-user-id") or request.headers.get("Auth-User-Id")
+        if not emp_id and hasattr(request, "data") and isinstance(request.data, dict):
+            emp_id = request.data.get("auth-user-id")
+        if not emp_id and hasattr(request, "GET"):
+            emp_id = request.GET.get("employeeId") or request.GET.get("auth-user-id")
+        if not emp_id or str(emp_id).strip().lower() == "system":
+            return None
+
+        emp_str = str(emp_id).strip()
+        q_ids = [emp_str]
+        if emp_str.isdigit():
+            q_ids.append(int(emp_str))
+        prof = profile_collection.find_one(
+            {"employeeId": {"$in": q_ids}},
+            {"assigned_nursing_stations": 1, "primaryRole": 1, "isDoctor": 1}
+        )
+        if not prof:
+            return None
+
+        raw_stations = prof.get("assigned_nursing_stations")
+        if not isinstance(raw_stations, list) or len(raw_stations) == 0:
+            return None
+
+        cleaned = [str(s).strip() for s in raw_stations if str(s).strip()]
+        if not cleaned or any(s.upper() == "ALL" for s in cleaned):
+            return None
+
+        return {s.lower() for s in cleaned}
+    except Exception as e:
+        print("Floor permission lookup warning:", e)
+        return None
+
+
+def _resolve_patient_current_station(adm_doc, fallback_room=""):
+    """Resolve (room_no, nursing_station) from an admission's active room."""
+    room_no = ""
+    if adm_doc and isinstance(adm_doc, dict):
+        for field in ["room_details", "roomShiftingDetails", "roomShitingDetails"]:
+            entries = adm_doc.get(field)
+            if isinstance(entries, list) and entries:
+                active_entry = next((s for s in entries if isinstance(s, dict) and s.get("is_roomActive")), None)
+                if not active_entry:
+                    active_entry = entries[-1] if isinstance(entries[-1], dict) else None
+                if active_entry:
+                    found = active_entry.get("newRoomNo") or active_entry.get("roomNo") or active_entry.get("roomNumber") or active_entry.get("room_number")
+                    if found:
+                        room_no = str(found).strip()
+                        break
+        if not room_no:
+            room_no = str(adm_doc.get("roomNo") or adm_doc.get("room_no") or adm_doc.get("ward_name") or adm_doc.get("wardName") or "").strip()
+
+    if not room_no or room_no in ["-", "None", "null"]:
+        room_no = str(fallback_room or "").strip()
+
+    station = ""
+    if room_no:
+        lookup_room = "DIALYSIS" if room_no.upper() == "DLS" else room_no
+        r_doc = room_collection.find_one({"room_number": lookup_room}, {"nursing_station": 1})
+        if not r_doc:
+            import re as _re
+            r_doc = room_collection.find_one({"room_number": {"$regex": f"^{_re.escape(lookup_room)}$", "$options": "i"}}, {"nursing_station": 1})
+        if r_doc:
+            station = str(r_doc.get("nursing_station") or "").strip()
+
+    return room_no, station
+
+
+def _validate_staff_floor_for_investigation(request, adm_doc, fallback_room=""):
+    """Block Lab/Radiology investigation requests if staff is restricted to another floor."""
+    allowed_stations = _get_user_assigned_stations(request)
+    if allowed_stations is None:
+        return None
+    if not adm_doc:
+        return Response({
+            "success": False,
+            "floor_mismatch": True,
+            "error": "Investigation request restricted: Active admission record not found for floor verification."
+        }, status=403)
+    room_no, patient_station = _resolve_patient_current_station(adm_doc, fallback_room)
+    if not patient_station or patient_station.strip().lower() not in allowed_stations:
+        return Response({
+            "success": False,
+            "floor_mismatch": True,
+            "patient_room": room_no,
+            "patient_station": patient_station,
+            "error": f"Investigation request restricted: Patient is currently admitted in Room {room_no or 'N/A'} ({patient_station or 'Unassigned Floor'}). Only {patient_station or 'the respective'} floor staff can raise this request. Please update Room Shifting if the patient has moved."
+        }, status=403)
+    return None
+
+
 def _resolve_doctor_employee_id(raw_doctor):
     """Resolves a doctor name or employeeId using the module-level profile_collection."""
     doctor_id = str(raw_doctor or "").strip()
@@ -1362,6 +1457,11 @@ def save_lab_ward_request(request):
                 room_no = str(adm_doc.get("roomNo") or adm_doc.get("room_no") or adm_doc.get("ward_name") or adm_doc.get("wardName") or "").strip()
         if room_no in ["-", "None", "null"]:
             room_no = ""
+
+        # Enforce floor-level restriction for Lab Investigation Requests
+        floor_err = _validate_staff_floor_for_investigation(request, adm_doc, room_no)
+        if floor_err is not None:
+            return floor_err
 
         # Resolve Age & Age Type
         age = str(data.get("age") or "").strip()
@@ -2679,13 +2779,14 @@ def save_medicine_ward_request(request):
             raw_r = ""
         room_no = raw_r
 
+        adm_doc = mongo_db["hospital_admission"].find_one({
+            "$or": [{"uhid": data.get("uhid")}, {"ipNumber": data.get("ipNumber")}],
+            "is_admitted": True,
+            "is_cancelled": {"$ne": True},
+            "is_discharged": {"$ne": True}
+        })
+
         if not room_no:
-            adm_doc = mongo_db["hospital_admission"].find_one({
-                "$or": [{"uhid": data.get("uhid")}, {"ipNumber": data.get("ipNumber")}],
-                "is_admitted": True,
-                "is_cancelled": {"$ne": True},
-                "is_discharged": {"$ne": True}
-            })
             if adm_doc:
                 for field in ["roomShiftingDetails", "roomShitingDetails", "room_details"]:
                     shifting = adm_doc.get(field, [])
@@ -2698,6 +2799,10 @@ def save_medicine_ward_request(request):
                             if found_room:
                                 room_no = str(found_room).strip()
                                 break
+
+        floor_err = _validate_staff_floor_for_investigation(request, adm_doc, room_no)
+        if floor_err:
+            return floor_err
 
         patient_name = data.get("patient_name", "").strip()
 
@@ -4364,6 +4469,11 @@ def save_radiology_ward_request(request):
                 room_no = str(adm_doc.get("roomNo") or adm_doc.get("room_no") or adm_doc.get("ward_name") or adm_doc.get("wardName") or "").strip()
         if room_no in ["-", "None", "null"]:
             room_no = ""
+
+        # Enforce floor-level restriction for Radiology Investigation Requests
+        floor_err = _validate_staff_floor_for_investigation(request, adm_doc, room_no)
+        if floor_err is not None:
+            return floor_err
 
         # Resolve Age & Age Type
         age = str(data.get("age") or "").strip()
