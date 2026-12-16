@@ -2370,3 +2370,89 @@ def revert_summary(request, ip_no):
     finally:
         if client:
             client.close()
+
+
+@api_view(['PATCH'])
+@permission_classes([HasRoleAndDataPermission])
+def revert_approval_summary(request, ip_no):
+    """Revert final approval and/or preliminary approval for an active discharge summary."""
+    client = None
+    try:
+        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+        collection = client['HMS']['hospital_summary']
+        decoded_ip_no = unquote(ip_no).strip()
+        user_id = request.data.get('auth-user-id', "system")
+
+        revert_final = bool(request.data.get('revert_final'))
+        revert_preliminary = bool(request.data.get('revert_preliminary'))
+
+        if not revert_final and not revert_preliminary:
+            return Response(
+                {"error": "Please select at least one approval to revert"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        doc = collection.find_one(
+            {"ipNo": decoded_ip_no, "is_active": {"$ne": False}},
+            {"approve": 1, "preliminary_approve": 1}
+        )
+        if not doc:
+            return Response({"error": "Summary not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        is_final = bool(doc.get('approve'))
+        is_prelim = bool(doc.get('preliminary_approve'))
+
+        if revert_final and not is_final:
+            return Response(
+                {"error": "Final approval is not active for this summary"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if revert_preliminary and not is_prelim:
+            return Response(
+                {"error": "Preliminary approval is not active for this summary"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if revert_preliminary and is_final and not revert_final:
+            return Response(
+                {"error": "Please revert final approval before reverting preliminary approval"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        now_dt = datetime.utcnow()
+        set_fields = {}
+        reverted_parts = []
+
+        if revert_final:
+            set_fields.update({
+                "approve": False,
+                "approved_by": None,
+                "approve_time": None,
+                "approval_reverted_by": user_id,
+                "approval_reverted_time": now_dt,
+            })
+            reverted_parts.append("Final Approval")
+
+        if revert_preliminary:
+            set_fields.update({
+                "preliminary_approve": False,
+                "preliminary_approved_by": None,
+                "preliminary_approve_time": None,
+                "preliminary_approval_reverted_by": user_id,
+                "preliminary_approval_reverted_time": now_dt,
+            })
+            reverted_parts.append("Preliminary Approval")
+
+        collection.update_one(
+            {"ipNo": decoded_ip_no, "is_active": {"$ne": False}},
+            {"$set": set_fields}
+        )
+
+        return Response(
+            {"message": f"{' and '.join(reverted_parts)} reverted successfully"},
+            status=status.HTTP_200_OK
+        )
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        if client:
+            client.close()
