@@ -938,14 +938,23 @@ def get_cathlab_stock_report(request):
         if isinstance(in_stock_only, str):
             in_stock_only = in_stock_only.lower() in ["true", "1", "yes"]
 
+        def _to_num(val):
+            if val is None or val == "":
+                return 0
+            try:
+                f = float(str(val))
+                return int(f) if f.is_integer() else round(f, 2)
+            except (ValueError, TypeError):
+                return 0
+
         total_items_count = len(items)
         item_map = {}
         for it in items:
             iid = str(it.get("item_id", "")).strip()
             if not iid:
                 continue
-            tot_stock = (it.get("total_quantity", 0) or 0) + (it.get("opening_stock", 0) or 0)
-            appr_stock = it.get("approved_quantity", 0) or 0
+            tot_stock = _to_num(it.get("total_quantity")) + _to_num(it.get("opening_stock"))
+            appr_stock = _to_num(it.get("approved_quantity"))
             if in_stock_only and max(0, tot_stock - appr_stock) <= 0:
                 continue
             item_map[iid] = it
@@ -1024,8 +1033,8 @@ def get_cathlab_stock_report(request):
         # Build clean item-wise report rows with up to last 5 batches
         report_data = []
         for iid, it in item_map.items():
-            tot_stock = (it.get("total_quantity", 0) or 0) + (it.get("opening_stock", 0) or 0)
-            appr_stock = it.get("approved_quantity", 0) or 0
+            tot_stock = _to_num(it.get("total_quantity")) + _to_num(it.get("opening_stock"))
+            appr_stock = _to_num(it.get("approved_quantity"))
             avail_stock = max(0, tot_stock - appr_stock)
             item_name = it.get("itemName") or ""
             hsn = it.get("hsn") or "-"

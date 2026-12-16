@@ -1848,11 +1848,11 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
     try:
         client, db = get_hms_db()
 
-        # ── 1. Update Admission & Room Process ──────────────────────────────
+        # ── 1. Update Admission & Room Process (strictly by ip_number when provided) ──
         adm = None
         if ip_number:
             adm = Admission.objects.filter(ipNumber=ip_number).first()
-        if not adm and uhid:
+        elif uhid:
             adm = Admission.objects.filter(uhid=uhid, is_admitted=True).first()
 
         if adm:
@@ -2303,13 +2303,13 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             clean_ip = raw_ip.replace("/", "")
             ip_variants.extend([raw_ip, clean_ip])
 
-        # ── 1. Revert Admission & Room Details ────────────────────────────────
+        # ── 1. Revert Admission & Room Details (strictly by ipNumber when provided) ──
         adm = None
         for iv in ip_variants:
             adm = Admission.objects.filter(ipNumber=iv).first()
             if adm:
                 break
-        if not adm and uhid:
+        if not adm and not ip_variants and uhid:
             adm = Admission.objects.filter(uhid=str(uhid).strip()).order_by("-admission_id").first()
 
         adm_doc = None
@@ -2319,7 +2319,7 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             })
             if adm_doc:
                 break
-        if not adm_doc and uhid:
+        if not adm_doc and not ip_variants and uhid:
             adm_doc = db["hospital_admission"].find_one(
                 {"uhid": str(uhid).strip()},
                 sort=[("created_date", -1)]
@@ -2409,11 +2409,11 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             except Exception as e:
                 logger.error(f"Error saving SQL Admission on revert: {e}")
 
-        # Update in MongoDB hospital_admission
+        # Update in MongoDB hospital_admission (strictly by IP number when available)
         adm_query = []
         for iv in ip_variants:
             adm_query.extend([{"ipNumber": iv}, {"ip_number": iv}, {"mr_number": iv}, {"legacy_ip": iv}])
-        if uhid:
+        if not adm_query and uhid:
             adm_query.append({"uhid": str(uhid).strip()})
 
         if adm_query:
@@ -2884,19 +2884,32 @@ def search_discharge_patient(request):
             uhid = canonical_uhid
 
             if not allow_discharged:
+                # Always pick the current active, non-discharged admission first
                 admission_doc = db["hospital_admission"].find_one(
-                    {"uhid": uhid, "is_admitted": True, "is_cancelled": {"$ne": True}},
-                    sort=[("admissionDateTime", -1)]
+                    {
+                        "uhid": uhid,
+                        "is_admitted": True,
+                        "is_discharged": {"$ne": True},
+                        "is_cancelled": {"$ne": True},
+                        "ward_status": {"$nin": ["Discharged", "Already Discharged", "discharged", "already discharged"]},
+                        "status": {"$nin": ["Discharged", "discharged"]},
+                    },
+                    sort=[("admissionDateTime", -1), ("_id", -1)]
                 )
+                if not admission_doc:
+                    admission_doc = db["hospital_admission"].find_one(
+                        {"uhid": uhid, "is_admitted": True, "is_cancelled": {"$ne": True}},
+                        sort=[("admissionDateTime", -1), ("_id", -1)]
+                    )
             else:
                 admission_doc = db["hospital_admission"].find_one(
                     {"uhid": uhid, "is_cancelled": {"$ne": True}},
-                    sort=[("admissionDateTime", -1)]
+                    sort=[("admissionDateTime", -1), ("_id", -1)]
                 )
                 if not admission_doc:
                     admission_doc = db["hospital_admission"].find_one(
                         {"uhid": uhid},
-                        sort=[("admissionDateTime", -1)]
+                        sort=[("admissionDateTime", -1), ("_id", -1)]
                     )
 
             if not allow_discharged and (not admission_doc or not admission_doc.get("is_admitted") or admission_doc.get("is_cancelled")):

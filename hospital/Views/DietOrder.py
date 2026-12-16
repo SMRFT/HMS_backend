@@ -567,6 +567,7 @@ def get_diet_extra_master(request):
                     "clean_name":   doc.get('clean_name', doc.get('item_name', "")),
                     "room_type":    doc.get('room_type', "NORMAL"),
                     "category":     doc.get('category', ""),
+                    "meal_sessions": doc.get('meal_sessions') or ["Breakfast", "Lunch", "Snacks", "Dinner"],
                     "serving_size": doc.get('serving_size', ""),
                     "calories":     doc.get('calories', 0),
                     "price":        to_float(doc.get('price', 0)),
@@ -591,6 +592,12 @@ def save_diet_extra_master(request):
         custom_item_id  = data.get("item_id", "")
         room_type  = str(data.get("room_type", "NORMAL")).strip().upper()
         category   = data.get("category", "")
+        raw_sessions = data.get("meal_sessions")
+        valid_sessions = ["Breakfast", "Lunch", "Snacks", "Dinner"]
+        if isinstance(raw_sessions, list) and len(raw_sessions) > 0:
+            meal_sessions = [s for s in valid_sessions if s in raw_sessions] or valid_sessions
+        else:
+            meal_sessions = valid_sessions
         serving_size = data.get("serving_size", "")
         calories   = int(data.get("calories", 0))
         clean_name = data.get("clean_name", item_name)
@@ -612,6 +619,7 @@ def save_diet_extra_master(request):
             "clean_name": clean_name,
             "room_type": room_type if room_type in ["VIP", "NORMAL"] else "NORMAL",
             "category": category,
+            "meal_sessions": meal_sessions,
             "serving_size": serving_size,
             "calories": calories,
             "price": price,
