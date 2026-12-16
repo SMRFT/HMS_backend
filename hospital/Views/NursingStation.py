@@ -3387,6 +3387,8 @@ def apply_ward_request_dispatch_update(
                 key = str(iid).strip()
                 billed_qty_map[key] = billed_qty_map.get(key, 0.0) + billed_val
 
+    orig_billed_qty_map = dict(billed_qty_map)
+
     # 2a. Apply normal billed_qty to existing items (distribute across lines capped by each line's remaining qty)
     for itm in particulars:
         if not isinstance(itm, dict) or itm.get("is_deleted") or itm.get("deleted_is"):
@@ -3508,7 +3510,7 @@ def apply_ward_request_dispatch_update(
                     "dispatch_status": new_dispatch_status,
                     "items": [
                         {"item_id": k, "dispatched_qty": v}
-                        for k, v in billed_qty_map.items()
+                        for k, v in orig_billed_qty_map.items()
                     ],
                     "substitutes": [
                         {
@@ -3537,7 +3539,7 @@ def apply_ward_request_dispatch_update(
             t_items = list(t_doc.get("items") or [])
             for ti in t_items:
                 tk = str(ti.get("item_id") or "").strip()
-                add_t_qty = billed_qty_map.get(tk, 0.0)
+                add_t_qty = orig_billed_qty_map.get(tk, 0.0)
                 if add_t_qty > 0:
                     prev_t_disp = float(ti.get("dispatched_qty") or 0)
                     ti["dispatched_qty"] = round(prev_t_disp + add_t_qty, 3)

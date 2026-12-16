@@ -2353,15 +2353,37 @@ def save_pharmacy_bill(request):
             if wr_ref_id and bill_no:
                 try:
                     from .NursingStation import apply_ward_request_dispatch_update
+                    req_tr_id = str(data.get("transfer_id") or "").strip() or None
+                    active_tr = None
+                    try:
+                        wr_ref_int = int(wr_ref_id)
+                        wr_ref_clause = {"$in": [wr_ref_int, str(wr_ref_id)]}
+                    except (TypeError, ValueError):
+                        wr_ref_clause = str(wr_ref_id)
+                    if req_tr_id:
+                        active_tr = mongo_db["hospital_wardrequest_transfer"].find_one({"transfer_id": req_tr_id})
+                    elif outlet_code:
+                        tr_out = outlet_code[0] if isinstance(outlet_code, (list, tuple)) and outlet_code else outlet_code
+                        active_tr = mongo_db["hospital_wardrequest_transfer"].find_one({
+                            "ward_request_id": wr_ref_clause,
+                            "transferred_to": str(tr_out).strip(),
+                            "status": {"$in": ["Pending", "Processing"]},
+                        })
                     apply_ward_request_dispatch_update(
                         wr_ref_id,
                         bill_no=bill_no,
                         items=[
-                            {"item_id": m.get("item_id"), "billed_qty": m.get("billed_qty") or m.get("qty")}
+                            {
+                                "item_id": m.get("item_id"),
+                                "billed_qty": m.get("billed_qty") or m.get("qty"),
+                                "dispatched_qty": m.get("dispatched_qty") if m.get("dispatched_qty") is not None else (m.get("billed_qty") or m.get("qty")),
+                            }
                             for m in billed_meds
                             if isinstance(m, dict) and m.get("item_id") is not None
                         ],
                         changed_by=employee_id or "system",
+                        is_transfer_dispatch=bool(data.get("is_transferred") or req_tr_id or active_tr),
+                        transfer_id=req_tr_id or (active_tr.get("transfer_id") if active_tr else None),
                     )
                 except Exception as wr_exc:
                     print("apply_ward_request_dispatch_update warning in save_pharmacy_bill:", wr_exc)
