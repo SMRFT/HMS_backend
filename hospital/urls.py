@@ -394,6 +394,7 @@ urlpatterns = [
     re_path(r'^check-summary-exists/(?P<ip_no>.+)/$', summary.check_summary_exists, name='check_summary_exists'),
     re_path(r'^preliminary-approve-summary/(?P<ip_no>.+)/$', summary.preliminary_approve_summary, name='preliminary_approve_summary'),
     re_path(r'^approve-summary/(?P<ip_no>.+)/$', summary.approve_summary, name='approve_summary'),
+    re_path(r'^revert-approval-summary/(?P<ip_no>.+)/$', summary.revert_approval_summary, name='revert_approval_summary'),
     re_path(r'^delete-summary/(?P<ip_no>.+)/$', summary.delete_summary, name='delete_summary'),
     re_path(r'^revert-summary/(?P<ip_no>.+)/$', summary.revert_summary, name='revert_summary'),
     re_path(r'^get-editsummary/(?P<ip_no>.+)/$', summary.get_editsummary, name='get_editsummary'),

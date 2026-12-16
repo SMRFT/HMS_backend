@@ -620,7 +620,7 @@ def consolidated_bill_analysis_view(request):
             )
 
             dt_disp, dt_sort, dt_dstr, dt_tstr, dt_dkey = _fmt_ist_parts(
-                ap.get("paid_datetime") or ap.get("bill_date") or ap.get("created_date") or ap.get("date")
+                ap.get("paid_datetime") or ap.get("paid_date") or ap.get("bill_date") or ap.get("created_date") or ap.get("date")
             )
             bt_id = str(ap.get("bill_type") or "").strip()
             bt_no = str(ap.get("billTypeNo") or "").strip().upper()
@@ -989,6 +989,8 @@ def consolidated_bill_analysis_view(request):
             items_sum = 0.0
             for it in raw_items:
                 if not isinstance(it, dict):
+                    continue
+                if str(it.get("status") or "").strip().lower() == "cancelled":
                     continue
                 tid = str(it.get("item_id") or it.get("test_id") or "").strip()
                 qty_v = _to_float(it.get("quantity") or 1)

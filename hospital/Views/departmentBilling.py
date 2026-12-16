@@ -1937,6 +1937,7 @@ def billing_report_view(request):
                 },
                 {"_id": 0, "investBillNo": 1, "item": 1,
                  "refundBillNo": 1, "refundBillDate": 1, "refundRemarks": 1,
+                 "refund_finalPrice": 1,
                  "is_approved": 1, "approved_by": 1, "approved_date": 1}
             )
 
@@ -1968,13 +1969,14 @@ def billing_report_view(request):
                 # One entry per refund document (previously duplicated per item)
                 if items:
                     refund_details.setdefault(bill_no, []).append({
-                        "refundBillNo":   rdoc.get("refundBillNo", ""),
-                        "refundBillDate": rdoc.get("refundBillDate", ""),
-                        "refundRemarks":  rdoc.get("refundRemarks", ""),
-                        "is_approved":    rdoc.get("is_approved", False),
-                        "approved_by":    rdoc.get("approved_by", None),
-                        "approved_date":  rdoc.get("approved_date", None),
-                        "item":           items,
+                        "refundBillNo":      rdoc.get("refundBillNo", ""),
+                        "refundBillDate":    rdoc.get("refundBillDate", ""),
+                        "refundRemarks":     rdoc.get("refundRemarks", ""),
+                        "refund_finalPrice": rdoc.get("refund_finalPrice", ""),
+                        "is_approved":       rdoc.get("is_approved", False),
+                        "approved_by":       rdoc.get("approved_by", None),
+                        "approved_date":     rdoc.get("approved_date", None),
+                        "item":              items,
                     })
 
         # ── Batch Patient Cache ────────────────────────────────
