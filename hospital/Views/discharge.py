@@ -3624,23 +3624,10 @@ def search_discharge_patient(request):
                     matched_rec = None
                     norm_orig = re.sub(r"[^a-zA-Z0-9]", "", orig_name.lower())
 
-                    if is_insurance:
+                    if is_insurance and nabh_code:
                         if is_lab:
-                            t_s = str(test_id).strip() if test_id is not None else ""
-                            if t_s and t_s in lab_map_tid:
-                                matched_rec = lab_map_tid[t_s]
-                            elif nabh_code and nabh_code.upper() in lab_map_code:
+                            if nabh_code.upper() in lab_map_code:
                                 matched_rec = lab_map_code[nabh_code.upper()]
-                            elif norm_orig in lab_map_name:
-                                matched_rec = lab_map_name[norm_orig]
-                            elif "hcv" in norm_orig or "hepatitisc" in norm_orig:
-                                matched_rec = lab_map_code.get("LB043")
-                            elif "urea" in norm_orig and "bun" not in norm_orig:
-                                matched_rec = lab_map_code.get("LB057")
-                            elif "creatinine" in norm_orig:
-                                matched_rec = lab_map_code.get("LB058")
-                            elif "hba1c" in norm_orig:
-                                matched_rec = lab_map_code.get("LB122")
 
                             if matched_rec:
                                 lab_name = matched_rec.get("test_name") or matched_rec.get("name")
@@ -3651,18 +3638,8 @@ def search_discharge_patient(request):
                                 if matched_rec.get("nabh_rate") is not None:
                                     price = _to_float(matched_rec.get("nabh_rate"))
                         else:
-                            if nabh_code and nabh_code.upper() in pkg_map_code:
+                            if nabh_code.upper() in pkg_map_code:
                                 matched_rec = pkg_map_code[nabh_code.upper()]
-                            elif norm_orig in pkg_map_name:
-                                matched_rec = pkg_map_name[norm_orig]
-                            elif norm_orig == "ecg" or "electrocardio" in norm_orig:
-                                matched_rec = pkg_map_code.get("CI001")
-                            elif "mrifistulo" in norm_orig or ("mri" in norm_orig and "fistul" in norm_orig):
-                                matched_rec = pkg_map_code.get("RI143")
-                            elif "chestpa" in norm_orig or ("chest" in norm_orig and "pa" in norm_orig):
-                                matched_rec = pkg_map_code.get("RI034") or pkg_map_code.get("RI035")
-                            elif "echo" in norm_orig:
-                                matched_rec = pkg_map_code.get("RI001")
 
                             if matched_rec:
                                 pkg_item_name = matched_rec.get("name") or matched_rec.get("itemName") or matched_rec.get("package_name")
@@ -3954,9 +3931,29 @@ def search_discharge_patient(request):
         patient_info["sales_return"] = round(total_sales_return, 2)
 
         # ── 6. hospital_surgeryschedule ────────────────────────────────────────
+        def _parse_extra_doc_ids(raw_val):
+            parsed = raw_val
+            if isinstance(parsed, str) and parsed.strip():
+                try:
+                    parsed = _json.loads(parsed)
+                except Exception:
+                    parsed = None
+            out = []
+            if isinstance(parsed, dict):
+                for v in parsed.values():
+                    v_str = str(v or "").strip()
+                    if v_str:
+                        out.append(v_str)
+            elif isinstance(parsed, list):
+                for v in parsed:
+                    v_str = str(v or "").strip()
+                    if v_str:
+                        out.append(v_str)
+            return out
+
         surgery_q = get_query(
             ["ip_number", "ipNumber", "inpatient_number"],
-            {"status": "Confirmed", "is_active": {"$ne": False}}
+            {"status": {"$in": ["Confirmed", "Scheduled"]}, "is_active": {"$ne": False}}
         )
         if surgery_q:
             for doc in db["hospital_surgeryschedule"].find(surgery_q):
@@ -3965,61 +3962,37 @@ def search_discharge_patient(request):
                 qty       = int(doc.get("quantity", 1) or 1)
                 disc      = _to_float(doc.get("discount", 0))
                 amt       = _to_float(doc.get("amount")) or max(0.0, price * qty - disc)
-                
+                ref_no    = doc.get("reference_no", "")
+                obj_id_s  = str(doc.get("_id"))
+
                 doctors_list = []
                 seen_ids = set()
+                surgery_doc_rows = []
+                seen_doc_roles = set()
 
-                s_id = str(doc.get("surgeon_id") or "").strip()
-                if s_id and s_id not in seen_ids:
-                    doctors_list.append({"surgeon_id": s_id, "doctor_fee": ""})
-                    seen_ids.add(s_id)
+                def _add_surg_doc(role_item_name, role_desc, emp_id_raw, list_key):
+                    eid = str(emp_id_raw or "").strip()
+                    if not eid:
+                        return
+                    if eid not in seen_ids:
+                        doctors_list.append({list_key: eid, "doctor_fee": ""})
+                        seen_ids.add(eid)
+                    rk = (role_item_name, eid)
+                    if rk not in seen_doc_roles:
+                        seen_doc_roles.add(rk)
+                        d_name = _resolve_employee_name(eid) or eid
+                        surgery_doc_rows.append((role_item_name, role_desc, d_name))
 
-                a_id = str(doc.get("anaesthetist_id") or "").strip()
-                if a_id and a_id not in seen_ids:
-                    doctors_list.append({"anaesthetist_id": a_id, "doctor_fee": ""})
-                    seen_ids.add(a_id)
+                _add_surg_doc("SURGEON FEES", "Surgeon", doc.get("surgeon_id"), "surgeon_id")
+                _add_surg_doc("ANAESTHETIST FEES", "Anaesthetist", doc.get("anaesthetist_id"), "anaesthetist_id")
+                for eid in _parse_extra_doc_ids(doc.get("additional_anaesthetists")):
+                    _add_surg_doc("ANAESTHETIST FEES", "Additional Anaesthetist", eid, "anaesthetist_id")
+                for eid in _parse_extra_doc_ids(doc.get("additional_doctors")):
+                    _add_surg_doc("DOCTOR FEES", "Additional Doctor", eid, "doctor_id")
 
-                add_a = doc.get("additional_anaesthetists")
-                if isinstance(add_a, str) and add_a.strip():
-                    try:
-                        add_a = _json.loads(add_a)
-                    except Exception:
-                        add_a = None
-                if isinstance(add_a, dict):
-                    for v in add_a.values():
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"anaesthetist_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-                elif isinstance(add_a, list):
-                    for v in add_a:
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"anaesthetist_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-
-                add_d = doc.get("additional_doctors")
-                if isinstance(add_d, str) and add_d.strip():
-                    try:
-                        add_d = _json.loads(add_d)
-                    except Exception:
-                        add_d = None
-                if isinstance(add_d, dict):
-                    for v in add_d.values():
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"doctor_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-                elif isinstance(add_d, list):
-                    for v in add_d:
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"doctor_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-                
                 invest_items.append({
-                    "invest_bill_no":           doc.get("reference_no", ""),
-                    "bill_object_id":           str(doc.get("_id")),
+                    "invest_bill_no":           ref_no,
+                    "bill_object_id":           obj_id_s,
                     "itemName":                 surg_name,
                     "price":                    price,
                     "rate":                     str(price),
@@ -4028,11 +4001,11 @@ def search_discharge_patient(request):
                     "amount":                   amt,
                     "billTypeNo":               "DIS01",
                     "bill_type":                2,
-                    "surgeon_id":              doc.get("surgeon_id", ""),
-                    "anaesthetist_id":         doc.get("anaesthetist_id", ""),
-                    "anesthesia_id":           doc.get("anesthesia_id", ""),
+                    "surgeon_id":               doc.get("surgeon_id", ""),
+                    "anaesthetist_id":          doc.get("anaesthetist_id", ""),
+                    "anesthesia_id":            doc.get("anesthesia_id", ""),
                     "additional_anaesthetists": doc.get("additional_anaesthetists"),
-                    "additional_doctors":      doc.get("additional_doctors"),
+                    "additional_doctors":       doc.get("additional_doctors"),
                     "doctors":                  doctors_list,
                     "test_id":                  None,
                     "doctor":                   _resolve_employee_name(str(doc.get("surgeon_id") or "").strip()) if doc.get("surgeon_id") else "",
@@ -4040,6 +4013,28 @@ def search_discharge_patient(request):
                     "package_name":             doc.get("surgery_type", ""),
                     "source":                   "hospital_surgeryschedule",
                 })
+
+                # Add individual doctor rows one by one so user can type doctor fees
+                for role_item_name, role_desc, d_name in surgery_doc_rows:
+                    invest_items.append({
+                        "invest_bill_no":   ref_no,
+                        "bill_object_id":   obj_id_s,
+                        "itemName":         role_item_name,
+                        "price":            0.0,
+                        "rate":             "0",
+                        "quantity":         1,
+                        "discount":         0.0,
+                        "amount":           0.0,
+                        "billTypeNo":       "DIS01",
+                        "bill_type":        2,
+                        "test_id":          None,
+                        "doctor":           d_name,
+                        "doctor_fee":       "",
+                        "item_description": f"{surg_name} ({role_desc})",
+                        "payment_status":   doc.get("status", ""),
+                        "package_name":     doc.get("surgery_type", ""),
+                        "source":           "hospital_surgeryschedule_doctor",
+                    })
 
         # ── 7. hospital_implant_request ───────────────────────────────────────
         implant_q = get_query(

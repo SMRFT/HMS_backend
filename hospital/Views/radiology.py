@@ -437,30 +437,27 @@ def get_investigations(request):
                     insurance_map[str(ip['company_code'])] = ip.get('company_name', '')
 
         # ── 5b. Doctor / ReferredBy Cache ─────────────────────────────────────
-        doctor_ids      = set()
-        referred_by_ids = set()
+        all_profile_ids = set()
 
         for record in filtered_records:
-            doc_val = record.get('doctor', '')
-            ref_val = record.get('referredBy', '')
+            for field_name in ('doctor', 'referredBy'):
+                raw_val = str(record.get(field_name) or '').strip()
+                if raw_val and raw_val.upper() != 'SELF':
+                    all_profile_ids.add(raw_val)
+                    if raw_val.isdigit():
+                        all_profile_ids.add(int(raw_val))
 
-            if doc_val and str(doc_val).upper() != 'SELF':
-                doctor_ids.add(str(doc_val))
-            if ref_val and str(ref_val).upper() != 'SELF':
-                referred_by_ids.add(str(ref_val))
+        diagnostics_profile_cache = {}  # str(employeeId).strip() → employeeName
 
-        diagnostics_profile_cache = {}  # employeeId → employeeName
-
-        all_profile_ids = doctor_ids | referred_by_ids
         if all_profile_ids:
             profile_docs = diagnostics_profile_coll.find(
                 {'employeeId': {'$in': list(all_profile_ids)}},
                 {'_id': 0, 'employeeId': 1, 'employeeName': 1}
             )
             for p in profile_docs:
-                emp_id = str(p.get('employeeId', ''))
+                emp_id = str(p.get('employeeId') or '').strip()
                 if emp_id:
-                    diagnostics_profile_cache[emp_id] = p.get('employeeName', '')
+                    diagnostics_profile_cache[emp_id] = str(p.get('employeeName') or '').strip()
 
         # ── 5c. Admission Cache for IP Patients (High Risk) ──────────────────
         ip_numbers = list({
@@ -581,18 +578,18 @@ def get_investigations(request):
             base['insurance_company'] = comp_name
 
             # ── Doctor name ───────────────────────────────────────────────────
-            doc_val = record.get('doctor', '')
-            if doc_val and str(doc_val).upper() == 'SELF':
+            doc_val = str(record.get('doctor') or '').strip()
+            if doc_val and doc_val.upper() == 'SELF':
                 base['doctorName'] = 'SELF'
             else:
-                base['doctorName'] = diagnostics_profile_cache.get(str(doc_val), '')
+                base['doctorName'] = diagnostics_profile_cache.get(doc_val, '')
 
             # ── ReferredBy name ───────────────────────────────────────────────
-            ref_val = record.get('referredBy', '')
-            if ref_val and str(ref_val).upper() == 'SELF':
+            ref_val = str(record.get('referredBy') or '').strip()
+            if ref_val and ref_val.upper() == 'SELF':
                 base['referredByName'] = 'SELF'
             else:
-                base['referredByName'] = diagnostics_profile_cache.get(str(ref_val), '')
+                base['referredByName'] = diagnostics_profile_cache.get(ref_val, '')
 
             # ── High Risk Alert from Admission ────────────────────────────────
             ip_val = str(record.get('ipNumber') or '').strip()
