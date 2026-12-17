@@ -66,7 +66,7 @@ def _bulk_get_patient_info(ip_numbers: set) -> dict:
         return {}
     try:
         global_client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
-        hms_db = global_client["HMS"]
+        hms_db = global_client[os.getenv("HMS_DB_NAME", "HMS")]
         adm_col = hms_db["hospital_admission"]
         pt_col = hms_db["hospital_patient"]
         ins_col = hms_db["hospital_insuranceprovider"]
@@ -74,7 +74,13 @@ def _bulk_get_patient_info(ip_numbers: set) -> dict:
         clean_ips = [str(ip).strip() for ip in ip_numbers if ip]
         admissions = list(adm_col.find(
             {"ipNumber": {"$in": clean_ips}},
-            {"ipNumber": 1, "uhid": 1, "age": 1, "age_type": 1, "is_admitted": 1, "is_discharged": 1, "is_high_risk": 1, "high_risk_reason": 1, "high_risk_date": 1}
+            {
+                "ipNumber": 1, "uhid": 1, "age": 1, "age_type": 1,
+                "is_admitted": 1, "is_discharged": 1,
+                "is_high_risk": 1, "high_risk_reason": 1, "high_risk_date": 1,
+                "customer_type": 1, "customerType": 1,
+                "company_code": 1, "insurance_company": 1, "insuranceCompanyName": 1,
+            }
         ))
         if not admissions:
             global_client.close()
@@ -89,11 +95,23 @@ def _bulk_get_patient_info(ip_numbers: set) -> dict:
         ))
         uhid_to_patient = {p["uhid"]: p for p in patients if p.get("uhid")}
 
-        company_codes = [p["company_code"] for p in patients if p.get("company_code")]
+        # Resolve company codes strictly from admission when admission has customer_type;
+        # only fall back to patient registration if admission has no customer_type.
+        company_codes = set()
+        for a in admissions:
+            adm_ct = (a.get("customer_type") or a.get("customerType") or "").strip()
+            if adm_ct:
+                cc = (a.get("company_code") or "").strip()
+            else:
+                pt = uhid_to_patient.get(a.get("uhid"), {})
+                cc = (a.get("company_code") or pt.get("company_code") or "").strip()
+            if cc:
+                company_codes.add(cc)
+
         code_to_name = {}
         if company_codes:
             insurers = list(ins_col.find(
-                {"company_code": {"$in": company_codes}},
+                {"company_code": {"$in": list(company_codes)}},
                 {"company_code": 1, "company_name": 1}
             ))
             code_to_name = {i["company_code"]: i["company_name"] for i in insurers if i.get("company_code")}
@@ -108,7 +126,18 @@ def _bulk_get_patient_info(ip_numbers: set) -> dict:
             first      = (pt.get("firstName")  or "").strip()
             last       = (pt.get("lastName")   or "").strip()
             full_name  = " ".join(filter(None, [salutation, first, last])) or None
-            cc         = pt.get("company_code")
+
+            adm_ct = (adm.get("customer_type") or adm.get("customerType") or "").strip()
+            if adm_ct:
+                cust_type = adm_ct
+                cc = (adm.get("company_code") or "").strip()
+                ins_name = (adm.get("insurance_company") or adm.get("insuranceCompanyName") or "").strip()
+            else:
+                cust_type = (pt.get("customer_type") or "").strip() or None
+                cc = (adm.get("company_code") or pt.get("company_code") or "").strip()
+                ins_name = (adm.get("insurance_company") or adm.get("insuranceCompanyName") or "").strip()
+
+            company_name = (code_to_name.get(cc) if cc else None) or (ins_name or None)
 
             result[ip_num] = {
                 "uhid":          uhid,
@@ -118,8 +147,9 @@ def _bulk_get_patient_info(ip_numbers: set) -> dict:
                 "is_admitted":   adm.get("is_admitted"),
                 "is_discharged": adm.get("is_discharged"),
                 "gender":        pt.get("gender"),
-                "customer_type": pt.get("customer_type"),
-                "company_name":  code_to_name.get(cc) if cc else None,
+                "customer_type": cust_type,
+                "company_code":  cc or None,
+                "company_name":  company_name,
                 "is_high_risk":  bool(adm.get("is_high_risk", False)),
                 "high_risk_reason": adm.get("high_risk_reason") or "",
                 "high_risk_date": adm.get("high_risk_date").isoformat() if hasattr(adm.get("high_risk_date"), "isoformat") else (str(adm.get("high_risk_date")) if adm.get("high_risk_date") else None),
@@ -259,6 +289,7 @@ def _enrich_bulk(records: list) -> list:
             "is_discharged": pt.get("is_discharged"),
             "gender":        pt.get("gender"),
             "customer_type": pt.get("customer_type"),
+            "company_code":  pt.get("company_code"),
             "company_name":  pt.get("company_name"),
             "is_high_risk":  pt.get("is_high_risk", False),
             "high_risk_reason": pt.get("high_risk_reason", ""),
@@ -1603,6 +1634,13 @@ def get_ot_medicine_ward_requests(request):
                 pname = f"{p.get('firstName', '')} {p.get('lastName', '')}".strip()
                 patient_map[p.get("uhid")] = pname
 
+        all_ip_numbers = {
+            str(doc.get("inpatient_number")).strip()
+            for doc in requests_data
+            if doc.get("inpatient_number")
+        }
+        ip_patient_map = _bulk_get_patient_info(all_ip_numbers) if all_ip_numbers else {}
+
         # ✅ -------------------------------
         # STEP 5: Format response
         # ✅ -------------------------------
@@ -1699,14 +1737,21 @@ def get_ot_medicine_ward_requests(request):
 
             p_name = doc.get("patient_name") or doc.get("patientname") or patient_map.get(doc.get("uhid"), "") or "N/A"
             record_pk = doc.get("ward_request_id") if doc.get("ward_request_id") is not None else doc.get("Bill_id", "")
+            ip_num = str(doc.get("inpatient_number") or "").strip()
+            ip_pt = ip_patient_map.get(ip_num, {})
 
             formatted_doc = {
                 "id": str(doc.get("_id")),
                 "bill_id": record_pk,
                 "ward_request_id": record_pk,
                 "uhid": doc.get("uhid", ""),
-                "ipNumber": doc.get("inpatient_number", ""),
+                "ipNumber": ip_num,
                 "patientName": p_name,
+                "age": ip_pt.get("age") or "",
+                "gender": ip_pt.get("gender") or "",
+                "customerType": ip_pt.get("customer_type") or "",
+                "companyName": ip_pt.get("company_name") or "",
+                "company_code": ip_pt.get("company_code") or "",
                 "billType": bill_type,
                 "billName": bill_name,
                 "reqDate": req_date,
