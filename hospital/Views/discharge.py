@@ -182,6 +182,10 @@ except Exception:
     _IST_TZ = _dt_module.timezone(timedelta(hours=5, minutes=30))
 
 
+def _now_ist():
+    return timezone.now().astimezone(_IST_TZ)
+
+
 def _to_ist_dt(val):
     dt = _parse_dt(val)
     if not dt:
