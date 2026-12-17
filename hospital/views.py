@@ -253,13 +253,17 @@ def patientCreateView(request):
                         from .Views.dbcollection import patient_collection
                         patient_collection.update_one(
                             {"uhid": patient.uhid},
-                            {"$set": {
-                                "company_code": "",
-                                "company_name": "",
-                                "companyName": "",
-                                "customer_type": patient.customer_type,
-                                "customerType": patient.customer_type
-                            }}
+                            {
+                                "$set": {
+                                    "company_code": "",
+                                    "customer_type": patient.customer_type,
+                                },
+                                "$unset": {
+                                    "customerType": "",
+                                    "company_name": "",
+                                    "companyName": "",
+                                },
+                            }
                         )
                     except Exception as mongo_err:
                         print("MongoDB patient company_code clear error in patientCreateView:", mongo_err)
