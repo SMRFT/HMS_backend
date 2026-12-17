@@ -346,38 +346,83 @@ def date_wise_collection_summary_api(request):
                     bank = 0.0
                 credit = 0.0
                 cat = "MISCELLANEOUS EXPENSE"
-                
-            key = (d_str, cat)
-            if key not in summary_map:
-                summary_map[key] = {
-                    "date": d_str,
-                    "bill_name": cat,
-                    "bill_nos": [],
-                    "gross_amount": 0.0,
-                    "discount": 0.0,
-                    "bill_adv": 0.0,
-                    "ip_return": 0.0,
-                    "sales_ret": 0.0,
-                    "ip_credit": 0.0,
-                    "p_debit": 0.0,
-                    "debit_col": 0.0,
-                    "adv_refd": 0.0,
-                    "net_amount": 0.0,
-                    "cash": 0.0,
-                    "bank": 0.0
-                }
-                
-            row = summary_map[key]
-            if b_no: row["bill_nos"].append(b_no)
-            row["gross_amount"] += gross
-            row["discount"] += disc
-            row["bill_adv"] += bill_adv
-            row["sales_ret"] += sales_ret
-            row["ip_credit"] += credit
-            row["adv_refd"] += adv_refd
-            row["net_amount"] += net
-            row["cash"] += cash
-            row["bank"] += bank
+
+            def _add_to_summary(target_cat, g_val, d_val, ba_val, sr_val, cr_val, ar_val, n_val, c_val, bk_val):
+                k_tuple = (d_str, target_cat)
+                if k_tuple not in summary_map:
+                    summary_map[k_tuple] = {
+                        "date": d_str,
+                        "bill_name": target_cat,
+                        "bill_nos": [],
+                        "gross_amount": 0.0,
+                        "discount": 0.0,
+                        "bill_adv": 0.0,
+                        "ip_return": 0.0,
+                        "sales_ret": 0.0,
+                        "ip_credit": 0.0,
+                        "p_debit": 0.0,
+                        "debit_col": 0.0,
+                        "adv_refd": 0.0,
+                        "net_amount": 0.0,
+                        "cash": 0.0,
+                        "bank": 0.0
+                    }
+                r_obj = summary_map[k_tuple]
+                if b_no:
+                    r_obj["bill_nos"].append(b_no)
+                r_obj["gross_amount"] += g_val
+                r_obj["discount"] += d_val
+                r_obj["bill_adv"] += ba_val
+                r_obj["sales_ret"] += sr_val
+                r_obj["ip_credit"] += cr_val
+                r_obj["adv_refd"] += ar_val
+                r_obj["net_amount"] += n_val
+                r_obj["cash"] += c_val
+                r_obj["bank"] += bk_val
+
+            # Split CARDIOLOGY bills per itemName so combined bills (e.g. ECG + ECHO) aggregate under each itemName
+            particulars = b.get("particulars")
+            if cat_upper.startswith("CARDIOLOGY") and isinstance(particulars, list) and particulars:
+                item_weights = {}
+                for pit in particulars:
+                    if not isinstance(pit, dict) or pit.get("is_deleted") is True:
+                        continue
+                    it_name = str(pit.get("itemName") or pit.get("item_name") or "").strip().upper()
+                    if not it_name:
+                        continue
+                    qty_val = clean_num(pit.get("quantity") or pit.get("qty") or 1) or 1.0
+                    line_val = clean_num(pit.get("total"))
+                    if line_val <= 0:
+                        line_val = clean_num(pit.get("price") or pit.get("rate")) * qty_val
+                    item_weights[it_name] = item_weights.get(it_name, 0.0) + max(0.0, line_val)
+
+                if item_weights:
+                    items_entries = list(item_weights.items())
+                    tot_w = sum(w for _, w in items_entries)
+                    n_entries = len(items_entries)
+                    rem_g, rem_d, rem_c, rem_bk, rem_cr, rem_n = gross, disc, cash, bank, credit, net
+                    for idx_it, (it_nm, w) in enumerate(items_entries):
+                        sub_cat = f"CARDIOLOGY - {it_nm} (SH)"
+                        if idx_it == n_entries - 1:
+                            sg, sd, sc, sbk, scr, sn = rem_g, rem_d, rem_c, rem_bk, rem_cr, rem_n
+                        else:
+                            ratio = (w / tot_w) if tot_w > 0 else (1.0 / n_entries)
+                            sg = round(gross * ratio, 2)
+                            sd = round(disc * ratio, 2)
+                            sc = round(cash * ratio, 2)
+                            sbk = round(bank * ratio, 2)
+                            scr = round(credit * ratio, 2)
+                            sn = round(net * ratio, 2)
+                            rem_g -= sg
+                            rem_d -= sd
+                            rem_c -= sc
+                            rem_bk -= sbk
+                            rem_cr -= scr
+                            rem_n -= sn
+                        _add_to_summary(sub_cat, sg, sd, bill_adv if idx_it == 0 else 0.0, sales_ret if idx_it == 0 else 0.0, scr, adv_refd if idx_it == 0 else 0.0, sn, sc, sbk)
+                    continue
+
+            _add_to_summary(cat, gross, disc, bill_adv, sales_ret, credit, adv_refd, net, cash, bank)
 
         rows = []
         for (d_str, cat), row in sorted(summary_map.items()):
