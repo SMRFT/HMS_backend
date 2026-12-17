@@ -689,13 +689,14 @@ class AccountsLedgerEngine:
                 shifts_in_db = f_shifts.result()
 
             pharm_map = {}
+            pharm_map_noslash = {}
             pharm_bid_shift_map = {}
             for d in pharm_docs:
                 for fld in ["bill_no", "bill_number", "billed_bill_no", "converted_bill_no"]:
                     bn = str(d.get(fld) or "").strip()
                     if bn:
                         pharm_map[bn] = d
-                        pharm_map[bn.replace("/", "")] = d
+                        pharm_map_noslash[bn.replace("/", "")] = d
                 bid = d.get("Bill_id")
                 sno = str(d.get("shiftno") or "").strip()
                 if bid is not None:
@@ -882,7 +883,7 @@ class AccountsLedgerEngine:
                     "refund" in str(r.get("remarks") or "").lower()
                 )
                 is_explicit_registration = (
-                    cat_str in ["Registration", "RegistrationBills", "REGISTRATION"] or
+                    cat_str in ["Billing", "Registration", "RegistrationBills", "REGISTRATION"] or
                     "registration" in cat_lower or
                     "op registration" in cat_lower or
                     b_type == 0
@@ -904,15 +905,19 @@ class AccountsLedgerEngine:
                 # Non-pharmacy records must NEVER be hijacked by slash-stripped pharmacy bill collisions
                 is_non_pharm = is_explicit_advance or is_expense_payment or is_refund_record or is_explicit_registration or is_explicit_investigation or is_explicit_discharge or is_misc
 
+                is_explicit_pharm_cat = (
+                    cat_str in ["Pharmacy", "PharmacyBills", "OPPharmacyBills", "IPPharmacyBills"] or
+                    cat_str.upper().startswith("PHARM")
+                )
+
                 pharm_doc = None
                 if not is_non_pharm:
                     pharm_doc = pharm_map.get(b_no) or (pharm_bid_shift_map.get((str(bid), s_no_val)) if bid else None)
-                    if not pharm_doc and "/" in b_no:
-                        pharm_doc = pharm_map.get(b_no.replace("/", ""))
+                    if not pharm_doc and is_explicit_pharm_cat and "/" in b_no:
+                        pharm_doc = pharm_map_noslash.get(b_no.replace("/", ""))
 
                 is_pharm = not is_non_pharm and (
-                    cat_str in ["Pharmacy", "PharmacyBills", "OPPharmacyBills"] or
-                    cat_str.upper().startswith("PHARM") or
+                    is_explicit_pharm_cat or
                     (pharm_doc is not None)
                 )
 

@@ -3970,25 +3970,27 @@ def search_discharge_patient(request):
                 surgery_doc_rows = []
                 seen_doc_roles = set()
 
-                def _add_surg_doc(role_item_name, role_desc, emp_id_raw, list_key):
+                def _add_surg_doc(role_item_name, role_desc, emp_id_raw, list_key, emit_row=True):
                     eid = str(emp_id_raw or "").strip()
                     if not eid:
                         return
                     if eid not in seen_ids:
                         doctors_list.append({list_key: eid, "doctor_fee": ""})
                         seen_ids.add(eid)
+                    if not emit_row:
+                        return
                     rk = (role_item_name, eid)
                     if rk not in seen_doc_roles:
                         seen_doc_roles.add(rk)
                         d_name = _resolve_employee_name(eid) or eid
                         surgery_doc_rows.append((role_item_name, role_desc, d_name))
 
-                _add_surg_doc("SURGEON FEES", "Surgeon", doc.get("surgeon_id"), "surgeon_id")
+                _add_surg_doc("SURGEON FEES", "Surgeon", doc.get("surgeon_id"), "surgeon_id", emit_row=False)
                 _add_surg_doc("ANAESTHETIST FEES", "Anaesthetist", doc.get("anaesthetist_id"), "anaesthetist_id")
                 for eid in _parse_extra_doc_ids(doc.get("additional_anaesthetists")):
-                    _add_surg_doc("ANAESTHETIST FEES", "Additional Anaesthetist", eid, "anaesthetist_id")
+                    _add_surg_doc("ADDITIONAL ANAESTHETIST FEES", "Additional Anaesthetist", eid, "anaesthetist_id")
                 for eid in _parse_extra_doc_ids(doc.get("additional_doctors")):
-                    _add_surg_doc("DOCTOR FEES", "Additional Doctor", eid, "doctor_id")
+                    _add_surg_doc("ADDITIONAL DOCTOR FEES", "Additional Doctor", eid, "doctor_id")
 
                 invest_items.append({
                     "invest_bill_no":           ref_no,
@@ -4036,11 +4038,34 @@ def search_discharge_patient(request):
                         "source":           "hospital_surgeryschedule_doctor",
                     })
 
-        # ── 7. hospital_implant_request ───────────────────────────────────────
+        # ── 7. hospital_implant_request + hospital_velavansalesbill ──────────
         implant_q = get_query(
             ["inpatient_number", "ipNumber", "ip_number"],
             {"status": "Pending", "is_active": {"$ne": False}}
         )
+        velavan_bill_q = get_query(
+            ["ip_number", "ipNumber", "inpatient_number"],
+            {"is_cancelled": {"$ne": True}, "is_active": {"$ne": False}}
+        )
+        velavan_mrp_by_item = {}
+        if velavan_bill_q:
+            for vb_doc in db["hospital_velavansalesbill"].find(velavan_bill_q):
+                raw_vb_items = vb_doc.get("items", [])
+                if isinstance(raw_vb_items, str):
+                    try:
+                        raw_vb_items = _json.loads(raw_vb_items)
+                    except Exception:
+                        raw_vb_items = []
+                for vb_item in (raw_vb_items if isinstance(raw_vb_items, list) else []):
+                    if not isinstance(vb_item, dict):
+                        continue
+                    vb_iid = vb_item.get("item_id")
+                    if vb_iid is None:
+                        continue
+                    vb_mrp = _to_float(vb_item.get("mrp") or 0)
+                    if vb_mrp > 0:
+                        velavan_mrp_by_item[str(vb_iid).strip()] = vb_mrp
+
         total_implant_amt = 0.0
         if implant_q:
             for imp_doc in db["hospital_implant_request"].find(implant_q):
@@ -4054,23 +4079,28 @@ def search_discharge_patient(request):
                     if not isinstance(imp_item, dict):
                         continue
                     item_id_val = imp_item.get("item_id")
-                    qty = int(imp_item.get("quantity") or imp_item.get("qty") or 1)
-
-                    v_stock = None
-                    try:
-                        if item_id_val is not None:
-                            v_stock = db["hospital_velavan_stock"].find_one(
-                                {"item_id": int(item_id_val)},
-                                sort=[("created_date", -1)]
-                            )
-                    except Exception:
-                        pass
-                    if not v_stock and item_id_val is not None:
-                        v_stock = db["hospital_velavan_stock"].find_one({"item_id": str(item_id_val)})
+                    qty = _to_float(imp_item.get("quantity") or imp_item.get("qty") or 1)
+                    if qty <= 0:
+                        qty = 1
 
                     rate = 0.0
-                    if v_stock:
-                        rate = _to_float(v_stock.get("unitSellingCost") or v_stock.get("mrp") or v_stock.get("sellingCost") or 0)
+                    if item_id_val is not None:
+                        iid_key = str(item_id_val).strip()
+                        if iid_key in velavan_mrp_by_item:
+                            rate = velavan_mrp_by_item[iid_key]
+                        else:
+                            v_stock = None
+                            try:
+                                v_stock = db["hospital_velavan_stock"].find_one(
+                                    {"item_id": int(item_id_val)},
+                                    sort=[("created_date", -1)]
+                                )
+                            except Exception:
+                                pass
+                            if not v_stock:
+                                v_stock = db["hospital_velavan_stock"].find_one({"item_id": iid_key})
+                            if v_stock:
+                                rate = _to_float(v_stock.get("mrp") or v_stock.get("unitSellingCost") or v_stock.get("sellingCost") or 0)
 
                     total_implant_amt += (rate * qty)
 
