@@ -49,10 +49,12 @@ def normalize_datetime(raw_val):
         try:
             dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
         except Exception:
-            try:
-                dt = datetime.datetime.strptime(s[:10], "%Y-%m-%d")
-            except Exception:
-                pass
+            for fmt in ("%Y-%m-%d", "%d-%m-%Y %I:%M %p", "%d-%m-%Y"):
+                try:
+                    dt = datetime.datetime.strptime(s[:20] if fmt == "%d-%m-%Y %I:%M %p" else s[:10], fmt)
+                    break
+                except Exception:
+                    pass
 
     if dt is not None and timezone.is_aware(dt):
         dt = timezone.make_naive(dt)
@@ -605,7 +607,7 @@ def get_admitted_doctor_fee_patients(request):
 
         surg_base_filter = {
             "is_active": {"$ne": False},
-            "status": {"$ne": "Cancelled"},
+            "status": "Confirmed",
         }
         surg_fields = {
             "ip_number": 1, "surgery_name": 1, "diagnosis": 1,
@@ -617,24 +619,54 @@ def get_admitted_doctor_fee_patients(request):
 
         bill_fields = {
             "ip_number": 1, "ipNumber": 1, "uhid": 1, "patient_name": 1, "customer_type": 1,
-            "company_code": 1, "insurance_company": 1, "total_amount": 1, "discount_amount": 1,
-            "total_disc": 1, "net_amount": 1, "medicines_amount": 1, "implant_amount": 1,
-            "bill_date": 1, "created_date": 1, "items": 1, "discharge_id": 1,
-            "status": 1, "is_discharged": 1, "billTypeNo": 1, "BillTypeNo": 1, "bill_type_no": 1
+            "company_code": 1, "insurance_company": 1, "total_amount": 1, "package_amount": 1,
+            "discount_amount": 1, "total_disc": 1, "sales_return": 1, "net_amount": 1,
+            "medicines_amount": 1, "implant_amount": 1, "bill_date": 1, "created_date": 1,
+            "discharge_date": 1, "dischargeDateTime": 1, "admissionDateTime": 1, "admission_date": 1,
+            "items": 1, "discharge_id": 1, "status": 1, "is_discharged": 1,
+            "billTypeNo": 1, "BillTypeNo": 1, "bill_type_no": 1
         }
 
         candidate_ips = set()
         bills_by_ip = {}
+        pre_claim_by_ip = {}
 
-        # 2. Initially gather surgery schedule IPs based on Discharge Bill date (when date range given)
+        # 2. Initially gather surgery schedule IPs based on Date of Discharge (DOD) when date range given
         if date_cond:
-            bill_date_or = [
-                {"bill_date": date_cond},
-                {"bill_date": None, "created_date": date_cond},
-                {"bill_date": {"$exists": False}, "created_date": date_cond},
+            dod_bill_or = [
+                {"discharge_date": date_cond},
+                {"dischargeDateTime": date_cond},
+                {
+                    "discharge_date": {"$in": [None, ""]},
+                    "dischargeDateTime": {"$in": [None, ""]},
+                    "bill_date": date_cond,
+                },
+                {
+                    "discharge_date": {"$exists": False},
+                    "dischargeDateTime": {"$exists": False},
+                    "bill_date": date_cond,
+                },
+                {
+                    "discharge_date": None,
+                    "dischargeDateTime": None,
+                    "bill_date": None,
+                    "created_date": date_cond,
+                },
+                {
+                    "discharge_date": {"$exists": False},
+                    "dischargeDateTime": {"$exists": False},
+                    "bill_date": {"$exists": False},
+                    "created_date": date_cond,
+                },
             ]
             if str_date_cond:
-                bill_date_or.append({"bill_date": str_date_cond})
+                dod_bill_or.append({"discharge_date": str_date_cond})
+                dod_bill_or.append({"dischargeDateTime": str_date_cond})
+                dod_bill_or.append({
+                    "discharge_date": {"$exists": False},
+                    "dischargeDateTime": {"$exists": False},
+                    "bill_date": str_date_cond,
+                })
 
             bill_date_ips = set()
             for b in db['hospital_dischargebilling'].find(
@@ -642,7 +674,7 @@ def get_admitted_doctor_fee_patients(request):
                     "is_active": {"$ne": False},
                     "is_cancelled": {"$ne": True},
                     "status": {"$ne": "Estimate"},
-                    "$or": bill_date_or,
+                    "$or": dod_bill_or,
                 },
                 bill_fields
             ).sort([("discharge_id", -1), ("_id", -1)]).limit(1500):
@@ -650,6 +682,41 @@ def get_admitted_doctor_fee_patients(request):
                 if ip:
                     bill_date_ips.add(ip)
                     if ip not in bills_by_ip:
+                        bills_by_ip[ip] = b
+
+            adm_dod_or = [
+                {"dischargeDateTime": date_cond},
+                {"discharge_date": date_cond},
+            ]
+            if str_date_cond:
+                adm_dod_or.append({"discharge_date": str_date_cond})
+                adm_dod_or.append({"dischargeDateTime": str_date_cond})
+            adm_dod_only_ips = set()
+            for a in db['hospital_admission'].find(
+                {"is_cancelled": {"$ne": True}, "is_discharged": True, "$or": adm_dod_or},
+                {"ipNumber": 1}
+            ).limit(1500):
+                ip = (a.get('ipNumber') or '').strip()
+                if ip:
+                    bill_date_ips.add(ip)
+                    if ip not in bills_by_ip:
+                        adm_dod_only_ips.add(ip)
+
+            if adm_dod_only_ips:
+                for b in db['hospital_dischargebilling'].find(
+                    {
+                        "is_active": {"$ne": False},
+                        "is_cancelled": {"$ne": True},
+                        "status": {"$ne": "Estimate"},
+                        "$and": [
+                            {"$or": [{"ip_number": {"$in": list(adm_dod_only_ips)}}, {"ipNumber": {"$in": list(adm_dod_only_ips)}}]},
+                            {"$or": _SUR01_BILL_QUERY_OR},
+                        ],
+                    },
+                    bill_fields
+                ).sort([("discharge_id", -1), ("_id", -1)]):
+                    ip = (b.get('ip_number') or b.get('ipNumber') or '').strip()
+                    if ip and ip not in bills_by_ip:
                         bills_by_ip[ip] = b
 
             if bill_date_ips:
@@ -660,6 +727,15 @@ def get_admitted_doctor_fee_patients(request):
                     ip = (s.get('ip_number') or '').strip()
                     if ip:
                         candidate_ips.add(ip)
+
+                for c in db['hospital_doctorfeecuts'].find(
+                    {"is_active": {"$ne": False}, "ip_number": {"$in": list(bill_date_ips)}}
+                ).sort("_id", -1):
+                    ip = (c.get('ip_number') or '').strip()
+                    if ip:
+                        candidate_ips.add(ip)
+                        if ip not in pre_claim_by_ip:
+                            pre_claim_by_ip[ip] = c
 
             # Also include unscheduled discharged bills that contain SUR01 items with doctor + doctor_fee
             for ip, b in bills_by_ip.items():
@@ -768,6 +844,21 @@ def get_admitted_doctor_fee_patients(request):
                         if ip and ip not in bills_by_ip:
                             bills_by_ip[ip] = b
 
+            claim_or = [
+                {"ip_number": {"$regex": regex_pat, "$options": "i"}},
+                {"uhid": {"$regex": regex_pat, "$options": "i"}},
+            ]
+            if search_ips:
+                claim_or.append({"ip_number": {"$in": list(search_ips)}})
+            for c in db['hospital_doctorfeecuts'].find(
+                {"is_active": {"$ne": False}, "$or": claim_or}
+            ).sort("_id", -1):
+                ip = (c.get('ip_number') or '').strip()
+                if ip:
+                    candidate_ips.add(ip)
+                    if ip not in pre_claim_by_ip:
+                        pre_claim_by_ip[ip] = c
+
             for ip, b in bills_by_ip.items():
                 if ip not in candidate_ips and _extract_sur01_doctors_from_billing(b):
                     candidate_ips.add(ip)
@@ -779,6 +870,15 @@ def get_admitted_doctor_fee_patients(request):
                 ip = (s.get('ip_number') or '').strip()
                 if ip:
                     candidate_ips.add(ip)
+
+            for c in db['hospital_doctorfeecuts'].find(
+                {"is_active": {"$ne": False}}
+            ).sort("_id", -1).limit(500):
+                ip = (c.get('ip_number') or '').strip()
+                if ip:
+                    candidate_ips.add(ip)
+                    if ip not in pre_claim_by_ip:
+                        pre_claim_by_ip[ip] = c
 
             for b in db['hospital_dischargebilling'].find(
                 {
@@ -822,10 +922,28 @@ def get_admitted_doctor_fee_patients(request):
             if sdiag and sdiag not in surg_diag_by_ip.get(sip, []):
                 surg_diag_by_ip.setdefault(sip, []).append(sdiag)
 
-        # Keep only IPs confirmed to have an active surgery schedule OR SUR01 doctor fee in discharge billing
+        # Also fetch non-cancelled schedule metadata for existing claims whose schedule isn't Confirmed
+        claimed_missing_sched_ips = [ip for ip in pre_claim_by_ip if ip not in schedules_by_ip]
+        if claimed_missing_sched_ips:
+            for s in db['hospital_surgeryschedule'].find(
+                {"ip_number": {"$in": claimed_missing_sched_ips}, "is_active": {"$ne": False}, "status": {"$ne": "Cancelled"}},
+                surg_fields
+            ).sort([("scheduled_date", -1), ("_id", -1)]):
+                sip = (s.get('ip_number') or '').strip()
+                if not sip:
+                    continue
+                schedules_by_ip.setdefault(sip, []).append(s)
+                sname = (s.get('surgery_name') or '').strip()
+                sdiag = (s.get('diagnosis') or '').strip()
+                if sname and sname not in surg_by_ip.get(sip, []):
+                    surg_by_ip.setdefault(sip, []).append(sname)
+                if sdiag and sdiag not in surg_diag_by_ip.get(sip, []):
+                    surg_diag_by_ip.setdefault(sip, []).append(sdiag)
+
+        # Keep IPs with Confirmed schedule, existing claim in DoctorFeeCuts, or SUR01 billing items
         candidate_ips = [
             ip for ip in candidate_ips
-            if ip in schedules_by_ip or bool(_extract_sur01_doctors_from_billing(bills_by_ip.get(ip)))
+            if ip in schedules_by_ip or ip in pre_claim_by_ip or bool(_extract_sur01_doctors_from_billing(bills_by_ip.get(ip)))
         ]
         if not candidate_ips:
             return Response({"success": True, "data": []})
@@ -851,7 +969,8 @@ def get_admitted_doctor_fee_patients(request):
             {"ipNumber": {"$in": candidate_ips}, "is_cancelled": {"$ne": True}},
             {
                 "ipNumber": 1, "uhid": 1, "patient_name": 1, "patientName": 1, "customer_type": 1,
-                "company_code": 1, "insurance_company": 1, "admissionDateTime": 1,
+                "company_code": 1, "insurance_company": 1, "admissionDateTime": 1, "admission_date": 1,
+                "dischargeDateTime": 1, "discharge_date": 1,
                 "created_at": 1, "admittingDoctor": 1, "is_discharged": 1
             }
         ))
@@ -901,6 +1020,7 @@ def get_admitted_doctor_fee_patients(request):
         # 8. Process items & collect doctor IDs
         parsed_items = []
         all_doctor_ids = set()
+        status_counts = {"pending": 0, "requested": 0, "approved": 0}
 
         for ip in candidate_ips:
             bill = bills_by_ip.get(ip)
@@ -971,29 +1091,54 @@ def get_admitted_doctor_fee_patients(request):
                 or primary_sched.get('created_date')
             )
             bill_date_raw = bill.get('bill_date') or bill.get('created_date') if bill else None
-            bill_dt = normalize_datetime(bill_date_raw)
-            record_dt = bill_dt
+            doa_raw = (
+                adm.get('admissionDateTime')
+                or (bill.get('admissionDateTime') if bill else None)
+                or adm.get('admission_date')
+                or (bill.get('admission_date') if bill else None)
+            )
+            doa_dt = normalize_datetime(doa_raw)
+            dod_raw = (
+                (bill.get('discharge_date') if bill else None)
+                or (bill.get('dischargeDateTime') if bill else None)
+                or adm.get('dischargeDateTime')
+                or adm.get('discharge_date')
+                or bill_date_raw
+            )
+            dod_dt = normalize_datetime(dod_raw)
+            doa_val = doa_dt or doa_raw
+            dod_val = dod_dt or dod_raw
+            record_dt = dod_dt
 
             if from_dt or to_dt:
-                if not _in_date_range(bill_dt):
+                if not _in_date_range(dod_dt):
                     continue
 
-            # Exclude approved records (approved data is displayed only in Doctor Fee Cut Reports)
             status = claim.get('status', 'Pending') if claim else 'Pending'
-            is_approved = (
-                str(status).strip().lower() == 'approved'
-                or (claim is not None and claim.get('is_approved') is True)
-            )
-            if is_approved:
-                continue
+            if claim is not None and claim.get('is_approved') is True:
+                status = 'Approved'
+            status_lower = str(status or 'Pending').strip().lower()
+            if status_lower == 'approved':
+                status = 'Approved'
+                status_counts['approved'] += 1
+            elif status_lower == 'requested':
+                status = 'Requested'
+                status_counts['requested'] += 1
+            else:
+                status = 'Pending'
+                status_counts['pending'] += 1
 
             if status_filter and status_filter.upper() != 'ALL':
-                if status.lower() != status_filter.lower():
+                if status_lower != status_filter.lower():
                     continue
 
-            total_amount = to_float(bill.get('total_amount'))
+            raw_package_amount = bill.get('package_amount')
+            package_amount = to_float(raw_package_amount) if raw_package_amount is not None and str(raw_package_amount).strip() != "" else 0.0
+            has_package_amount = package_amount > 0
+            total_amount = package_amount if has_package_amount else to_float(bill.get('total_amount'))
             discount_amount = to_float(bill.get('discount_amount') or bill.get('total_disc'))
-            net_amount = to_float(bill.get('net_amount'))
+            sales_return = 0.0 if has_package_amount else to_float(bill.get('sales_return'))
+            net_amount = total_amount - discount_amount - sales_return
             medicines_amount = to_float(bill.get('medicines_amount'))
             implant_amount = to_float(bill.get('implant_amount'))
 
@@ -1035,7 +1180,34 @@ def get_admitted_doctor_fee_patients(request):
                 ]
             else:
                 sur01_docs = _extract_sur01_doctors_from_billing(bill, name_to_id_map=name_to_id_map)
+                if not sur01_docs and claim and isinstance(claim.get('doctor_breakdown'), list):
+                    bill_raw_docs = _extract_raw_doctors_from_billing(bill, name_to_id_map=name_to_id_map)
+                    billed_fee_by_doc_id = {}
+                    for d in bill_raw_docs:
+                        if d.get('id') and d.get('fee', 0) > 0:
+                            billed_fee_by_doc_id[d['id']] = billed_fee_by_doc_id.get(d['id'], 0.0) + d['fee']
+                    seen_cids = set()
+                    sur01_docs = []
+                    for bd in claim.get('doctor_breakdown', []):
+                        did = _resolve_doctor_id(bd.get('doctor_id', ''), name_to_id_map)
+                        if not did or did in seen_cids:
+                            continue
+                        seen_cids.add(did)
+                        sur01_docs.append({
+                            "id": did,
+                            "role": str(bd.get('role') or "Doctor").strip() or "Doctor",
+                            "fee": billed_fee_by_doc_id.get(did, 0.0),
+                        })
                 billed_doctors_applied = [
+                    {
+                        "id": d['id'],
+                        "role": d['role'],
+                        "fee": d['fee'],
+                        **({"name": d['name']} if d.get('name') else {}),
+                    }
+                    for d in sur01_docs if d.get('fee', 0) > 0
+                ]
+                active_doctors = [
                     {
                         "id": d['id'],
                         "role": d['role'],
@@ -1044,10 +1216,14 @@ def get_admitted_doctor_fee_patients(request):
                     }
                     for d in sur01_docs
                 ]
-                active_doctors = list(billed_doctors_applied)
 
             for d in active_doctors:
                 all_doctor_ids.add(d['id'])
+            if claim:
+                for emp_field in ('created_by', 'approved_by'):
+                    eid = str(claim.get(emp_field) or '').strip()
+                    if eid:
+                        all_doctor_ids.add(eid)
 
             parsed_items.append({
                 "ip_number": ip,
@@ -1060,11 +1236,15 @@ def get_admitted_doctor_fee_patients(request):
                 "company_code": company_code,
                 "company_name": company_name,
                 "total_amount": total_amount,
+                "package_amount": package_amount,
                 "discount_amount": discount_amount,
+                "sales_return": sales_return,
                 "net_amount": net_amount,
                 "medicines_amount": medicines_amount,
                 "implant_amount": implant_amount,
                 "bill_date": bill_date_raw,
+                "doa": doa_val,
+                "dod": dod_val,
                 "scheduled_date": surg_date_raw,
                 "billed_doctors": billed_doctors_applied,
                 "active_doctors": active_doctors,
@@ -1149,7 +1329,10 @@ def get_admitted_doctor_fee_patients(request):
             claim = item['claim']
             status = item['status']
 
-            approved_by = claim.get('approved_by') if claim else None
+            created_by = str(claim.get('created_by') or '').strip() or None if claim else None
+            requested_by_name = (emp_name_map.get(created_by, '') if created_by else '') or created_by or ""
+            approved_by = str(claim.get('approved_by') or '').strip() or None if claim else None
+            approved_by_name = (emp_name_map.get(approved_by, '') if approved_by else '') or approved_by or ""
             approved_date_raw = claim.get('approved_date') if claim else None
             if isinstance(approved_date_raw, (datetime.datetime, datetime.date)):
                 approved_date = approved_date_raw.isoformat()
@@ -1284,7 +1467,10 @@ def get_admitted_doctor_fee_patients(request):
                 "patient_name": item['patient_name'],
                 "surgery_name": surgery_name,
                 "diagnosis": diagnosis,
-                "admission_date": adm.get('admissionDateTime'),
+                "admission_date": item.get('doa') or adm.get('admissionDateTime'),
+                "doa": item.get('doa') or adm.get('admissionDateTime'),
+                "dod": item.get('dod'),
+                "discharge_date": item.get('dod'),
                 "bill_date": item.get('bill_date'),
                 "scheduled_date": item.get('scheduled_date'),
                 "admitting_doctor": adm.get('admittingDoctor', ''),
@@ -1292,7 +1478,9 @@ def get_admitted_doctor_fee_patients(request):
                 "company_code": item['company_code'],
                 "company_name": item['company_name'],
                 "total_amount": item['total_amount'],
+                "package_amount": item['package_amount'],
                 "discount_amount": item['discount_amount'],
+                "sales_return": item['sales_return'],
                 "net_amount": item['net_amount'],
                 "medicines_amount": item['medicines_amount'],
                 "implant_amount": item['implant_amount'],
@@ -1305,16 +1493,20 @@ def get_admitted_doctor_fee_patients(request):
                 "doctor_fee_requested": sum_requested,
                 "doctor_fee_approved": sum_approved,
                 "status": status,
+                "created_by": created_by,
+                "requested_by": created_by,
+                "requested_by_name": requested_by_name,
                 "approved_by": approved_by,
+                "approved_by_name": approved_by_name,
                 "approved_date": approved_date,
             })
 
         def _get_sort_key(r):
-            d = r.get('bill_date')
+            d = r.get('dod') or r.get('discharge_date') or r.get('bill_date')
             return normalize_datetime(d) or datetime.datetime.min
 
         results.sort(key=_get_sort_key, reverse=True)
-        return Response({"success": True, "data": results})
+        return Response({"success": True, "data": results, "counts": status_counts})
 
     except Exception as e:
         traceback.print_exc()
@@ -1347,7 +1539,7 @@ def save_doctor_fee_claim(request):
         bill_date_raw = billing_doc.get('bill_date') or billing_doc.get('created_date') if billing_doc else None
         if not bill_date_raw:
             sched_doc = db['hospital_surgeryschedule'].find_one(
-                {"ip_number": ip_number, "is_active": {"$ne": False}, "status": {"$ne": "Cancelled"}},
+                {"ip_number": ip_number, "is_active": {"$ne": False}, "status": "Confirmed"},
                 sort=[("scheduled_date", -1), ("_id", -1)]
             )
             if sched_doc:
@@ -1692,7 +1884,7 @@ def get_doctor_fee_cuts_report(request):
         report_scheds_by_ip = {}
         if all_ip_numbers:
             for s in db['hospital_surgeryschedule'].find(
-                {"ip_number": {"$in": list(all_ip_numbers)}, "is_active": {"$ne": False}, "status": {"$ne": "Cancelled"}},
+                {"ip_number": {"$in": list(all_ip_numbers)}, "is_active": {"$ne": False}, "status": "Confirmed"},
                 {"ip_number": 1, "surgeon_id": 1, "anaesthetist_id": 1, "additional_anaesthetists": 1, "additional_doctors": 1}
             ):
                 sip = (s.get('ip_number') or '').strip()
@@ -1708,6 +1900,9 @@ def get_doctor_fee_cuts_report(request):
                     emp_ids.add(str(d['id']).strip())
 
         for f in fee_cuts:
+            app_by_id = str(f.get('approved_by') or '').strip()
+            if app_by_id:
+                emp_ids.add(app_by_id)
             for bd in f.get('doctor_breakdown', []):
                 if bd.get('doctor_id'):
                     emp_ids.add(_resolve_doctor_id(bd.get('doctor_id'), name_to_id_map))
@@ -1829,6 +2024,9 @@ def get_doctor_fee_cuts_report(request):
                             "app_fee": app_fee
                         })
 
+            approved_by_id = str(claim.get('approved_by') or '').strip() if claim else ''
+            approved_by_name = (emp_profile_map.get(approved_by_id, {}).get('name') or '').strip() if approved_by_id else ''
+
             for d in doctors_to_process:
                 doc_id = d['doctor_id']
                 role = d['role']
@@ -1877,7 +2075,8 @@ def get_doctor_fee_cuts_report(request):
                     "approved_amount": app_fee,
                     "status": status,
                     "email": doc_email,
-                    "approved_by": claim.get('approved_by', '-') if claim else '-'
+                    "approved_by": approved_by_id or '-',
+                    "approved_by_name": approved_by_name or approved_by_id or ""
                 })
 
         # Calculate distinct patient count per doctor and grand total of distinct patients
