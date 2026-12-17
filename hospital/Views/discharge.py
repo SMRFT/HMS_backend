@@ -585,6 +585,8 @@ def _sync_mongo_items_array(obj_or_id, raw_items=None):
             update_dict["insurance_bill_number"] = str(getattr(obj, "insurance_bill_number", "") or "") if is_ins else ""
             update_dict["company_name"] = str(getattr(obj, "company_name", "") or "") if is_ins else ""
             if getattr(obj, "implant_amount", None) is not None: update_dict["implant_amount"] = _to_float(obj.implant_amount)
+            if getattr(obj, "package_amount", None) is not None: update_dict["package_amount"] = _to_float(obj.package_amount)
+            if getattr(obj, "lab_amount", None) is not None: update_dict["lab_amount"] = _to_float(obj.lab_amount)
             if getattr(obj, "payment_method", None) is not None: update_dict["payment_method"] = str(obj.payment_method)
             update_dict["billTypeNo"] = str(getattr(obj, "billTypeNo", None) or "DIS01")
             update_dict["bill_type"] = int(getattr(obj, "bill_type")) if getattr(obj, "bill_type", None) is not None else 2
@@ -628,6 +630,7 @@ def _safe_isoformat(dt):
 # DecimalField names — used by _normalise_decimals before every .save()
 _DECIMAL_FIELDS = [
     "total_amount", "advance_amount", "sales_return", "medicines_amount", "implant_amount",
+    "package_amount", "lab_amount",
     "taxable_amount", "non_tax_amount",
     "gst_amount", "room_tax",
     "discount_percent", "discount_amount", "net_amount",
@@ -1348,6 +1351,8 @@ def _format_raw_bill_doc(doc, patient_map=None, adm_map=None, ins_map=None, emp_
         "pharmacy_medicines": doc.get("pharmacy_medicines") or [],
         "lab_investigations": doc.get("lab_investigations") or [],
         "implant_amount":    _to_float(doc.get("implant_amount")),
+        "package_amount":    _to_float(doc.get("package_amount")),
+        "lab_amount":        _to_float(doc.get("lab_amount")),
         "taxable_amount":    _to_float(doc.get("taxable_amount")),
         "non_tax_amount":    _to_float(doc.get("non_tax_amount")),
         "gst_amount":        _to_float(doc.get("gst_amount")),
@@ -1434,6 +1439,8 @@ def _obj_to_dict(obj):
         "pharmacy_medicines": getattr(obj, "pharmacy_medicines", None) or [],
         "lab_investigations": getattr(obj, "lab_investigations", None) or [],
         "implant_amount": getattr(obj, "implant_amount", 0),
+        "package_amount": getattr(obj, "package_amount", 0),
+        "lab_amount": getattr(obj, "lab_amount", 0),
         "taxable_amount": getattr(obj, "taxable_amount", None),
         "non_tax_amount": getattr(obj, "non_tax_amount", None),
         "gst_amount": getattr(obj, "gst_amount", None),
@@ -1552,6 +1559,8 @@ def _apply_fields(obj, data, existing=None, request=None):
     obj.sales_return     = flt("sales_return")
     obj.medicines_amount = meds_val
     obj.implant_amount   = imp_val
+    obj.package_amount   = flt("package_amount")
+    obj.lab_amount       = flt("lab_amount")
     obj.taxable_amount   = flt("taxable_amount")
     obj.non_tax_amount   = flt("non_tax_amount") or obj.total_amount
     obj.gst_amount       = flt("gst_amount")
@@ -2981,12 +2990,12 @@ def search_discharge_patient(request):
     total_days = 0
     if adm_ist:
         today = _datetime.now(_IST_TZ).date()
-        total_days = max(1, (today - adm_ist.date()).days)
+        total_days = max(1, (today - adm_ist.date()).days + 1)
     elif adm_dt:
         try:
             today = _datetime.now(_IST_TZ).date()
             adm_date = adm_dt if isinstance(adm_dt, _date) else _parse_dt(adm_dt).date()
-            total_days = max(1, (today - adm_date).days)
+            total_days = max(1, (today - adm_date).days + 1)
         except Exception:
             total_days = 1
     else:
@@ -3315,12 +3324,14 @@ def search_discharge_patient(request):
             for idx, stay in enumerate(room_stays):
                 r_no = stay["room_no"]
                 s_dt = stay["start_dt"] or adm_start_dt
+                if idx == 0 and adm_start_dt and (not s_dt or s_dt.date() > adm_start_dt.date()):
+                    s_dt = adm_start_dt
                 e_dt = stay["end_dt"] or disch_fallback_dt
                 is_last_stay = (idx == len(room_stays) - 1)
 
                 days_diff = max(0, (e_dt.date() - s_dt.date()).days)
                 if is_last_stay:
-                    stay_days = max(1, days_diff)
+                    stay_days = max(1, days_diff + 1)
                 else:
                     stay_days = days_diff
 
@@ -5027,6 +5038,12 @@ def discharge_billing_list_create(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if (_to_float(data.get("discount_percent")) > 0 or _to_float(data.get("discount_amount")) > 0) and not str(data.get("disc_reason") or "").strip():
+            return Response(
+                {"error": "Discount reason is mandatory when discount is applied."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         req_uhid = str(data.get("uhid") or "").strip()
         req_ip   = str(data.get("ip_number") or data.get("ipNumber") or "").strip()
 
@@ -5196,6 +5213,11 @@ def discharge_billing_detail(request, pk):
         if curr_status in ("Billed", "Paid", "Partial") and req_status == "Estimate":
             return Response(
                 {"error": "Cannot save as Estimate once already Billed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if (_to_float(request.data.get("discount_percent")) > 0 or _to_float(request.data.get("discount_amount")) > 0) and not str(request.data.get("disc_reason") or "").strip():
+            return Response(
+                {"error": "Discount reason is mandatory when discount is applied."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         _apply_fields(billing, request.data, existing=billing, request=request)

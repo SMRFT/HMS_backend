@@ -363,6 +363,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/search-discharge-patient/?(\?.*)?$': 'HMS-P-SDP',
     r'^/_b_a_c_k_e_n_d/HMS/discharge-billing/?(\?.*)?$': 'HMS-P-DB',
     r'^/_b_a_c_k_e_n_d/HMS/discharge-billing/.+$': 'HMS-P-DB',
+    r'^/_b_a_c_k_e_n_d/HMS/gate-pass/?(\?.*)?$': ['HMS-P-DB', 'HMS-P-WR', 'HMS-P-ADML', 'HMS-P-RENQ', 'HMS-P-GP'],
     r'^/_b_a_c_k_e_n_d/HMS/insurance-packages/?(\?.*)?$': 'HMS-P-IPDB',                 
     r'^/_b_a_c_k_e_n_d/HMS/insurance-packages/.+$': 'HMS-P-IPDB',     
 
