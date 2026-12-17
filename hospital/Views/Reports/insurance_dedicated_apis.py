@@ -315,15 +315,22 @@ def patient_wise_pharmacy_ip_bill_api(request):
             if parsed_d:
                 adm_day_start = datetime.combine(parsed_d.date(), time.min)
 
-        # Fetch patient master
-        patient_doc = hms_db['hospital_patient'].find_one({
-            "$or": [
-                {"uhid": target_uhid},
-                {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
-                {"uhid": target_ip},
-                {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
-            ]
-        })
+        # Fetch patient master strictly by target_uhid (never match target_ip against uhid when target_uhid is known)
+        patient_doc = None
+        if target_uhid:
+            patient_doc = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_uhid},
+                    {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)}
+                ]
+            })
+        elif target_ip:
+            patient_doc = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_ip},
+                    {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+                ]
+            })
 
         patient_name = f"{patient_doc.get('firstName', '')} {patient_doc.get('lastName', '')}".strip() if patient_doc else (adm_doc.get('patientName', '') if adm_doc else '')
         age_val = (patient_doc.get('age') if patient_doc else None) or (adm_doc.get('age') if adm_doc else '')
@@ -906,28 +913,46 @@ def lab_abstract_api(request):
                 "summary": {}
             }, status=status.HTTP_200_OK)
 
-        # 1. Resolve Admission & Patient Info
-        adm = hms_db['hospital_admission'].find_one(
-            {"$or": [
-                {"ipNumber": search_term},
-                {"ipNumber": re.compile(f"^{re.escape(search_term)}$", re.IGNORECASE)},
-                {"uhid": search_term},
-                {"uhid": re.compile(f"^{re.escape(search_term)}$", re.IGNORECASE)}
-            ]},
-            sort=[("admissionDateTime", -1)]
-        )
+        # 1. Resolve Admission & Patient Info (prioritize ipNumber over uhid to avoid cross-patient collisions)
+        adm = None
+        ip_lookup = ip_number or search_term
+        if ip_lookup:
+            adm = hms_db['hospital_admission'].find_one(
+                {"$or": [
+                    {"ipNumber": ip_lookup},
+                    {"ipNumber": re.compile(f"^{re.escape(ip_lookup)}$", re.IGNORECASE)}
+                ]},
+                sort=[("admissionDateTime", -1)]
+            )
+        if not adm:
+            uhid_lookup = uhid or search_term
+            if uhid_lookup:
+                adm = hms_db['hospital_admission'].find_one(
+                    {"$or": [
+                        {"uhid": uhid_lookup},
+                        {"uhid": re.compile(f"^{re.escape(uhid_lookup)}$", re.IGNORECASE)}
+                    ]},
+                    sort=[("admissionDateTime", -1)]
+                )
 
-        target_ip = (adm.get('ipNumber') if adm else '') or ip_number or search_term
-        target_uhid = (adm.get('uhid') if adm else '') or uhid or search_term
+        target_ip = (adm.get('ipNumber') if adm else '') or ip_number or ''
+        target_uhid = (adm.get('uhid') if adm else '') or uhid or (search_term if not adm else '')
 
-        pat = hms_db['hospital_patient'].find_one({
-            "$or": [
-                {"uhid": target_uhid},
-                {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
-                {"uhid": target_ip},
-                {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
-            ]
-        })
+        pat = None
+        if target_uhid:
+            pat = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_uhid},
+                    {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)}
+                ]
+            })
+        elif target_ip:
+            pat = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_ip},
+                    {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+                ]
+            })
 
         pname = f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip() if pat else (adm.get('patientName', '') if adm else '')
         fallback_doc = (pat.get('doctorName') if pat else '') or ''
@@ -4152,14 +4177,21 @@ def _resolve_old_patient_context(hms_db, global_db, search_ip='', search_uhid=''
             if pb_cand.get('uhid'):
                 all_uhids.add(pb_cand.get('uhid'))
 
-    patient_doc = hms_db['hospital_patient'].find_one({
-        "$or": [
-            {"uhid": target_uhid},
-            {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
-            {"uhid": target_ip},
-            {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
-        ]
-    }) if (target_uhid or target_ip) else None
+    patient_doc = None
+    if target_uhid:
+        patient_doc = hms_db['hospital_patient'].find_one({
+            "$or": [
+                {"uhid": target_uhid},
+                {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)}
+            ]
+        })
+    elif target_ip:
+        patient_doc = hms_db['hospital_patient'].find_one({
+            "$or": [
+                {"uhid": target_ip},
+                {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+            ]
+        }) if (target_uhid or target_ip) else None
 
     patient_name = f"{patient_doc.get('firstName', '')} {patient_doc.get('lastName', '')}".strip() if patient_doc else (adm_doc.get('patientName', '') if adm_doc else '')
     age_val = (patient_doc.get('age') if patient_doc else None) or (adm_doc.get('age') if adm_doc else '')
