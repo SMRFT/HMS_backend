@@ -255,7 +255,7 @@ def patient_master_update(request, uhid):
             "mobilePhone", "email", "permanent_address", "area", "city",
             "district", "state", "zipcode", "blood_group", "guardian_type",
             "guardian_name", "spouse_name", "emergency_contact", "occupation",
-            "marital_status", "customer_type", "company_name", "referredBy",
+            "marital_status", "customer_type", "company_code", "referredBy",
             "referred_doctor_phone"
         ]
 
@@ -278,20 +278,31 @@ def patient_master_update(request, uhid):
         sal = update_dict.get("salutation") or doc.get("salutation", "")
         update_dict["name"] = f"{fn} {ln}".strip() if (fn or ln) else doc.get("name", "")
 
-        # Customer type and company name backward compatibility
+        # Customer type & company_code normalization (never write duplicate customerType/companyName/company_name to hospital_patient)
         if "customerType" in data and "customer_type" not in update_dict:
             update_dict["customer_type"] = data["customerType"]
-        if "customer_type" in update_dict:
-            update_dict["customerType"] = update_dict["customer_type"]
-        if "company_name" in update_dict:
-            update_dict["companyName"] = update_dict["company_name"]
 
-        # If customer_type is not insurance or corporate, clear company_code and company_name
+        resolved_company_name = None
+        raw_comp_name = data.get("company_name") if "company_name" in data else data.get("companyName")
+        if raw_comp_name is not None:
+            resolved_company_name = str(raw_comp_name or "").strip()
+
+        if "company_code" in update_dict and update_dict["company_code"]:
+            if resolved_company_name is None:
+                ins = hms_db["hospital_insuranceprovider"].find_one({"company_code": str(update_dict["company_code"]).strip()})
+                if ins:
+                    resolved_company_name = ins.get("company_name", "")
+        elif resolved_company_name:
+            ins = hms_db["hospital_insuranceprovider"].find_one({"company_name": {"$regex": f"^{re.escape(resolved_company_name)}$", "$options": "i"}})
+            if ins and ins.get("company_code"):
+                update_dict["company_code"] = str(ins["company_code"]).strip()
+
+        # If customer_type is not insurance or corporate, clear company_code
         effective_cust_type = str(update_dict.get("customer_type") or doc.get("customer_type") or doc.get("customerType") or "").strip().lower()
         if effective_cust_type and effective_cust_type not in ["insurance", "corporate"]:
             update_dict["company_code"] = ""
-            update_dict["company_name"] = ""
-            update_dict["companyName"] = ""
+            if resolved_company_name is not None or "customer_type" in update_dict:
+                resolved_company_name = ""
 
         # Backward compatibility between guardian_name and spouse_name
         if "guardian_name" in update_dict and not update_dict.get("spouse_name"):
@@ -302,8 +313,14 @@ def patient_master_update(request, uhid):
         update_dict["lastmodified_by"] = user_id
         update_dict["lastmodified_date"] = timezone.now()
 
-        # 1. Update in MongoDB
-        patient_collection.update_one({"uhid": clean_uhid}, {"$set": update_dict})
+        # 1. Update in MongoDB (and unset any legacy duplicate fields)
+        patient_collection.update_one(
+            {"uhid": clean_uhid},
+            {
+                "$set": update_dict,
+                "$unset": {"customerType": "", "company_name": "", "companyName": ""},
+            },
+        )
 
         # 2. Update relational Patient model if exists
         try:
@@ -331,9 +348,9 @@ def patient_master_update(request, uhid):
             if "customer_type" in update_dict:
                 bill_update_fields["customer_type"] = update_dict["customer_type"]
                 bill_update_fields["customerType"] = update_dict["customer_type"]
-            if "company_name" in update_dict:
-                bill_update_fields["company_name"] = update_dict["company_name"]
-                bill_update_fields["companyName"] = update_dict["company_name"]
+            if resolved_company_name is not None:
+                bill_update_fields["company_name"] = resolved_company_name
+                bill_update_fields["companyName"] = resolved_company_name
 
             if bill_update_fields:
                 hms_db["hospital_billing"].update_many(
