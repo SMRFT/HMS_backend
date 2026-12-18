@@ -378,6 +378,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/update-vaccination-master(?:/[^/]+)+/$': 'HMS-P-HVCC',
     r'^/_b_a_c_k_e_n_d/HMS/delete-vaccination-master/.*$': 'HMS-P-HVCC',
     r'^/_b_a_c_k_e_n_d/HMS/pending-vaccinations/?(\?.*)?$': 'HMS-P-HVCC',
+    r'^/_b_a_c_k_e_n_d/HMS/today-vaccinations/?(\?.*)?$': 'HMS-P-HVCC',
     r'^/_b_a_c_k_e_n_d/HMS/patient-vaccination(?:/[^/]+)+/$': 'HMS-P-HVCC',
     '/_b_a_c_k_e_n_d/HMS/save-patient-vaccination/': 'HMS-P-HVCC',
 
@@ -423,6 +424,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/format/?(\?.*)?$': 'HMS-P-MHC',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/checkin(?:/[^/]+)+/$': 'HMS-P-MHC',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/dispatch(?:/[^/]+)+/$': 'HMS-P-MHC',
+    r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/communication-status(?:/[^/]+)+/$': 'HMS-P-MHC',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/approve(?:/[^/]+)+/$': 'HMS-P-MHCA',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/delete(?:/[^/]+)+/$': 'HMS-P-MHCD',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/edit(?:/[^/]+)+/$': 'HMS-P-MHCE',
@@ -830,6 +832,7 @@ PAGE_MAPPING = DynamicPageMapping({
         r'^/_b_a_c_k_e_n_d/HMS/update-vaccination-master/.*$': 'HMS-P-HVCC',
         r'^/_b_a_c_k_e_n_d/HMS/delete-vaccination-master/.*$': 'HMS-P-HVCC',
         r'^/_b_a_c_k_e_n_d/HMS/pending-vaccinations/.*$': 'HMS-P-HVCC',
+        r'^/_b_a_c_k_e_n_d/HMS/today-vaccinations/.*$': 'HMS-P-HVCC',
         r'^/_b_a_c_k_e_n_d/HMS/patient-vaccination/.*$': 'HMS-P-HVCC',
         r'^/_b_a_c_k_e_n_d/HMS/save-patient-vaccination/.*$': 'HMS-P-HVCC',
         r'^/_b_a_c_k_e_n_d/HMS/send-vaccination-reminders/.*$': 'HMS-P-HVCC',
