@@ -51,6 +51,7 @@ def gate_pass_view(request):
     try:
         if request.method == "GET":
             status_filter = str(request.GET.get("status_filter") or "pending").strip().lower()
+            customer_type_filter = str(request.GET.get("customer_type") or "ALL").strip().upper()
             search_q = str(request.GET.get("search") or "").strip().lower()
             page = max(1, int(request.GET.get("page") or 1))
             page_size = min(200, max(1, int(request.GET.get("page_size") or 25)))
@@ -60,7 +61,7 @@ def gate_pass_view(request):
                 .find(
                     {
                         "is_cancelled": {"$ne": True},
-                        "ward_status": {"$regex": "^(sent for billing|discharged)$", "$options": "i"},
+                        "ward_status": {"$regex": "^sent for billing$", "$options": "i"},
                     },
                     {
                         "_id": 0,
@@ -78,7 +79,6 @@ def gate_pass_view(request):
                     },
                 )
                 .sort("_id", -1)
-                .limit(1000)
             )
 
             uhids = list({str(a.get("uhid") or "").strip() for a in adm_docs if a.get("uhid")})
@@ -107,7 +107,7 @@ def gate_pass_view(request):
             if ip_list:
                 for b in db["hospital_dischargebilling"].find(
                     {"ip_number": {"$in": ip_list}, "is_cancelled": {"$ne": True}, "is_active": {"$ne": False}},
-                    {"ip_number": 1, "bill_no": 1, "insurance_bill_number": 1, "status": 1, "net_amount": 1, "_id": 0},
+                    {"ip_number": 1, "bill_no": 1, "insurance_bill_number": 1, "status": 1, "customer_type": 1, "net_amount": 1, "_id": 0},
                 ).sort("discharge_id", -1):
                     ip_k = str(b.get("ip_number") or "").strip()
                     if ip_k and ip_k not in bill_map:
@@ -145,9 +145,28 @@ def gate_pass_view(request):
                 bed_no = str((active_rm or {}).get("bedNo") or (active_rm or {}).get("bedNumber") or "").strip()
                 floor = room_meta.get(room_no.upper()) or room_meta.get(re.sub(r"[\s\-_]+", "", room_no).upper()) or ""
 
-                bill_info = bill_map.get(ip_no, {})
+                bill_info = bill_map.get(ip_no)
+                if not bill_info:
+                    continue
                 bill_no = str(bill_info.get("insurance_bill_number") or bill_info.get("bill_no") or "").strip()
-                bill_status = str(bill_info.get("status") or ("Pending" if not bill_no else "Billed")).strip()
+                bill_status = str(bill_info.get("status") or "").strip()
+                if not bill_no or not bill_status:
+                    continue
+
+                cust_type = str(adm.get("customer_type") or bill_info.get("customer_type") or "GENERAL").strip().upper()
+                b_status_lower = bill_status.lower()
+                is_insurance = "INSURANCE" in cust_type
+                if is_insurance:
+                    if b_status_lower not in ("billed", "paid"):
+                        continue
+                else:
+                    if b_status_lower != "paid":
+                        continue
+
+                if customer_type_filter and customer_type_filter != "ALL":
+                    if cust_type != customer_type_filter:
+                        continue
+
                 gp_doc = gp_map.get(ip_no)
 
                 if status_filter == "pending" and gp_doc:
@@ -174,7 +193,7 @@ def gate_pass_view(request):
                     "bed_no": bed_no,
                     "floor": floor,
                     "ward_status": adm.get("ward_status") or "",
-                    "customer_type": adm.get("customer_type") or "",
+                    "customer_type": cust_type,
                     "insurance_company": adm.get("insurance_company") or "",
                     "admission_date": _safe_isoformat(adm.get("admissionDateTime")),
                     "discharge_date": _safe_isoformat(adm.get("dischargeDateTime")),
