@@ -2347,12 +2347,24 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
         if isinstance(room_details, str):
             room_details = parse_json_field(room_details)
 
+        # Read roomShitingDetails first so we know whether the latest active room is a shift
+        shifts = []
+        if adm and adm.roomShitingDetails:
+            shifts = parse_json_field(adm.roomShitingDetails)
+        if (not shifts or not isinstance(shifts, list)) and adm_doc:
+            shifts = adm_doc.get("roomShitingDetails") or []
+        if isinstance(shifts, str):
+            shifts = parse_json_field(shifts)
+
+        raw_shifts_list = [s for s in (shifts if isinstance(shifts, list) else []) if s]
+        has_shifts = any(isinstance(s, dict) for s in raw_shifts_list)
+
         updated_room_details = []
-        raw_rd_list = room_details if isinstance(room_details, list) else []
+        raw_rd_list = [r for r in (room_details if isinstance(room_details, list) else []) if r]
         for idx, r in enumerate(raw_rd_list):
             if isinstance(r, dict):
                 r_copy = dict(r)
-                if idx == len(raw_rd_list) - 1:
+                if not has_shifts and idx == len(raw_rd_list) - 1:
                     r_copy["is_roomActive"] = True
                     r_copy["is_roomCleaned"] = False
                     r_copy["endDateTime"] = None
@@ -2364,17 +2376,7 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             elif r:
                 updated_room_details.append(r)
 
-        # Read roomShitingDetails
-        shifts = []
-        if adm and adm.roomShitingDetails:
-            shifts = parse_json_field(adm.roomShitingDetails)
-        if (not shifts or not isinstance(shifts, list)) and adm_doc:
-            shifts = adm_doc.get("roomShitingDetails") or []
-        if isinstance(shifts, str):
-            shifts = parse_json_field(shifts)
-
         updated_shifts = []
-        raw_shifts_list = shifts if isinstance(shifts, list) else []
         for idx, s in enumerate(raw_shifts_list):
             if isinstance(s, dict):
                 s_copy = dict(s)
