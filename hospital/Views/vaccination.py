@@ -329,12 +329,38 @@ def get_patient_vaccination(request, uhid):
             client.close()
 
 
+def _attach_patient_info(patient_coll, items_list):
+    """Populate patient_name, gender, age, mobilePhone, and fallback mother_uhid on each row."""
+    uhid_list = [item["uhid"] for item in items_list if item.get("uhid")]
+    if not uhid_list:
+        return
+    patients = list(patient_coll.find({"uhid": {"$in": uhid_list}}))
+    p_map = {p.get("uhid"): p for p in patients}
+
+    for item in items_list:
+        p_info = p_map.get(item["uhid"], {})
+        sal = p_info.get("salutation", "")
+        fn = p_info.get("firstName", "")
+        ln = p_info.get("lastName", "")
+        full_name = f"{sal} {fn} {ln}".strip() if (fn or ln) else item["uhid"]
+
+        item["patient_name"] = full_name
+        item["gender"] = p_info.get("gender", "")
+        item["age"] = p_info.get("age")
+        item["mobilePhone"] = p_info.get("mobilePhone", "")
+        if not item.get("mother_uhid") and p_info.get("mothers_uhid_no"):
+            item["mother_uhid"] = p_info.get("mothers_uhid_no")
+
+
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
 def get_pending_vaccinations(request):
     """
-    Fetch patients who have pending vaccinations for a date range (from_date to to_date)
-    from hospital_patientVaccination collection.
+    Fetch patients who have pending vaccinations from hospital_patientVaccination collection.
+    Query params:
+      - mode: 'all' (all pending as of now), 'overdue' (vaccination_date < today),
+              'due_now' (overdue + due today), 'today', or 'range' (default/legacy)
+      - from_date / to_date: optional YYYY-MM-DD bounds
     """
     client = None
     try:
@@ -344,10 +370,25 @@ def get_pending_vaccinations(request):
         patient_coll = db['hospital_patient']
 
         today_str = datetime.today().strftime('%Y-%m-%d')
-        from_date_str = request.GET.get('from_date') or request.GET.get('date') or today_str
-        to_date_str = request.GET.get('to_date') or from_date_str
+        mode = (request.GET.get('mode') or '').strip().lower()
+        show_all = request.GET.get('show_all') == 'true' or mode == 'all'
+        raw_from = (request.GET.get('from_date') or request.GET.get('date') or '').strip()
+        raw_to = (request.GET.get('to_date') or '').strip()
 
-        if from_date_str > to_date_str:
+        if show_all:
+            from_date_str = raw_from or None
+            to_date_str = raw_to or None
+        elif mode == 'overdue':
+            from_date_str = raw_from or None
+            to_date_str = raw_to or (datetime.today() - timedelta(days=1)).strftime('%Y-%m-%d')
+        elif mode == 'due_now':
+            from_date_str = raw_from or None
+            to_date_str = raw_to or today_str
+        else:
+            from_date_str = raw_from or today_str
+            to_date_str = raw_to or from_date_str
+
+        if from_date_str and to_date_str and from_date_str > to_date_str:
             from_date_str, to_date_str = to_date_str, from_date_str
 
         masters = list(master_coll.find({}, {"_id": 0}))
@@ -356,77 +397,68 @@ def get_pending_vaccinations(request):
         records = list(vacc_coll.find({"is_active": True}))
 
         pending_patients = []
-        uhid_list = []
 
         for r in records:
             details = r.get('vaccination_details', [])
             r_uhid = r.get('uhid')
+            if not r_uhid:
+                continue
             r_mother_uhid = r.get('mother_uhid')
             r_date = r.get('date')
 
             pending_items = []
-            
+
             for item in details:
                 if isinstance(item, dict):
                     is_vac = bool(item.get("is_vaccination", False))
                     v_date = format_date_str(item.get("vaccination_date"))
-                    
-                    if not is_vac and v_date:
-                        if from_date_str <= v_date <= to_date_str:
-                            v_id = item.get("vaccination_id")
-                            v_name = master_map.get(v_id, f"Vaccine #{v_id}")
-                            pending_items.append({
-                                "vaccination_id": v_id,
-                                "vaccination_name": v_name,
-                                "vaccination_date": v_date,
-                            })
-            
+
+                    if not is_vac:
+                        if from_date_str and (not v_date or v_date < from_date_str):
+                            continue
+                        if to_date_str and (not v_date or v_date > to_date_str):
+                            continue
+                        v_id = item.get("vaccination_id")
+                        v_name = master_map.get(v_id, f"Vaccine #{v_id}")
+                        pending_items.append({
+                            "vaccination_id": v_id,
+                            "vaccination_name": v_name,
+                            "vaccination_date": v_date or "",
+                        })
+
             if pending_items:
-                uhid_list.append(r_uhid)
+                pending_items.sort(key=lambda x: x["vaccination_date"] or "9999-12-31")
                 pending_patients.append({
                     "uhid": r_uhid,
                     "mother_uhid": r_mother_uhid or "",
                     "record_date": format_date_str(r_date),
+                    "earliest_pending_date": pending_items[0]["vaccination_date"] or "",
                     "pending_count": len(pending_items),
                     "pending_vaccines": pending_items,
                 })
 
+        pending_patients.sort(key=lambda x: x["earliest_pending_date"] or "9999-12-31")
+
         # Join patient info and calculate per-patient WhatsApp sent count
-        template_name = (os.getenv("BOTIFY_VACCINATION_TEMPLATE_NAME") or "sh_vaccination_final").strip()
         today_date = datetime.now().date()
         start_of_today = datetime.combine(today_date, time.min)
         end_of_today = datetime.combine(today_date, time.max)
 
-        if uhid_list:
-            patients = list(patient_coll.find({"uhid": {"$in": uhid_list}}))
-            p_map = {p.get("uhid"): p for p in patients}
+        _attach_patient_info(patient_coll, pending_patients)
 
-            for item in pending_patients:
-                p_info = p_map.get(item["uhid"], {})
-                sal = p_info.get("salutation", "")
-                fn = p_info.get("firstName", "")
-                ln = p_info.get("lastName", "")
-                full_name = f"{sal} {fn} {ln}".strip() if (fn or ln) else item["uhid"]
-                
-                item["patient_name"] = full_name
-                item["gender"] = p_info.get("gender", "")
-                item["age"] = p_info.get("age")
-                item["mobilePhone"] = p_info.get("mobilePhone", "")
-                if not item["mother_uhid"] and p_info.get("mothers_uhid_no"):
-                    item["mother_uhid"] = p_info.get("mothers_uhid_no")
+        for item in pending_patients:
+            try:
+                p_sent_count = CommunicationLog.objects.filter(
+                    patient_id=str(item["uhid"]),
+                    type="WhatsApp",
+                    status="Success",
+                    created_date__gte=start_of_today,
+                    created_date__lte=end_of_today
+                ).count()
+            except Exception:
+                p_sent_count = 0
 
-                try:
-                    p_sent_count = CommunicationLog.objects.filter(
-                        patient_id=str(item["uhid"]),
-                        type="WhatsApp",
-                        status="Success",
-                        created_date__gte=start_of_today,
-                        created_date__lte=end_of_today
-                    ).count()
-                except Exception:
-                    p_sent_count = 0
-
-                item["whatsapp_sent_count"] = p_sent_count
+            item["whatsapp_sent_count"] = p_sent_count
 
         # Total WhatsApp reminders sent today across all patients
         try:
@@ -441,8 +473,9 @@ def get_pending_vaccinations(request):
 
         return Response({
             "success": True,
-            "from_date": from_date_str,
-            "to_date": to_date_str,
+            "mode": mode or ("all" if show_all else "range"),
+            "from_date": from_date_str or "",
+            "to_date": to_date_str or "",
             "total_count": len(pending_patients),
             "whatsapp_sent_count": whatsapp_sent_count,
             "data": pending_patients
@@ -450,6 +483,134 @@ def get_pending_vaccinations(request):
 
     except Exception as e:
         logger.error(f"Error fetching pending vaccinations: {str(e)}")
+        return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        if client:
+            client.close()
+
+
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def get_today_entered_vaccinations(request):
+    """
+    Fetch patient vaccination entries entered/administered on a target date (default: today)
+    or within an optional from_date..to_date range.
+    """
+    client = None
+    try:
+        client, db = get_hms_db()
+        master_coll = db['hospital_vaccinationMaster']
+        vacc_coll = db['hospital_patientVaccination']
+        patient_coll = db['hospital_patient']
+
+        today_str = datetime.today().strftime('%Y-%m-%d')
+        from_date_str = (request.GET.get('from_date') or request.GET.get('date') or today_str).strip()
+        to_date_str = (request.GET.get('to_date') or from_date_str).strip()
+
+        if from_date_str > to_date_str:
+            from_date_str, to_date_str = to_date_str, from_date_str
+
+        masters = list(master_coll.find({}, {"_id": 0}))
+        master_map = {m["vaccination_id"]: m.get("vaccination_name", "") for m in masters if "vaccination_id" in m}
+
+        records = list(vacc_coll.find({"is_active": True}))
+
+        def in_range(date_str):
+            return bool(date_str and from_date_str <= date_str <= to_date_str)
+
+        def fmt_dt(dt):
+            if isinstance(dt, (datetime, date)):
+                return dt.strftime('%Y-%m-%d %H:%M:%S')
+            return str(dt) if dt else ""
+
+        entered_patients = []
+        total_vaccines_given = 0
+        total_vaccines_scheduled = 0
+
+        for r in records:
+            r_uhid = r.get('uhid')
+            if not r_uhid:
+                continue
+
+            details = r.get('vaccination_details', []) or []
+            created_str = format_date_str(r.get('created_date'))
+            modified_str = format_date_str(r.get('lastmodified_date'))
+            record_date_str = format_date_str(r.get('date'))
+
+            is_new_today = in_range(created_str) or in_range(record_date_str)
+            is_modified_today = in_range(modified_str)
+
+            formatted_all = []
+            matched_items = []
+
+            for item in details:
+                if not isinstance(item, dict):
+                    continue
+                v_id = item.get("vaccination_id")
+                v_name = master_map.get(v_id, f"Vaccine #{v_id}")
+                is_vac = bool(item.get("is_vaccination", False))
+                vac_date = format_date_str(item.get("vaccination_date")) or ""
+                vaccinated_date = format_date_str(item.get("vaccinated_date") or item.get("vaccination_date")) if is_vac else ""
+
+                entry = {
+                    "vaccination_id": v_id,
+                    "vaccination_name": v_name,
+                    "vaccination_date": vac_date,
+                    "vaccinated_date": vaccinated_date,
+                    "is_vaccination": is_vac,
+                }
+                formatted_all.append(entry)
+
+                if in_range(vaccinated_date) or in_range(vac_date):
+                    matched_items.append(entry)
+
+            if is_new_today:
+                selected_vaccines = formatted_all
+            elif matched_items:
+                selected_vaccines = matched_items
+            elif is_modified_today:
+                selected_vaccines = formatted_all
+            else:
+                continue
+
+            if not selected_vaccines:
+                continue
+
+            given_count = sum(1 for v in selected_vaccines if v["is_vaccination"])
+            scheduled_count = len(selected_vaccines) - given_count
+            total_vaccines_given += given_count
+            total_vaccines_scheduled += scheduled_count
+
+            sort_dt = r.get('lastmodified_date') or r.get('created_date') or r.get('date')
+            sort_key = fmt_dt(sort_dt)
+
+            entered_patients.append({
+                "uhid": r_uhid,
+                "mother_uhid": r.get('mother_uhid') or "",
+                "record_date": record_date_str or "",
+                "entered_at": sort_key,
+                "entered_by": r.get('lastmodified_by') or r.get('created_by') or "",
+                "is_new_record": is_new_today,
+                "given_count": given_count,
+                "pending_count": scheduled_count,
+                "vaccines": selected_vaccines,
+            })
+
+        entered_patients.sort(key=lambda x: x["entered_at"] or "", reverse=True)
+        _attach_patient_info(patient_coll, entered_patients)
+
+        return Response({
+            "success": True,
+            "from_date": from_date_str,
+            "to_date": to_date_str,
+            "total_count": len(entered_patients),
+            "total_vaccines_given": total_vaccines_given,
+            "total_vaccines_scheduled": total_vaccines_scheduled,
+            "data": entered_patients
+        }, status=status.HTTP_200_OK)
+
+    except Exception as e:
+        logger.error(f"Error fetching today entered vaccinations: {str(e)}")
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
     finally:
         if client:
