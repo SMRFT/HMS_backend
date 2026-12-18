@@ -3084,18 +3084,18 @@ def stores_grn_supplier_report(request):
     grn_qs = storesGRN.objects.filter(is_active__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date, date__lte=to_date)
+            Q(date__gte=from_date, date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
         )
     elif from_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date)
+            Q(date__gte=from_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date)
         )
     elif to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__lte=to_date)
+            Q(date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__lte=to_date)
         )
     if vendor_id:
         grn_qs = grn_qs.filter(vendor_id=vendor_id)
@@ -3314,18 +3314,18 @@ def stores_grn_date_report(request):
     grn_qs = storesGRN.objects.filter(is_active__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date, date__lte=to_date)
+            Q(date__gte=from_date, date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
         )
     elif from_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date)
+            Q(date__gte=from_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date)
         )
     elif to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__lte=to_date)
+            Q(date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__lte=to_date)
         )
     if vendor_id and vendor_id != 'all':
         grn_qs = grn_qs.filter(vendor_id=vendor_id)
@@ -3362,9 +3362,9 @@ def stores_grn_date_report(request):
     for grn in grn_qs:
         if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
             continue
-        d_str = _format_date(grn.invoice_date)
+        d_str = _format_date(grn.date)
         if not d_str:
-            d_str = _format_date(grn.date)
+            d_str = _format_date(grn.invoice_date)
         if not d_str:
             d_str = _format_date(grn.created_date)
         if not d_str:
