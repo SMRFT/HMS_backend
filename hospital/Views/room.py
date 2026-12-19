@@ -2887,12 +2887,20 @@ def room_cleaning_checklist_view(request, pk=None):
                     room_meta[rn.upper()] = meta_val
                     room_meta[_clean_room_str(rn)] = meta_val
 
-            adm_q = {"is_cancelled": {"$ne": True}}
-            if status_filter == "admitted":
-                adm_q["is_admitted"] = True
-                adm_q["is_discharged"] = {"$ne": True}
-            elif status_filter == "discharged":
-                adm_q["is_discharged"] = True
+            gp_ip_list = list({
+                str(g.get("ip_number") or "").strip()
+                for g in hms_db["hospital_gatepass"].find({"is_active": {"$ne": False}}, {"ip_number": 1, "_id": 0})
+                if g.get("ip_number")
+            })
+
+            adm_q = {
+                "is_cancelled": {"$ne": True},
+                "$or": [
+                    {"ipNumber": {"$in": gp_ip_list}},
+                    {"gate_pass_issued": True},
+                    {"ward_status": {"$regex": "^gate pass issued$", "$options": "i"}},
+                ],
+            }
 
             # Fetch admissions sorted newest first
             adm_docs = list(
@@ -2997,6 +3005,10 @@ def room_cleaning_checklist_view(request, pk=None):
                         continue
 
                 cl_doc = checklist_by_ip_room.get((ip_no, room_no.upper())) or checklist_by_ip.get(ip_no)
+                if status_filter == "pending" and cl_doc:
+                    continue
+                if status_filter == "completed" and not cl_doc:
+                    continue
                 adm_dt = adm.get("admissionDateTime")
                 dis_dt = adm.get("dischargeDateTime")
                 rows.append({

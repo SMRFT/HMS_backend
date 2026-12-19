@@ -61,7 +61,7 @@ def gate_pass_view(request):
                 .find(
                     {
                         "is_cancelled": {"$ne": True},
-                        "ward_status": {"$regex": "^sent for billing$", "$options": "i"},
+                        "ward_status": {"$regex": "^(sent for billing|gate pass issued)$", "$options": "i"},
                     },
                     {
                         "_id": 0,
@@ -120,7 +120,33 @@ def gate_pass_view(request):
                     if ip_k and ip_k not in gp_map:
                         gp_map[ip_k] = _ser_gp(gp)
 
+                missing_emp_ids = list({
+                    str(g.get("issued_by") or "").strip()
+                    for g in gp_map.values()
+                    if g and (not g.get("issued_by_name") or str(g.get("issued_by_name")).strip() == str(g.get("issued_by") or "").strip()) and g.get("issued_by")
+                })
+                if missing_emp_ids:
+                    emp_map = {}
+                    try:
+                        g_db = client["Global"]
+                        for emp in g_db["backend_diagnostics_profile"].find(
+                            {"employeeId": {"$in": missing_emp_ids}},
+                            {"employeeId": 1, "employeeName": 1, "firstName": 1, "lastName": 1, "_id": 0},
+                        ):
+                            eid = str(emp.get("employeeId") or "").strip()
+                            ename = (emp.get("employeeName") or f"{emp.get('firstName', '')} {emp.get('lastName', '')}".strip()).strip()
+                            if eid and ename:
+                                emp_map[eid] = ename
+                    except Exception:
+                        pass
+                    for g in gp_map.values():
+                        eid = str((g or {}).get("issued_by") or "").strip()
+                        if g and eid in emp_map:
+                            g["issued_by_name"] = emp_map[eid]
+
             rows = []
+            pending_count = 0
+            issued_count = 0
             for adm in adm_docs:
                 uhid = str(adm.get("uhid") or "").strip()
                 ip_no = str(adm.get("ipNumber") or adm.get("ip_number") or "").strip()
@@ -169,11 +195,6 @@ def gate_pass_view(request):
 
                 gp_doc = gp_map.get(ip_no)
 
-                if status_filter == "pending" and gp_doc:
-                    continue
-                if status_filter == "issued" and not gp_doc:
-                    continue
-
                 if search_q:
                     hay = " ".join([
                         uhid, ip_no, pat_name, room_no, bill_no,
@@ -181,6 +202,16 @@ def gate_pass_view(request):
                     ]).lower()
                     if search_q not in hay:
                         continue
+
+                if gp_doc:
+                    issued_count += 1
+                else:
+                    pending_count += 1
+
+                if status_filter == "pending" and gp_doc:
+                    continue
+                if status_filter == "issued" and not gp_doc:
+                    continue
 
                 rows.append({
                     "uhid": uhid,
@@ -212,6 +243,11 @@ def gate_pass_view(request):
                 "success": True,
                 "data": paged,
                 "count": total,
+                "counts": {
+                    "pending": pending_count,
+                    "issued": issued_count,
+                    "all": pending_count + issued_count,
+                },
                 "total_pages": total_pages,
                 "current_page": page,
             }, status=status.HTTP_200_OK)
@@ -240,6 +276,21 @@ def gate_pass_view(request):
             seq_num = int((ctr or {}).get("seq") or 1)
             gate_pass_no = f"GP/{fy}/{seq_num:06d}"
 
+            issued_by_name = str(data.get("issued_by_name") or "").strip()
+            if (not issued_by_name or issued_by_name == str(user_id).strip()) and user_id and str(user_id) != "system":
+                try:
+                    g_db = client["Global"]
+                    emp_doc = g_db["backend_diagnostics_profile"].find_one(
+                        {"employeeId": str(user_id).strip()},
+                        {"employeeName": 1, "firstName": 1, "lastName": 1, "_id": 0},
+                    )
+                    if emp_doc:
+                        resolved_name = (emp_doc.get("employeeName") or f"{emp_doc.get('firstName', '')} {emp_doc.get('lastName', '')}".strip()).strip()
+                        if resolved_name:
+                            issued_by_name = resolved_name
+                except Exception:
+                    pass
+
             doc = {
                 "gate_pass_no": gate_pass_no,
                 "hospital_code": hospital_code,
@@ -256,15 +307,40 @@ def gate_pass_view(request):
                 "remarks": str(data.get("remarks") or "").strip(),
                 "status": "Issued",
                 "issued_by": str(user_id),
+                "issued_by_name": issued_by_name or str(user_id),
                 "issued_date": now_dt,
                 "created_by": str(user_id),
                 "created_date": now_dt,
                 "is_active": True,
             }
             db["hospital_gatepass"].insert_one(doc)
+
+            adm_doc = db["hospital_admission"].find_one(
+                {"ipNumber": ip_no},
+                {"ward_status": 1, "ward_status_history": 1},
+            ) or {}
+            prev_ws = adm_doc.get("ward_status")
+            raw_hist = adm_doc.get("ward_status_history")
+            updated_hist = list(raw_hist) if isinstance(raw_hist, list) else []
+            updated_hist.append({
+                "previous_status": prev_ws,
+                "status": "Gate Pass issued",
+                "updated_by": str(user_id),
+                "updated_at": now_dt.isoformat(),
+                "source": "gate_pass_issue",
+            })
+
             db["hospital_admission"].update_one(
                 {"ipNumber": ip_no},
-                {"$set": {"gate_pass_issued": True, "gate_pass_no": gate_pass_no, "gate_pass_date": now_dt}},
+                {"$set": {
+                    "gate_pass_issued": True,
+                    "gate_pass_no": gate_pass_no,
+                    "gate_pass_date": now_dt,
+                    "ward_status": "Gate Pass issued",
+                    "ward_status_history": updated_hist,
+                    "lastmodified_by": str(user_id),
+                    "lastmodified_date": now_dt,
+                }},
             )
             return Response({"success": True, "data": _ser_gp(doc)}, status=status.HTTP_201_CREATED)
 
