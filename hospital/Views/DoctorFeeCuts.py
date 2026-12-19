@@ -1435,9 +1435,10 @@ def get_admitted_doctor_fee_patients(request):
                     ddt = normalize_datetime(doc_date_raw)
                     if not ddt:
                         return True
-                    if ddt < (adm_dt - datetime.timedelta(days=7)):
+                    doc_day = ddt.date()
+                    if doc_day < (adm_dt.date() - datetime.timedelta(days=1)):
                         return False
-                    if bill_dt_item and ddt > (bill_dt_item + datetime.timedelta(days=7)):
+                    if bill_dt_item and doc_day > (bill_dt_item.date() + datetime.timedelta(days=1)):
                         return False
                     return True
 
