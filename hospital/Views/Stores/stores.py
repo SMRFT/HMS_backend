@@ -1671,10 +1671,21 @@ def get_stores_intents(request):
     hod_status = request.data.get('hod_status')
 
     scoped_employee_id = request.data.get('scoped_employee_id') or request.data.get('employee_id_for_hod')
+    only_my_intents = request.data.get('only_my_intents')
+    created_by_filter = request.data.get('created_by')
 
     query = {
         "is_active": True
     }
+
+    if only_my_intents:
+        target_creator = str(employee_id or created_by_filter or '').strip()
+        if target_creator and target_creator != 'system':
+            query["created_by"] = target_creator
+        elif created_by_filter:
+            query["created_by"] = str(created_by_filter).strip()
+    elif created_by_filter:
+        query["created_by"] = str(created_by_filter).strip()
 
     if departments_list and isinstance(departments_list, list) and len(departments_list) > 0:
         query["department"] = {"$in": departments_list}

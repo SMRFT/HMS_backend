@@ -55,7 +55,8 @@ def _serialize_report(doc):
         doc['id'] = str(doc['_id'])
         doc['_id'] = str(doc['_id'])
     for field in ['date', 'created_date', 'lastmodified_date', 'approved_date',
-                  'deleted_date', 'patientIn_DateTime', 'scan_started_DateTime', 'dispatch_DateTime']:
+                  'deleted_date', 'patientIn_DateTime', 'scan_started_DateTime',
+                  'dispatch_DateTime', 'communication_updated_date']:
         if field in doc and isinstance(doc[field], datetime):
             doc[field] = _to_ist(doc[field])
     if 'slot_DateTime' in doc and isinstance(doc['slot_DateTime'], datetime):
@@ -164,7 +165,8 @@ def get_mhc_investigations(request):
         report_map = {}
         for r in mhc_reports:
             for field in ['date', 'created_date', 'lastmodified_date', 'approved_date',
-                          'deleted_date', 'patientIn_DateTime', 'scan_started_DateTime', 'dispatch_DateTime']:
+                          'deleted_date', 'patientIn_DateTime', 'scan_started_DateTime',
+                          'dispatch_DateTime', 'communication_updated_date']:
                 if field in r:
                     r[field] = _to_ist(r[field])
 
@@ -393,6 +395,14 @@ def get_mhc_investigations(request):
                 row['dispatch_DateTime'] = existing_report.get('dispatch_DateTime')
                 row['is_Dispatched'] = bool(existing_report.get('is_Dispatched') or existing_report.get('dispatch_DateTime'))
                 row['impression'] = existing_report.get('impression', '')
+                row['communication_status'] = existing_report.get('communication_status', '')
+                row['communication_updated_by'] = existing_report.get('communication_updated_by', '')
+                row['communication_updated_date'] = existing_report.get('communication_updated_date', '')
+            else:
+                row['impression'] = ''
+                row['communication_status'] = ''
+                row['communication_updated_by'] = ''
+                row['communication_updated_date'] = ''
 
             result_rows.append(row)
 
@@ -855,6 +865,74 @@ def mhc_dispatch_report(request, investBillNo):
         return JsonResponse(_serialize_report(updated), safe=False, status=200)
 
     except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  PATCH  /mhc-reports/communication-status/<investBillNo>/   → update review communication status
+# ════════════════════════════════════════════════════════════════════════════
+@csrf_exempt
+@api_view(['PATCH'])
+@permission_classes([HasRoleAndDataPermission])
+def update_mhc_communication_status(request, investBillNo):
+    collection = hms_db['hospital_mhcreport']
+
+    try:
+        user_id = request.data.get('auth-user-id', 'system')
+        now = timezone.now()
+        comm_status = str(request.data.get('communication_status', '') or '').strip()
+
+        allowed_statuses = {'', 'Informed', 'Called but no response', 'Call Rejected'}
+        if comm_status not in allowed_statuses:
+            return JsonResponse(
+                {'error': 'Invalid communication_status value'},
+                status=400
+            )
+
+        report = collection.find_one({'investBillNo': investBillNo, 'is_active': True})
+        if report:
+            collection.update_one(
+                {'_id': report['_id']},
+                {'$set': {
+                    'communication_status': comm_status,
+                    'communication_updated_by': user_id if comm_status else '',
+                    'communication_updated_date': now if comm_status else None,
+                    'lastmodified_by': user_id,
+                    'lastmodified_date': now,
+                }}
+            )
+            updated = collection.find_one({'_id': report['_id']})
+            return JsonResponse(_serialize_report(updated), safe=False, status=200)
+        else:
+            new_doc = {
+                'date': now,
+                'investBillNo': investBillNo,
+                'uhid': request.data.get('uhid', ''),
+                'package_id': request.data.get('package_id', ''),
+                'packageName': request.data.get('packageName', ''),
+                'billTypeNo': 'PACK',
+                'valuedetails': {},
+                'impression': '',
+                'communication_status': comm_status,
+                'communication_updated_by': user_id if comm_status else '',
+                'communication_updated_date': now if comm_status else None,
+                'is_approved': False,
+                'has_report': False,
+                'is_active': True,
+                'created_by': user_id,
+                'created_date': now,
+                'lastmodified_by': user_id,
+                'lastmodified_date': now,
+                'branch_code': request.data.get('auth-branch-code', 'SHB001'),
+                'outlet_code': request.data.get('auth-outlet-code', 'OLET003'),
+                'hospital_code': request.data.get('auth-hospital-code', 'SH001'),
+            }
+            collection.insert_one(new_doc)
+            updated = collection.find_one({'investBillNo': investBillNo, 'is_active': True})
+            return JsonResponse(_serialize_report(updated), safe=False, status=201)
+
+    except Exception as e:
+        logger.exception("update_mhc_communication_status failed")
         return JsonResponse({'error': str(e)}, status=500)
 
 

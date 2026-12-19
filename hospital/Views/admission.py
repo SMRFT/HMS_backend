@@ -1101,6 +1101,7 @@ def search_rooms(request):
                     active_shift = max(active_shifts, key=lambda s: int(str(s.get("shifting_id", "0")).replace("SH", "")))
                 except Exception:
                     active_shift = active_shifts[-1]
+            _STATUS_RANK = {"Available": 0, "Not Cleaned": 1, "Occupied": 2}
             for shift in shifts:
                 raw_room = str(shift.get("newRoomNo", "") or shift.get("roomNo", "")).strip()
                 bed_no   = str(shift.get("newBedNo",  "") or shift.get("bedNo", "")).strip()
@@ -1122,7 +1123,7 @@ def search_rooms(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None or status == "Occupied" or existing.get("status") != "Occupied":
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {"status": status, "patient": patient_data, "ip_number": ip_number, "is_roomActive": s_active, "is_roomCleaned": s_cleaned, "source": "roomShitingDetails"}
             for entry in details:
                 raw_room = str(entry.get("roomNo", "")).strip()
@@ -1145,9 +1146,7 @@ def search_rooms(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None:
-                        admission_map[k] = {"status": status, "patient": patient_data, "ip_number": ip_number, "is_roomActive": e_active, "is_roomCleaned": e_cleaned, "source": "room_details"}
-                    elif existing.get("status") != "Occupied" and status == "Occupied":
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {"status": status, "patient": patient_data, "ip_number": ip_number, "is_roomActive": e_active, "is_roomCleaned": e_cleaned, "source": "room_details"}
 
         req_block           = str(request.GET.get("block", "") or "").strip()
