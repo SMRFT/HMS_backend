@@ -370,6 +370,7 @@ urlpatterns = [
     re_path(r'^mhc-reports/checkin/(?P<investBillNo>.+)/$', mhc.mhc_patient_checkin, name='mhc_patient_checkin'),
     re_path(r'^mhc-reports/dispatch/(?P<investBillNo>.+)/$', mhc.mhc_dispatch_report, name='mhc_dispatch_report'),
     re_path(r'^mhc-reports/communication-status/(?P<investBillNo>.+)/$', mhc.update_mhc_communication_status, name='update_mhc_communication_status'),
+    re_path(r'^mhc-reports/visiting-status/(?P<investBillNo>.+)/$', mhc.update_mhc_visiting_status, name='update_mhc_visiting_status'),
     path('send-mhc-reminders/', mhc.send_mhc_reminders_api, name='send_mhc_reminders_api'),
     path('preview-mhc-reminders/', mhc.preview_mhc_reminders_api, name='preview_mhc_reminders_api'),
     re_path(r'^mhc-reports/(?P<investBillNo>.+)/$', mhc.get_mhc_report_by_bill, name='get_mhc_report_by_bill'),
