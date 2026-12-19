@@ -2537,10 +2537,15 @@ def pharmacy_item_purchase_history(request):
         id_list.append(str(item_id))
         id_str_set = {str(x) for x in id_list}
 
-        # Resolve item_name so legacy GRNs (which may have an older item_id) still match by name
+        # Resolve item_name so legacy GRNs (which may have an older/colliding item_id) match accurately
+        def _norm_med_name(val):
+            return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9]+", " ", str(val or "").upper())).strip()
+
         item_doc = db["hospital_pharmacyitem"].find_one({"item_id": {"$in": id_list}}, {"item_name": 1, "_id": 0})
         target_name = str((item_doc or {}).get("item_name") or "").strip().upper()
         target_name_norm = re.sub(r"\s+", " ", target_name)
+        target_name_clean = _norm_med_name(target_name)
+        target_words = {w for w in target_name_clean.split() if len(w) >= 3}
 
         # Query hospital_grn directly by item_id or normalized item name ("whatever in GRN, nothing else")
         # Note: hospital_grn.items is stored as a JSON string in legacy/migrated docs as well as arrays.
@@ -2608,9 +2613,7 @@ def pharmacy_item_purchase_history(request):
 
         for g in grns:
             vid = g.get("vendor_id")
-            vname = g.get("vendor_name") or vendor_map.get(vid) or vendor_map.get(str(vid)) or str(vid or "—")
-            if vid and vname and vname != "—":
-                suppliers_set[str(vid)] = vname
+            vname = vendor_map.get(vid) or vendor_map.get(str(vid)) or g.get("vendor_name") or str(vid or "—")
 
             p_date_raw = g.get("date")
             p_date_str = "—"
@@ -2645,13 +2648,22 @@ def pharmacy_item_purchase_history(request):
                 if not isinstance(itm, dict):
                     continue
                 cur_id = itm.get("item_id")
-                itm_name_norm = re.sub(
-                    r"\s+", " ",
-                    str(itm.get("item_name") or itm.get("name") or itm.get("medicine_name") or "").strip().upper()
-                )
+                itm_raw_name = itm.get("item_name") or itm.get("name") or itm.get("medicine_name") or ""
+                itm_name_clean = _norm_med_name(itm_raw_name)
                 id_matched = cur_id is not None and str(cur_id) in id_str_set
-                name_matched = bool(target_name_norm and itm_name_norm == target_name_norm)
+                name_matched = bool(target_name_clean and itm_name_clean == target_name_clean)
+
+                # Guard against legacy/colliding item_id pointing to a completely different medicine in GRN
+                if not name_matched and id_matched and target_name_clean and itm_name_clean:
+                    itm_words = {w for w in itm_name_clean.split() if len(w) >= 3}
+                    if target_words:
+                        id_matched = bool(target_words & itm_words)
+                    else:
+                        id_matched = (itm_name_clean == target_name_clean)
+
                 if id_matched or name_matched:
+                    if vid and vname and vname != "—":
+                        suppliers_set[str(vid)] = vname
                     batch_no = str(itm.get("batch") or itm.get("batch_number") or itm.get("batch_no") or "—").strip()
                     grn_no = str(g.get("grn_number") or g.get("draft_number") or g.get("invoice_no") or "—").strip()
 
