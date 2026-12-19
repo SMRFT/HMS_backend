@@ -425,6 +425,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/checkin(?:/[^/]+)+/$': 'HMS-P-MHC',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/dispatch(?:/[^/]+)+/$': 'HMS-P-MHC',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/communication-status(?:/[^/]+)+/$': 'HMS-P-MHC',
+    r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/visiting-status(?:/[^/]+)+/$': 'HMS-P-MHC',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/approve(?:/[^/]+)+/$': 'HMS-P-MHCA',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/delete(?:/[^/]+)+/$': 'HMS-P-MHCD',
     r'^/_b_a_c_k_e_n_d/HMS/mhc-reports/edit(?:/[^/]+)+/$': 'HMS-P-MHCE',
