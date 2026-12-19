@@ -207,14 +207,24 @@ def _format_payment_label(payment_mode, payment_details=None, fallback="Cash"):
 @permission_classes([HasRoleAndDataPermission])
 def consolidated_bill_analysis_view(request):
     """
-    Consolidated IP Bill Analysis API.
-    Given an IP number, returns the patient's admission profile and consolidated bills
-    across Advance, Pharmacy Billing, and Investigation Billing, including both
-    Cash and Credit bills, refunds, returns, cancellations, and itemized particulars.
+    Consolidated IP / OP Bill Analysis API.
+    - IP mode (`ip_number`): returns patient admission profile and Cash + Credit bills across
+      Advance, Pharmacy Billing, Investigation Billing, and Discharge Billing.
+    - OP mode (`search_type="op"` or `uhid` / `op_number`): returns patient profile and
+      Cash-only OP bills across OP Consultation, Pharmacy Billing, and Investigation Billing
+      (optionally filtered by `from_date` and `to_date` in YYYY-MM-DD IST).
     """
     client = None
     try:
         data = request.data if request.method == "POST" and isinstance(getattr(request, "data", None), dict) else {}
+        raw_search_type = (
+            request.GET.get("search_type")
+            or request.GET.get("searchType")
+            or data.get("search_type")
+            or data.get("searchType")
+            or ""
+        ).strip().lower()
+
         ip_input = (
             request.GET.get("ip_number")
             or request.GET.get("ipNumber")
@@ -225,7 +235,71 @@ def consolidated_bill_analysis_view(request):
             or ""
         ).strip()
 
-        if not ip_input:
+        op_input = (
+            request.GET.get("uhid")
+            or request.GET.get("op_number")
+            or request.GET.get("opNumber")
+            or data.get("uhid")
+            or data.get("op_number")
+            or data.get("opNumber")
+            or ""
+        ).strip()
+
+        if raw_search_type in ("op", "uhid"):
+            search_mode = "op"
+        elif raw_search_type == "ip":
+            search_mode = "ip"
+        elif op_input and not ip_input:
+            search_mode = "op"
+        else:
+            search_mode = "ip"
+
+        from_date = (
+            request.GET.get("from_date")
+            or request.GET.get("fromDate")
+            or data.get("from_date")
+            or data.get("fromDate")
+            or ""
+        ).strip()
+        to_date = (
+            request.GET.get("to_date")
+            or request.GET.get("toDate")
+            or data.get("to_date")
+            or data.get("toDate")
+            or ""
+        ).strip()
+
+        if from_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", from_date):
+            return Response(
+                {"success": False, "error": "Invalid from_date format. Use YYYY-MM-DD."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if to_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", to_date):
+            return Response(
+                {"success": False, "error": "Invalid to_date format. Use YYYY-MM-DD."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if from_date and to_date and from_date > to_date:
+            return Response(
+                {"success": False, "error": "From Date cannot be later than To Date."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cash_only_param = str(
+            request.GET.get("cash_only")
+            or request.GET.get("cashOnly")
+            or data.get("cash_only")
+            or data.get("cashOnly")
+            or ""
+        ).strip().lower()
+        cash_only = (search_mode == "op") or (cash_only_param in ("1", "true", "yes"))
+
+        if search_mode == "op" and not op_input:
+            return Response(
+                {"success": False, "error": "Please enter an OP / UHID Number."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if search_mode == "ip" and not ip_input:
             return Response(
                 {"success": False, "error": "Please enter an IP Number."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -246,116 +320,197 @@ def consolidated_bill_analysis_view(request):
         db = client[os.getenv("HMS_DB_NAME", "HMS")]
         global_db = client["Global"]
 
-        # ── 1. Resolve Admission by IP Number ──────────────────────────────────
-        input_variants = _build_ip_variants(ip_input)
-        adm_or = []
-        for v in input_variants:
-            rx = {"$regex": f"^{re.escape(v)}$", "$options": "i"}
-            adm_or.extend([
-                {"ipNumber": rx},
-                {"ip_number": rx},
-                {"mr_number": rx},
-                {"legacy_ip": rx},
-            ])
-        if ip_input.isdigit():
-            n_int = int(ip_input)
-            for width in (5, 6):
-                padded = str(n_int).zfill(width)
-                adm_or.append({"ipNumber": {"$regex": f"/{re.escape(padded)}$", "$options": "i"}})
-
         scope_filter = {}
         if hospital_code and hospital_code.lower() != "system":
             scope_filter["hospital_code"] = hospital_code
         if branch_code and branch_code.lower() != "system":
             scope_filter["branch_code"] = branch_code
 
-        admission_doc = None
-        if scope_filter:
-            admission_doc = db["hospital_admission"].find_one(
-                {**scope_filter, "$or": adm_or, "is_cancelled": {"$ne": True}},
-                sort=[("admissionDateTime", -1)],
-            )
-            if not admission_doc:
-                admission_doc = db["hospital_admission"].find_one(
-                    {**scope_filter, "$or": adm_or},
-                    sort=[("admissionDateTime", -1)],
-                )
-        if not admission_doc:
-            admission_doc = db["hospital_admission"].find_one(
-                {"$or": adm_or, "is_cancelled": {"$ne": True}},
-                sort=[("admissionDateTime", -1)],
-            )
-        if not admission_doc:
-            admission_doc = db["hospital_admission"].find_one(
-                {"$or": adm_or},
-                sort=[("admissionDateTime", -1)],
-            )
-
-        canonical_ip = str(admission_doc.get("ipNumber") or "").strip() if admission_doc else ip_input
-        ip_variants = _build_ip_variants(canonical_ip)
-        for v in input_variants:
-            if v not in ip_variants:
-                ip_variants.append(v)
-
-        # Build reusable case-insensitive regex matcher across IP fields
-        def _ip_match(fields):
+        def _field_variants_match(fields, variant_list):
             ors = []
-            for v in ip_variants:
+            for v in variant_list:
                 rx = {"$regex": f"^{re.escape(v)}$", "$options": "i"}
                 for f in fields:
                     ors.append({f: rx})
             return {"$or": ors} if len(ors) > 1 else ors[0]
 
-        # ── 2. Fetch Pharmacy, Investigation & Discharge Bills ────────────────────
-        pharm_match = _ip_match(["inpatient_number", "ipNumber", "ip_number", "ip_no"])
-        pharm_query = {
-            "$and": [
-                pharm_match,
-                {"billing_mode": {"$nin": ["ESTIMATE", "Estimate", "estimate"]}},
-                {"billing_status": {"$nin": ["Estimate", "Estimated", "estimate", "estimated"]}},
-                {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
-            ]
-        }
-        pharm_docs = list(db["hospital_pharmacybilling"].find(pharm_query).sort([("bill_date", -1), ("created_date", -1)]))
-
-        invest_match = _ip_match(["ipNumber", "inpatient_number", "ip_number", "ip_no"])
-        invest_docs = list(db["hospital_investbilling"].find(invest_match).sort([("investBillDate", -1), ("created_date", -1)]))
-
-        disch_match = _ip_match(["ip_number", "ipNumber", "inpatient_number", "ip_no"])
-        disch_query = {
-            "$and": [
-                disch_match,
-                {"status": {"$nin": ["Estimate", "estimate", "ESTIMATE"]}},
-                {
-                    "$or": [
-                        {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
-                        {"bill_number": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
-                        {"insurance_bill_number": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
-                    ]
-                },
-            ]
-        }
-        disch_docs = list(db["hospital_dischargebilling"].find(disch_query).sort([("bill_date", -1), ("created_date", -1)]))
-
-        if not admission_doc and not pharm_docs and not invest_docs and not disch_docs:
-            return Response(
-                {"success": False, "error": f"No admission or bills found for IP Number '{ip_input}'."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        # ── 3. Resolve Patient Info & Masters ──────────────────────────────────
-        uhid = str((admission_doc or {}).get("uhid") or "").strip()
-        if not uhid:
-            for d in pharm_docs + invest_docs + disch_docs:
-                if d.get("uhid"):
-                    uhid = str(d.get("uhid")).strip()
-                    break
-
+        admission_doc = None
         patient_doc = None
-        if uhid:
-            patient_doc, canonical_uhid = resolve_canonical_patient(db, uhid)
+        canonical_ip = ""
+        canonical_uhid = ""
+        ip_variants = []
+        op_billing_docs = []
+        pharm_docs = []
+        invest_docs = []
+        disch_docs = []
+
+        if search_mode == "ip":
+            # ── 1. Resolve Admission by IP Number ──────────────────────────────
+            input_variants = _build_ip_variants(ip_input)
+            adm_or = []
+            for v in input_variants:
+                rx = {"$regex": f"^{re.escape(v)}$", "$options": "i"}
+                adm_or.extend([
+                    {"ipNumber": rx},
+                    {"ip_number": rx},
+                    {"mr_number": rx},
+                    {"legacy_ip": rx},
+                ])
+            if ip_input.isdigit():
+                n_int = int(ip_input)
+                for width in (5, 6):
+                    padded = str(n_int).zfill(width)
+                    adm_or.append({"ipNumber": {"$regex": f"/{re.escape(padded)}$", "$options": "i"}})
+
+            if scope_filter:
+                admission_doc = db["hospital_admission"].find_one(
+                    {**scope_filter, "$or": adm_or, "is_cancelled": {"$ne": True}},
+                    sort=[("admissionDateTime", -1)],
+                )
+                if not admission_doc:
+                    admission_doc = db["hospital_admission"].find_one(
+                        {**scope_filter, "$or": adm_or},
+                        sort=[("admissionDateTime", -1)],
+                    )
+            if not admission_doc:
+                admission_doc = db["hospital_admission"].find_one(
+                    {"$or": adm_or, "is_cancelled": {"$ne": True}},
+                    sort=[("admissionDateTime", -1)],
+                )
+            if not admission_doc:
+                admission_doc = db["hospital_admission"].find_one(
+                    {"$or": adm_or},
+                    sort=[("admissionDateTime", -1)],
+                )
+
+            canonical_ip = str(admission_doc.get("ipNumber") or "").strip() if admission_doc else ip_input
+            ip_variants = _build_ip_variants(canonical_ip)
+            for v in input_variants:
+                if v not in ip_variants:
+                    ip_variants.append(v)
+
+            def _ip_match(fields):
+                return _field_variants_match(fields, ip_variants)
+
+            # ── 2. Fetch Pharmacy, Investigation & Discharge Bills ────────────────
+            pharm_match = _ip_match(["inpatient_number", "ipNumber", "ip_number", "ip_no"])
+            pharm_query = {
+                "$and": [
+                    pharm_match,
+                    {"billing_mode": {"$nin": ["ESTIMATE", "Estimate", "estimate"]}},
+                    {"billing_status": {"$nin": ["Estimate", "Estimated", "estimate", "estimated"]}},
+                    {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                ]
+            }
+            pharm_docs = list(db["hospital_pharmacybilling"].find(pharm_query).sort([("bill_date", -1), ("created_date", -1)]))
+
+            invest_match = _ip_match(["ipNumber", "inpatient_number", "ip_number", "ip_no"])
+            invest_docs = list(db["hospital_investbilling"].find(invest_match).sort([("investBillDate", -1), ("created_date", -1)]))
+
+            disch_match = _ip_match(["ip_number", "ipNumber", "inpatient_number", "ip_no"])
+            disch_query = {
+                "$and": [
+                    disch_match,
+                    {"status": {"$nin": ["Estimate", "estimate", "ESTIMATE"]}},
+                    {
+                        "$or": [
+                            {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                            {"bill_number": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                            {"insurance_bill_number": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                        ]
+                    },
+                ]
+            }
+            disch_docs = list(db["hospital_dischargebilling"].find(disch_query).sort([("bill_date", -1), ("created_date", -1)]))
+
+            if not admission_doc and not pharm_docs and not invest_docs and not disch_docs:
+                return Response(
+                    {"success": False, "error": f"No admission or bills found for IP Number '{ip_input}'."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            # ── 3. Resolve Patient Info & Masters ──────────────────────────────────
+            uhid = str((admission_doc or {}).get("uhid") or "").strip()
+            if not uhid:
+                for d in pharm_docs + invest_docs + disch_docs:
+                    if d.get("uhid"):
+                        uhid = str(d.get("uhid")).strip()
+                        break
+
+            if uhid:
+                patient_doc, resolved_u = resolve_canonical_patient(db, uhid)
+                if resolved_u:
+                    uhid = resolved_u
+            canonical_uhid = uhid
+        else:
+            # ── 1B. Resolve Patient by OP / UHID Number ────────────────────────
+            input_variants = _build_ip_variants(op_input)
+            pt_or = [{"uhid": {"$regex": f"^{re.escape(v)}$", "$options": "i"}} for v in input_variants]
+            if op_input.isdigit():
+                n_int = int(op_input)
+                for width in (5, 6):
+                    padded = str(n_int).zfill(width)
+                    pt_or.append({"uhid": {"$regex": f"/{re.escape(padded)}$", "$options": "i"}})
+
+            if scope_filter:
+                patient_doc = db["hospital_patient"].find_one({**scope_filter, "$or": pt_or})
+            if not patient_doc:
+                patient_doc = db["hospital_patient"].find_one({"$or": pt_or})
+
+            canonical_uhid = str((patient_doc or {}).get("uhid") or "").strip() or op_input
             if canonical_uhid:
-                uhid = canonical_uhid
+                resolved_doc, resolved_u = resolve_canonical_patient(db, canonical_uhid)
+                if resolved_doc:
+                    patient_doc = resolved_doc
+                if resolved_u:
+                    canonical_uhid = resolved_u
+            uhid = canonical_uhid
+
+            uhid_variants = _build_ip_variants(canonical_uhid)
+            for v in input_variants:
+                if v not in uhid_variants:
+                    uhid_variants.append(v)
+
+            uhid_match = _field_variants_match(["uhid"], uhid_variants)
+            empty_ip_vals = [None, "", "—", "None", "null"]
+            no_ip_clause = {
+                "$and": [
+                    {"$or": [{"inpatient_number": {"$in": empty_ip_vals}}, {"inpatient_number": {"$exists": False}}]},
+                    {"$or": [{"ipNumber": {"$in": empty_ip_vals}}, {"ipNumber": {"$exists": False}}]},
+                    {"$or": [{"ip_number": {"$in": empty_ip_vals}}, {"ip_number": {"$exists": False}}]},
+                    {"$or": [{"ip_no": {"$in": empty_ip_vals}}, {"ip_no": {"$exists": False}}]},
+                ]
+            }
+
+            # ── 2B. Fetch OP Consultation, OP Pharmacy & OP Investigation Bills ────
+            op_billing_docs = list(db["hospital_billing"].find(uhid_match).sort([("billed_date", -1), ("created_date", -1)]))
+
+            op_pharm_query = {
+                "$and": [
+                    uhid_match,
+                    no_ip_clause,
+                    {"billing_mode": {"$nin": ["ESTIMATE", "Estimate", "estimate", "WARD REQUEST", "OT REQUEST", "DISCHARGE MEDICINE", "IP CREDIT"]}},
+                    {"billing_status": {"$nin": ["Estimate", "Estimated", "estimate", "estimated"]}},
+                    {"bill_no": {"$exists": True, "$ne": None, "$nin": ["", "—", "None", "null"]}},
+                ]
+            }
+            pharm_docs = list(db["hospital_pharmacybilling"].find(op_pharm_query).sort([("bill_date", -1), ("created_date", -1)]))
+
+            op_invest_query = {"$and": [uhid_match, no_ip_clause]}
+            invest_docs = list(db["hospital_investbilling"].find(op_invest_query).sort([("investBillDate", -1), ("created_date", -1)]))
+
+            if not patient_doc and not op_billing_docs and not pharm_docs and not invest_docs:
+                return Response(
+                    {"success": False, "error": f"No patient or OP bills found for UHID / OP Number '{op_input}'."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if not patient_doc:
+                for d in op_billing_docs + pharm_docs + invest_docs:
+                    if d.get("uhid"):
+                        uhid = str(d.get("uhid")).strip()
+                        canonical_uhid = uhid
+                        break
 
         # Doctor / Employee Profile Map
         emp_ids = set()
@@ -368,6 +523,10 @@ def consolidated_bill_analysis_view(request):
                     for k in ("created_by", "cashier_id", "cancelled_by"):
                         if ap.get(k):
                             emp_ids.add(str(ap[k]).strip())
+        for d in op_billing_docs:
+            for k in ("doctor_id", "doctorId", "doctor", "created_by", "lastmodified_by"):
+                if d.get(k) and str(d[k]).strip().upper() != "SELF":
+                    emp_ids.add(str(d[k]).strip())
         for d in pharm_docs:
             for k in ("doctor_id", "created_by", "pharmacist_id", "cashier_id"):
                 if d.get(k):
@@ -458,7 +617,7 @@ def consolidated_bill_analysis_view(request):
                 filter(None, [patient_doc.get("salutation"), patient_doc.get("firstName"), patient_doc.get("lastName")])
             ).strip()
         if not p_name:
-            for d in pharm_docs + invest_docs:
+            for d in op_billing_docs + pharm_docs + invest_docs:
                 nm = str(d.get("patient_name") or d.get("patientname") or f"{d.get('firstName', '')} {d.get('lastName', '')}").strip()
                 if nm:
                     p_name = nm
@@ -475,8 +634,13 @@ def consolidated_bill_analysis_view(request):
         if not disch_date_disp and disch_bill_doc:
             disch_date_disp, _ = _fmt_ist_dt(disch_bill_doc.get("discharge_date") or disch_bill_doc.get("bill_date"))
 
+        primary_doc_id = (admission_doc or {}).get("admittingDoctor") or (admission_doc or {}).get("consultingDoctor") or ""
+        if not primary_doc_id and op_billing_docs:
+            primary_doc_id = op_billing_docs[0].get("doctor_id") or op_billing_docs[0].get("doctorId") or op_billing_docs[0].get("doctor") or ""
+
         patient_info = {
-            "ip_number": canonical_ip,
+            "search_mode": search_mode,
+            "ip_number": canonical_ip or "—",
             "uhid": uhid or "—",
             "patient_name": p_name or "—",
             "age": (admission_doc or {}).get("age") or (patient_doc or {}).get("age") or "",
@@ -485,7 +649,7 @@ def consolidated_bill_analysis_view(request):
             "mobile": (patient_doc or {}).get("mobilePhone") or "",
             "room_no": room_no or "—",
             "bed_no": bed_no or "—",
-            "doctor": _resolve_emp((admission_doc or {}).get("admittingDoctor") or (admission_doc or {}).get("consultingDoctor") or ""),
+            "doctor": _resolve_emp(primary_doc_id) or (op_billing_docs[0].get("doctorName") if op_billing_docs else "") or "",
             "customer_type": cust_type,
             "insurance_company": company_name,
             "admission_date": adm_date_disp or "—",
@@ -497,13 +661,17 @@ def consolidated_bill_analysis_view(request):
             "discharge_bill_no": str((disch_bill_doc or {}).get("bill_no") or (disch_bill_doc or {}).get("bill_number") or "").strip(),
         }
 
-        # ── 4. Process Advance Payments ────────────────────────────────────────
-        adv_payments_raw = _parse_json_field((admission_doc or {}).get("advance_payments"))
+        # ── 4. Process Advance Payments (IP Mode Only) ─────────────────────────
+        adv_payments_raw = _parse_json_field((admission_doc or {}).get("advance_payments")) if search_mode == "ip" else []
         if not isinstance(adv_payments_raw, list):
             adv_payments_raw = []
 
         # Cross-check hospital_ipadvance_refund & hospital_cashcountercollection
-        ip_adv_refund_docs = list(db["hospital_ipadvance_refund"].find(_ip_match(["ip_number", "ipNumber"])))
+        ip_adv_refund_docs = (
+            list(db["hospital_ipadvance_refund"].find(_ip_match(["ip_number", "ipNumber"])))
+            if search_mode == "ip"
+            else []
+        )
         refund_by_orig_bill = {}
         for rf in ip_adv_refund_docs:
             orig_b = str(rf.get("bill_no") or rf.get("advance_bill_no") or "").strip().replace("/", "")
@@ -666,6 +834,166 @@ def consolidated_bill_analysis_view(request):
                 "payment_details": pd,
             })
 
+        # ── 4B. Process OP Consultation / Registration Bills (OP Mode) ──────────
+        op_consultation_bills = []
+        if op_billing_docs:
+            op_bill_nos = []
+            for ob in op_billing_docs:
+                bn = str(ob.get("bill_number") or ob.get("bill_no") or "").strip()
+                if bn:
+                    op_bill_nos.extend([bn, bn.replace("/", "")])
+            op_refund_map = {}
+            if op_bill_nos:
+                for rf in db["hospital_refund"].find({"bill_no": {"$in": op_bill_nos}}):
+                    if str(rf.get("status") or "").strip().lower() in ("cancelled", "rejected"):
+                        continue
+                    orig_b = str(rf.get("bill_no") or "").strip().replace("/", "")
+                    if orig_b:
+                        op_refund_map.setdefault(orig_b, []).append(rf)
+
+            for idx, ob in enumerate(op_billing_docs):
+                raw_bno = str(ob.get("bill_number") or ob.get("bill_no") or f"OPB-{idx + 1}").strip()
+                clean_bno = raw_bno.replace("/", "")
+                pd = ob.get("payment_details") if isinstance(ob.get("payment_details"), dict) else {}
+                pm_raw = str(ob.get("payment_method") or ob.get("paymentMethod") or ob.get("payment_mode") or "Cash").strip()
+                pd_method = str(pd.get("method") or "").strip().lower()
+                is_credit = (
+                    any(k in pm_raw.lower() for k in ("credit", "insurance", "tpa", "scheme", "cghs", "echs", "esic"))
+                    or any(k in pd_method for k in ("credit", "insurance", "tpa", "scheme", "cghs", "echs", "esic"))
+                )
+                bill_category = "Credit" if is_credit else "Cash"
+
+                raw_hist = ob.get("edit_history") if isinstance(ob.get("edit_history"), list) else []
+                has_cancel_hist = any(isinstance(h, dict) and h.get("is_cancelled") for h in raw_hist)
+                p_stat_raw = str(ob.get("payment_status") or ob.get("paymentStatus") or "Paid").strip()
+                p_stat_l = p_stat_raw.lower()
+                is_cancelled = (ob.get("is_active") is False) or (p_stat_l in ("cancelled", "deleted")) or has_cancel_hist
+
+                reg_fee = _to_float(ob.get("registration_fee"))
+                tot_fees = _to_float(ob.get("total_fees") or ob.get("totalAmount") or ob.get("total_amount"))
+                cons_fee = _to_float(ob.get("consulting_fee"))
+                if cons_fee == 0.0 and tot_fees > reg_fee:
+                    cons_fee = max(0.0, round(tot_fees - reg_fee, 2))
+                if tot_fees == 0.0:
+                    tot_fees = round(reg_fee + cons_fee, 2)
+
+                raw_did = ob.get("doctor_id") or ob.get("doctorId") or ob.get("doctor") or ""
+                doc_name = _resolve_emp(raw_did) or str(ob.get("doctorName") or "").strip()
+
+                op_refs = op_refund_map.get(clean_bno, [])
+                ref_list = []
+                total_ref = 0.0
+                for rf in op_refs:
+                    ra = abs(_to_float(rf.get("refund_amount") or rf.get("amount")))
+                    rdate, _ = _fmt_ist_dt(rf.get("refund_date") or rf.get("created_date"))
+                    total_ref += ra
+                    ref_list.append({
+                        "refund_bill_no": str(rf.get("refund_bill_no") or "—").strip(),
+                        "type": "OP Bill Refund",
+                        "refund_date": rdate or "—",
+                        "refund_amount": round(ra, 2),
+                        "payment_mode": "Cash",
+                        "status": str(rf.get("status") or "Approved"),
+                        "remarks": str(rf.get("remarks") or "").strip(),
+                    })
+
+                if is_cancelled:
+                    derived_status = "Cancelled"
+                    effective_amt = 0.0
+                elif total_ref >= tot_fees - 0.01 and tot_fees > 0:
+                    derived_status = "Refunded"
+                    effective_amt = 0.0
+                elif total_ref > 0:
+                    derived_status = "Partially Refunded"
+                    effective_amt = max(0.0, round(tot_fees - total_ref, 2))
+                elif p_stat_l in ("paid", "settled", "completed", "billing"):
+                    derived_status = "Paid"
+                    effective_amt = tot_fees
+                elif is_credit:
+                    derived_status = "Credit Pending"
+                    effective_amt = tot_fees
+                elif p_stat_l in ("pending", "cash pending", "unpaid"):
+                    derived_status = "Cash Pending"
+                    effective_amt = tot_fees
+                else:
+                    derived_status = "Paid"
+                    effective_amt = tot_fees
+
+                items_clean = []
+                if reg_fee > 0:
+                    items_clean.append({
+                        "name": "Registration Fee",
+                        "qty": 1,
+                        "rate": round(reg_fee, 2),
+                        "discount": 0.0,
+                        "amount": round(reg_fee, 2),
+                        "status": "Cancelled" if is_cancelled else derived_status,
+                    })
+                if cons_fee > 0:
+                    cons_label = f"Consultation Fee (Dr. {doc_name})" if doc_name else "Consultation Fee"
+                    items_clean.append({
+                        "name": cons_label,
+                        "qty": 1,
+                        "rate": round(cons_fee, 2),
+                        "discount": 0.0,
+                        "amount": round(cons_fee, 2),
+                        "status": "Cancelled" if is_cancelled else derived_status,
+                    })
+                if not items_clean:
+                    items_clean.append({
+                        "name": "OP Consultation / Registration",
+                        "qty": 1,
+                        "rate": round(tot_fees, 2),
+                        "discount": 0.0,
+                        "amount": round(tot_fees, 2),
+                        "status": "Cancelled" if is_cancelled else derived_status,
+                    })
+
+                cash_v, card_v, credit_v = _split_payment_amounts(
+                    effective_amt if not is_cancelled else 0.0,
+                    pm_raw,
+                    pd,
+                    is_credit=is_credit,
+                )
+                dt_disp, dt_sort, dt_dstr, dt_tstr, dt_dkey = _fmt_ist_parts(
+                    ob.get("billed_date") or ob.get("paid_date") or ob.get("created_date")
+                )
+                bt_id = str(ob.get("bill_type") or "").strip()
+                bt_name = bt_id_map.get(bt_id) or "OP Consultation"
+
+                op_consultation_bills.append({
+                    "id": f"OPC_{ob.get('_id') or idx}_{clean_bno}",
+                    "module": "OP Consultation",
+                    "bill_no": clean_bno,
+                    "date_time": dt_disp or "—",
+                    "bill_date_str": dt_dstr or "Undated",
+                    "bill_time_str": dt_tstr or "",
+                    "bill_date_key": dt_dkey or "0000-00-00",
+                    "_sort": dt_sort or "",
+                    "bill_type": bt_name,
+                    "billing_mode": "OP CONSULTATION",
+                    "bill_category": bill_category,
+                    "payment_mode": _format_payment_label(pm_raw, pd, fallback=pm_raw or "Cash"),
+                    "bill_status": derived_status,
+                    "is_cancelled": is_cancelled,
+                    "gross_amount": round(tot_fees, 2),
+                    "discount_amount": 0.0,
+                    "net_amount": round(tot_fees, 2),
+                    "return_refund_amount": round(total_ref, 2),
+                    "effective_amount": round(effective_amt, 2),
+                    "cash_amount": cash_v,
+                    "card_upi_amount": card_v,
+                    "credit_amount": credit_v,
+                    "outlet_code": str(ob.get("outlet_code") or "—"),
+                    "shift_no": str(ob.get("shiftno") or "—"),
+                    "created_by": _resolve_emp(ob.get("created_by") or ""),
+                    "doctor": doc_name,
+                    "remarks": "",
+                    "items": items_clean,
+                    "refunds_returns": ref_list,
+                    "payment_details": pd,
+                })
+
         # ── 5. Process Pharmacy Billing (Cash + Credit) ────────────────────────
         pharm_bill_nos = [str(b.get("bill_no")).strip() for b in pharm_docs if b.get("bill_no")]
         sales_returns_map = {}
@@ -709,10 +1037,12 @@ def consolidated_bill_analysis_view(request):
             p_mode_raw = str(pb.get("payment_mode") or "").strip()
             b_mode_raw = str(pb.get("billing_mode") or "DIRECT").strip()
             pd = pb.get("payment_details") if isinstance(pb.get("payment_details"), dict) else {}
+            pd_method = str(pd.get("method") or "").strip().lower()
 
             is_credit = (
-                "credit" in p_mode_raw.lower()
-                or b_mode_raw.upper() in ("WARD REQUEST", "IP CREDIT", "CREDIT")
+                any(k in p_mode_raw.lower() for k in ("credit", "insurance", "tpa", "scheme", "cghs", "echs", "esic"))
+                or any(k in pd_method for k in ("credit", "insurance", "tpa", "scheme", "cghs", "echs", "esic"))
+                or b_mode_raw.upper() in ("WARD REQUEST", "IP CREDIT", "CREDIT", "OT REQUEST", "DISCHARGE MEDICINE")
             )
             bill_category = "Credit" if is_credit else "Cash"
 
@@ -938,7 +1268,11 @@ def consolidated_bill_analysis_view(request):
 
             pm_raw = str(inv.get("paymentMethod") or inv.get("payment_mode") or "Cash").strip()
             pd = inv.get("payment_details") if isinstance(inv.get("payment_details"), dict) else {}
-            is_credit = any(k in pm_raw.lower() for k in ("credit", "insurance", "tpa", "scheme"))
+            pd_method = str(pd.get("method") or "").strip().lower()
+            is_credit = (
+                any(k in pm_raw.lower() for k in ("credit", "insurance", "tpa", "scheme", "cghs", "echs", "esic"))
+                or any(k in pd_method for k in ("credit", "insurance", "tpa", "scheme", "cghs", "echs", "esic"))
+            )
             bill_category = "Credit" if is_credit else "Cash"
 
             raw_items = _parse_json_field(inv.get("item"))
@@ -1136,6 +1470,23 @@ def consolidated_bill_analysis_view(request):
                     "status": "Cancelled" if is_cancelled else st_raw,
                 })
 
+            pkg_amt = _to_float(dis.get("package_amount"))
+            imp_amt = _to_float(dis.get("implant_amount"))
+            if (
+                pkg_amt <= 0
+                and imp_amt > 0
+                and not any("IMPLANT" in str(it.get("name") or "").upper() for it in items_clean)
+            ):
+                items_clean.append({
+                    "name": "IMPLANT CHARGES",
+                    "qty": 1.0,
+                    "rate": round(imp_amt, 2),
+                    "discount": 0.0,
+                    "amount": round(imp_amt, 2),
+                    "status": "Cancelled" if is_cancelled else st_raw,
+                })
+                items_sum += imp_amt
+
             gross = _to_float(dis.get("total_amount"))
             if gross == 0.0 and items_sum > 0:
                 gross = round(items_sum, 2)
@@ -1210,8 +1561,33 @@ def consolidated_bill_analysis_view(request):
                 "payment_details": pd,
             })
 
-        # ── 8. Combine ─────────────────────────────────────────────────────────
-        all_bills = advance_bills + pharmacy_bills + investigation_bills + discharge_bills
+        # ── 8. Apply OP Cash-Only & Date Range Filters and Combine ─────────────
+        def _keep_bill(row):
+            if cash_only:
+                if row.get("bill_category") != "Cash":
+                    return False
+                if (
+                    _to_float(row.get("credit_amount")) > 0.01
+                    and _to_float(row.get("cash_amount")) <= 0.01
+                    and _to_float(row.get("card_upi_amount")) <= 0.01
+                ):
+                    return False
+            dkey = str(row.get("bill_date_key") or "").strip()
+            if from_date:
+                if not dkey or dkey == "0000-00-00" or dkey < from_date:
+                    return False
+            if to_date:
+                if not dkey or dkey == "0000-00-00" or dkey > to_date:
+                    return False
+            return True
+
+        advance_bills = [r for r in advance_bills if _keep_bill(r)]
+        op_consultation_bills = [r for r in op_consultation_bills if _keep_bill(r)]
+        pharmacy_bills = [r for r in pharmacy_bills if _keep_bill(r)]
+        investigation_bills = [r for r in investigation_bills if _keep_bill(r)]
+        discharge_bills = [r for r in discharge_bills if _keep_bill(r)]
+
+        all_bills = advance_bills + op_consultation_bills + pharmacy_bills + investigation_bills + discharge_bills
         all_bills.sort(key=lambda x: (x.get("_sort") or "", x.get("bill_no") or ""), reverse=True)
         for row in all_bills:
             row.pop("_sort", None)
@@ -1219,9 +1595,15 @@ def consolidated_bill_analysis_view(request):
         return Response(
             {
                 "success": True,
+                "search_mode": search_mode,
                 "ip_number": canonical_ip,
+                "uhid": canonical_uhid,
+                "from_date": from_date,
+                "to_date": to_date,
+                "cash_only": cash_only,
                 "patient": patient_info,
                 "advances": advance_bills,
+                "op_consultation_bills": op_consultation_bills,
                 "pharmacy_bills": pharmacy_bills,
                 "investigation_bills": investigation_bills,
                 "discharge_bills": discharge_bills,
