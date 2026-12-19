@@ -1394,6 +1394,7 @@ def room_enquiry_view(request):
                 except Exception:
                     active_shift = active_shifts[-1]
 
+            _STATUS_RANK = {"Available": 0, "Not Cleaned": 1, "Occupied": 2}
             # ── Process roomShiftingDetails entries ───────────────────
             for shift in shifts:
                 raw_room = str(shift.get("newRoomNo", "") or shift.get("roomNo", "")).strip()
@@ -1423,7 +1424,7 @@ def room_enquiry_view(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None or status == "Occupied" or existing.get("status") != "Occupied":
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {
                             "status":        status,
                             "patient":       patient_data,
@@ -1462,7 +1463,7 @@ def room_enquiry_view(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None or (existing.get("status") != "Occupied" and status == "Occupied"):
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {
                             "status":        status,
                             "patient":       patient_data,
