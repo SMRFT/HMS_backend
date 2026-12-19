@@ -158,12 +158,6 @@ def ip_op_stock_movement_api(request):
         }, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    finally:
-        if client:
-            try:
-                client.close()
-            except Exception:
-                pass
 
 
 @api_view(["GET", "POST"])
@@ -203,35 +197,38 @@ def sales_return_report_api(request):
 
         # ── 1. Pharmacy Sales Returns Query ──────────────────────────────────
         q_pharm = {}
+        and_clauses = []
         if f_date and t_date:
             f_utc = f_date - timedelta(hours=5, minutes=30)
             t_utc = t_date - timedelta(hours=5, minutes=30)
             f_str = f_date.strftime("%Y-%m-%d")
             t_str = t_date.strftime("%Y-%m-%d")
-            q_pharm["$or"] = [
+            and_clauses.append({"$or": [
                 {"return_bill_date": {"$gte": f_utc, "$lte": t_utc}},
                 {"created_date": {"$gte": f_utc, "$lte": t_utc}},
                 {"return_date": {"$gte": f_utc, "$lte": t_utc}},
                 {"created_date": {"$gte": f_str, "$lte": t_str + " 23:59:59"}},
                 {"return_bill_date": {"$gte": f_str, "$lte": t_str + " 23:59:59"}}
-            ]
+            ]})
         if outlet_code and outlet_code.lower() != "all":
             q_pharm["outlet_code"] = outlet_code
 
         # Status filter
         status_filter = data.get("status")
         if status_filter and status_filter.lower() == "paid":
-            q_pharm["$or"] = q_pharm.get("$or", []) + [
+            and_clauses.append({"$or": [
                 {"status": {"$regex": "^paid$", "$options": "i"}},
                 {"status": None},
                 {"status": {"$exists": False}},
                 {"status": ""},
                 {"status": "Completed"}
-            ]
+            ]})
         elif status_filter and status_filter.lower() == "pending":
             q_pharm["status"] = {"$regex": "^pending$", "$options": "i"}
         else:
             q_pharm["status"] = {"$ne": "Cancelled"}
+        if and_clauses:
+            q_pharm["$and"] = and_clauses
 
         returns_list = []
         if bill_type_filter in ["all", "pharmacy", "pharmacy return", "pharmacy returns"]:
@@ -386,6 +383,17 @@ def sales_return_report_api(request):
 
         # Process Investigation Refunds (hospital_investrefund linked to hospital_investbilling)
         for ir in invest_refunds_list:
+            orig_bno = str(ir.get("investBillNo") or "").strip()
+            inv_b = invest_bill_map.get(orig_bno, {})
+
+            bt_no = ir.get("billTypeNo") or inv_b.get("billTypeNo") or "INVEST"
+            bt_name = billtype_map.get(str(bt_no).strip()) or billtype_map.get(str(ir.get("bill_type") or "").strip()) or bt_no
+
+            # If user filtered by specific bill type (e.g. USG01 or LAB01), apply match BEFORE accumulating summary totals
+            if bill_type_filter not in ["all", "investigation", "investigation refund", "investigation refunds"]:
+                if bill_type_filter not in [bt_no.lower(), bt_name.lower()]:
+                    continue
+
             ret_amt = clean_num(ir.get("refund_finalPrice") or ir.get("refund_amount") or ir.get("amount") or 0.0)
             tot_amount += ret_amt
             tot_invest += ret_amt
@@ -407,17 +415,6 @@ def sales_return_report_api(request):
                 dt_str = ist_dt.strftime("%d/%m/%Y %I:%M %p")
             else:
                 dt_str = str(dt_val or "")[:19]
-
-            orig_bno = str(ir.get("investBillNo") or "").strip()
-            inv_b = invest_bill_map.get(orig_bno, {})
-
-            bt_no = ir.get("billTypeNo") or inv_b.get("billTypeNo") or "INVEST"
-            bt_name = billtype_map.get(str(bt_no).strip()) or billtype_map.get(str(ir.get("bill_type") or "").strip()) or bt_no
-
-            # If user filtered by specific bill type (e.g. USG01 or LAB01), apply match
-            if bill_type_filter not in ["all", "investigation", "investigation refund", "investigation refunds"]:
-                if bill_type_filter not in [bt_no.lower(), bt_name.lower()]:
-                    continue
 
             ir_items = ir.get("item") or ir.get("items") or []
             if not isinstance(ir_items, list):
@@ -493,9 +490,3 @@ def sales_return_report_api(request):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    finally:
-        if client:
-            try:
-                client.close()
-            except Exception:
-                pass

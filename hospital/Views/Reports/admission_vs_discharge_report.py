@@ -25,8 +25,11 @@ def _parse_dt(dt_val):
 
 
 def _ip_sort_key(ip_str):
-    nums = re.findall(r'\d+', str(ip_str or ''))
-    return [int(n) for n in nums] if nums else [str(ip_str or '')]
+    s = str(ip_str or '')
+    nums = re.findall(r'\d+', s)
+    if nums:
+        return (0, tuple(int(n) for n in nums), s)
+    return (1, (), s)
 
 
 def build_admission_vs_discharge_report(start_date_str='', end_date_str='', search_query='', status_filter='all', company_filter='all', sort_order='asc'):
@@ -48,8 +51,8 @@ def build_admission_vs_discharge_report(start_date_str='', end_date_str='', sear
             except Exception:
                 dt_end = None
 
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        hms_db = client['HMS']
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, hms_db, _ = _get_pooled_db()
 
         # 1. Fetch non-cancelled admissions
         adm_query = {
@@ -159,8 +162,17 @@ def build_admission_vs_discharge_report(start_date_str='', end_date_str='', sear
 
             # Advance
             adv_list = adm.get('advance_payments') or []
+            def _to_num(v):
+                if v is None or v == '':
+                    return 0.0
+                if hasattr(v, 'to_decimal'):
+                    return float(v.to_decimal())
+                try:
+                    return float(str(v).replace(',', '').strip())
+                except Exception:
+                    return 0.0
             total_advance = sum(
-                float(a.get('advance_amount') or a.get('ip_advance') or 0)
+                _to_num(a.get('advance_amount') or a.get('ip_advance'))
                 for a in adv_list if a.get('is_advanceActive', True)
             )
 
@@ -198,7 +210,7 @@ def build_admission_vs_discharge_report(start_date_str='', end_date_str='', sear
             })
 
         # Sort strictly by IPNUMBER as requested
-        records.sort(key=_ip_sort_key, reverse=(sort_order == 'desc'))
+        records.sort(key=lambda r: _ip_sort_key(r['ip_number']), reverse=(sort_order == 'desc'))
 
         # Assign 1-based sequential Sl-No
         for idx, rec in enumerate(records, 1):
@@ -235,9 +247,6 @@ def build_admission_vs_discharge_report(start_date_str='', end_date_str='', sear
         import traceback
         traceback.print_exc()
         return {'success': False, 'error': str(e)}
-    finally:
-        if client:
-            client.close()
 
 
 from hospital.Views.MasterAccountsReport.admission_vs_discharge_api import admission_vs_discharge_api

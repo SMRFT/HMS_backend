@@ -57,8 +57,8 @@ def sales_return_report_view(request):
         outlet_code = request.GET.get('outlet_code') or request.GET.get('outlet')
         filter_outlet = bool(outlet_code and outlet_code.lower() != 'all')
 
-        mongo_client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        hms_db = mongo_client['HMS']
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        mongo_client, hms_db, _ = _get_pooled_db()
 
         # ---------------------------------------------------------------------
         # 1. Pharmacy Sales Return
@@ -207,7 +207,6 @@ def sales_return_report_view(request):
                     employee_ids.add(str(adm.get('consultingDoctor')).strip())
 
         employee_map = get_employee_mapping(mongo_client, employee_ids)
-        mongo_client.close()
 
         # ---------------------------------------------------------------------
         # Build Normalized Records

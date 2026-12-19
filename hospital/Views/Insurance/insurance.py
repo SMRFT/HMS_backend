@@ -64,6 +64,20 @@ def build_date_range_filter(field_name, from_date_str, to_date_str):
         return {'$or': conditions}
     return None
 
+def clean_mongo_val(v):
+    if isinstance(v, ObjectId):
+        return str(v)
+    elif isinstance(v, Decimal128):
+        return float(str(v))
+    elif isinstance(v, (datetime.datetime, datetime.date)):
+        return v.isoformat()
+    elif isinstance(v, dict):
+        return clean_mongo_doc(v)
+    elif isinstance(v, list):
+        return [clean_mongo_val(x) for x in v]
+    return v
+
+
 def clean_mongo_doc(d):
     """
     Recursively clean and format MongoDB document types (ObjectId, Decimal128, Datetime)
@@ -71,21 +85,9 @@ def clean_mongo_doc(d):
     """
     if not d:
         return None
-    res = {}
-    for k, v in d.items():
-        if isinstance(v, ObjectId):
-            res[k] = str(v)
-        elif isinstance(v, Decimal128):
-            res[k] = float(str(v))
-        elif isinstance(v, (datetime.datetime, datetime.date)):
-            res[k] = v.isoformat()
-        elif isinstance(v, dict):
-            res[k] = clean_mongo_doc(v)
-        elif isinstance(v, list):
-            res[k] = [clean_mongo_doc(x) if isinstance(x, dict) else (str(x) if isinstance(x, ObjectId) else x) for x in v]
-        else:
-            res[k] = v
-    return res
+    if not isinstance(d, dict):
+        return d
+    return {k: clean_mongo_val(v) for k, v in d.items()}
 
 
 @api_view(['GET'])
