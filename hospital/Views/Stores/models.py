@@ -317,6 +317,7 @@ class StoresPurchaseOrder(AuditModel):
     subtotal = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     tax_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     discount_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
+    round_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     total_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)
     advance_percent = models.DecimalField(max_digits=7, decimal_places=2, default=0)
     advance_amount = models.DecimalField(max_digits=20, decimal_places=2, default=0)

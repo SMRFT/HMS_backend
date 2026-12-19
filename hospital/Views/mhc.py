@@ -48,6 +48,119 @@ def _parse_slot_datetime(raw_val):
         return None
 
 
+def _parse_visiting_entry_dt(entry):
+    if not isinstance(entry, dict):
+        return datetime.min
+    added = str(entry.get('added_date') or '').strip()
+    if added:
+        for fmt in ('%Y-%m-%d %I:%M %p', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(added if fmt == '%Y-%m-%d %I:%M %p' else added[:19], fmt)
+            except ValueError:
+                pass
+    d_str = str(entry.get('date') or '').strip()
+    if d_str:
+        try:
+            return datetime.strptime(d_str[:10], '%Y-%m-%d')
+        except ValueError:
+            pass
+    return datetime.min
+
+
+def _derive_visiting_status(doc):
+    if not isinstance(doc, dict):
+        return ''
+    v_list = doc.get('visiting_details') or []
+    a_list = doc.get('admitted_details') or []
+    latest_v = v_list[-1] if isinstance(v_list, list) and v_list else None
+    latest_a = a_list[-1] if isinstance(a_list, list) and a_list else None
+
+    if latest_v and latest_a:
+        if _parse_visiting_entry_dt(latest_a) >= _parse_visiting_entry_dt(latest_v):
+            return latest_a.get('visiting_status') or 'Admitted'
+        return latest_v.get('visiting_status') or 'Visited'
+    if latest_a:
+        return latest_a.get('visiting_status') or 'Admitted'
+    if latest_v:
+        return latest_v.get('visiting_status') or 'Visited'
+    return doc.get('visiting_status', '')
+
+
+def _derive_communication_details(doc):
+    if not isinstance(doc, dict):
+        return '', '', '', ''
+    c_list = doc.get('communication_details') or []
+    if isinstance(c_list, list) and c_list:
+        latest = c_list[-1] if isinstance(c_list[-1], dict) else {}
+        c_status = latest.get('communication_status', '')
+        c_by = latest.get('added_by', '')
+        c_by_name = latest.get('added_by_name') or c_by
+        c_date = latest.get('added_date', '')
+        return c_status, c_by, c_by_name, c_date
+    return (
+        doc.get('communication_status', ''),
+        doc.get('communication_updated_by', ''),
+        doc.get('communication_updated_by_name') or doc.get('communication_updated_by', ''),
+        doc.get('communication_updated_date', ''),
+    )
+
+
+def _fetch_employee_name_map(emp_ids):
+    clean_ids = {str(eid).strip() for eid in (emp_ids or []) if eid is not None and str(eid).strip()}
+    if not clean_ids:
+        return {}
+    query_tokens = list(clean_ids)
+    for eid in clean_ids:
+        if eid.isdigit():
+            query_tokens.append(int(eid))
+    profile_map = {}
+    try:
+        docs = global_db['backend_diagnostics_profile'].find(
+            {'employeeId': {'$in': query_tokens}},
+            {'_id': 0, 'employeeId': 1, 'employeeName': 1}
+        )
+        for p in docs:
+            eid_str = str(p.get('employeeId', '')).strip()
+            ename = str(p.get('employeeName', '') or '').strip()
+            if eid_str and ename:
+                profile_map[eid_str] = ename
+    except Exception as e:
+        logger.warning(f"Employee name lookup warning: {e}")
+    return profile_map
+
+
+def _enrich_report_employee_names(doc, emp_map=None):
+    if not isinstance(doc, dict):
+        return doc
+    if emp_map is None:
+        ids = set()
+        if doc.get('communication_updated_by'):
+            ids.add(str(doc.get('communication_updated_by')).strip())
+        for arr_key in ('communication_details', 'visiting_details', 'admitted_details'):
+            for item in (doc.get(arr_key) or []):
+                if isinstance(item, dict) and item.get('added_by'):
+                    ids.add(str(item.get('added_by')).strip())
+        emp_map = _fetch_employee_name_map(ids)
+
+    comm_by = str(doc.get('communication_updated_by') or '').strip()
+    doc['communication_updated_by_name'] = emp_map.get(comm_by, comm_by) if comm_by else ''
+
+    for arr_key in ('communication_details', 'visiting_details', 'admitted_details'):
+        raw_list = doc.get(arr_key)
+        if isinstance(raw_list, list):
+            enriched_list = []
+            for item in raw_list:
+                if isinstance(item, dict):
+                    item_copy = dict(item)
+                    ab = str(item_copy.get('added_by') or '').strip()
+                    item_copy['added_by_name'] = emp_map.get(ab, ab) if ab else ''
+                    enriched_list.append(item_copy)
+                else:
+                    enriched_list.append(item)
+            doc[arr_key] = enriched_list
+    return doc
+
+
 def _serialize_report(doc):
     if not doc:
         return None
@@ -229,7 +342,7 @@ def get_mhc_investigations(request):
             except Exception as e:
                 logger.warning(f"MongoDB hospital_patient lookup warning: {e}")
 
-        # 5. Batch Doctor / ReferredBy Cache
+        # 5. Batch Doctor / ReferredBy / Staff EmployeeName Cache
         all_profile_ids = set()
         for record in billing_records:
             doc_val = record.get('doctor', '')
@@ -239,16 +352,16 @@ def get_mhc_investigations(request):
             if ref_val and str(ref_val).upper() != 'SELF':
                 all_profile_ids.add(str(ref_val))
 
-        diagnostics_profile_cache = {}
-        if all_profile_ids:
-            profile_docs = diagnostics_profile_coll.find(
-                {'employeeId': {'$in': list(all_profile_ids)}},
-                {'_id': 0, 'employeeId': 1, 'employeeName': 1}
-            )
-            for p in profile_docs:
-                emp_id = str(p.get('employeeId', ''))
-                if emp_id:
-                    diagnostics_profile_cache[emp_id] = p.get('employeeName', '')
+        for rep in mhc_reports:
+            comm_by = rep.get('communication_updated_by', '')
+            if comm_by:
+                all_profile_ids.add(str(comm_by).strip())
+            for arr_key in ('communication_details', 'visiting_details', 'admitted_details'):
+                for item in (rep.get(arr_key) or []):
+                    if isinstance(item, dict) and item.get('added_by'):
+                        all_profile_ids.add(str(item.get('added_by')).strip())
+
+        diagnostics_profile_cache = _fetch_employee_name_map(all_profile_ids)
 
         # 6. Batch Package Cache
         package_ids = set()
@@ -395,14 +508,28 @@ def get_mhc_investigations(request):
                 row['dispatch_DateTime'] = existing_report.get('dispatch_DateTime')
                 row['is_Dispatched'] = bool(existing_report.get('is_Dispatched') or existing_report.get('dispatch_DateTime'))
                 row['impression'] = existing_report.get('impression', '')
-                row['communication_status'] = existing_report.get('communication_status', '')
-                row['communication_updated_by'] = existing_report.get('communication_updated_by', '')
-                row['communication_updated_date'] = existing_report.get('communication_updated_date', '')
+                _enrich_report_employee_names(existing_report, diagnostics_profile_cache)
+                c_status, c_by, c_by_name, c_date = _derive_communication_details(existing_report)
+                row['communication_details'] = existing_report.get('communication_details', []) or []
+                row['communication_status'] = c_status
+                row['communication_updated_by'] = c_by
+                row['communication_updated_by_name'] = c_by_name
+                row['communication_updated_date'] = c_date
+                v_details = existing_report.get('visiting_details', []) or []
+                a_details = existing_report.get('admitted_details', []) or []
+                row['visiting_details'] = v_details
+                row['admitted_details'] = a_details
+                row['visiting_status'] = _derive_visiting_status(existing_report)
             else:
                 row['impression'] = ''
+                row['communication_details'] = []
                 row['communication_status'] = ''
                 row['communication_updated_by'] = ''
+                row['communication_updated_by_name'] = ''
                 row['communication_updated_date'] = ''
+                row['visiting_status'] = ''
+                row['visiting_details'] = []
+                row['admitted_details'] = []
 
             result_rows.append(row)
 
@@ -889,20 +1016,39 @@ def update_mhc_communication_status(request, investBillNo):
                 status=400
             )
 
+        new_comm_entry = {
+            'communication_status': comm_status,
+            'added_by': user_id,
+            'added_date': _to_ist(now),
+        }
+
         report = collection.find_one({'investBillNo': investBillNo, 'is_active': True})
         if report:
             collection.update_one(
                 {'_id': report['_id']},
-                {'$set': {
-                    'communication_status': comm_status,
-                    'communication_updated_by': user_id if comm_status else '',
-                    'communication_updated_date': now if comm_status else None,
-                    'lastmodified_by': user_id,
-                    'lastmodified_date': now,
-                }}
+                {
+                    '$set': {
+                        'lastmodified_by': user_id,
+                        'lastmodified_date': now,
+                    },
+                    '$unset': {
+                        'communication_status': '',
+                        'communication_updated_by': '',
+                        'communication_updated_date': '',
+                    },
+                    '$push': {
+                        'communication_details': new_comm_entry,
+                    },
+                }
             )
             updated = collection.find_one({'_id': report['_id']})
-            return JsonResponse(_serialize_report(updated), safe=False, status=200)
+            serialized = _enrich_report_employee_names(_serialize_report(updated))
+            c_status, c_by, c_by_name, c_date = _derive_communication_details(serialized)
+            serialized['communication_status'] = c_status
+            serialized['communication_updated_by'] = c_by
+            serialized['communication_updated_by_name'] = c_by_name
+            serialized['communication_updated_date'] = c_date
+            return JsonResponse(serialized, safe=False, status=200)
         else:
             new_doc = {
                 'date': now,
@@ -913,9 +1059,9 @@ def update_mhc_communication_status(request, investBillNo):
                 'billTypeNo': 'PACK',
                 'valuedetails': {},
                 'impression': '',
-                'communication_status': comm_status,
-                'communication_updated_by': user_id if comm_status else '',
-                'communication_updated_date': now if comm_status else None,
+                'communication_details': [new_comm_entry],
+                'visiting_details': [],
+                'admitted_details': [],
                 'is_approved': False,
                 'has_report': False,
                 'is_active': True,
@@ -929,10 +1075,123 @@ def update_mhc_communication_status(request, investBillNo):
             }
             collection.insert_one(new_doc)
             updated = collection.find_one({'investBillNo': investBillNo, 'is_active': True})
-            return JsonResponse(_serialize_report(updated), safe=False, status=201)
+            serialized = _enrich_report_employee_names(_serialize_report(updated))
+            c_status, c_by, c_by_name, c_date = _derive_communication_details(serialized)
+            serialized['communication_status'] = c_status
+            serialized['communication_updated_by'] = c_by
+            serialized['communication_updated_by_name'] = c_by_name
+            serialized['communication_updated_date'] = c_date
+            return JsonResponse(serialized, safe=False, status=201)
 
     except Exception as e:
         logger.exception("update_mhc_communication_status failed")
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  PATCH  /mhc-reports/visiting-status/<investBillNo>/   → update visiting / admitted status & append details
+# ════════════════════════════════════════════════════════════════════════════
+@csrf_exempt
+@api_view(['PATCH'])
+@permission_classes([HasRoleAndDataPermission])
+def update_mhc_visiting_status(request, investBillNo):
+    collection = hms_db['hospital_mhcreport']
+
+    try:
+        user_id = request.data.get('auth-user-id', 'system')
+        now = timezone.now()
+        visiting_status = str(request.data.get('visiting_status', '') or '').strip()
+
+        if visiting_status not in {'Visited', 'Admitted'}:
+            return JsonResponse(
+                {'error': 'visiting_status must be "Visited" or "Admitted"'},
+                status=400
+            )
+
+        entry_date = str(request.data.get('date', '') or '').strip()
+        if not entry_date:
+            return JsonResponse({'error': 'Date is required'}, status=400)
+
+        if visiting_status == 'Visited':
+            bill_no = str(request.data.get('bill_no') or request.data.get('billNumber') or '').strip()
+            if not bill_no:
+                return JsonResponse({'error': 'Bill Number is required for Visited status'}, status=400)
+            target_array_field = 'visiting_details'
+            new_entry = {
+                'visiting_status': visiting_status,
+                'date': entry_date,
+                'bill_no': bill_no,
+                'added_by': user_id,
+                'added_date': _to_ist(now),
+            }
+        else:
+            ip_number = str(request.data.get('ip_number') or request.data.get('ipNumber') or '').strip()
+            if not ip_number:
+                return JsonResponse({'error': 'IP Number is required for Admitted status'}, status=400)
+            target_array_field = 'admitted_details'
+            new_entry = {
+                'visiting_status': visiting_status,
+                'date': entry_date,
+                'ip_number': ip_number,
+                'added_by': user_id,
+                'added_date': _to_ist(now),
+            }
+
+        report = collection.find_one({'investBillNo': investBillNo, 'is_active': True})
+        if report:
+            collection.update_one(
+                {'_id': report['_id']},
+                {
+                    '$set': {
+                        'lastmodified_by': user_id,
+                        'lastmodified_date': now,
+                    },
+                    '$unset': {
+                        'visiting_status': '',
+                        'visiting_updated_by': '',
+                        'visiting_updated_date': '',
+                    },
+                    '$push': {
+                        target_array_field: new_entry,
+                    },
+                }
+            )
+            updated = collection.find_one({'_id': report['_id']})
+            serialized = _enrich_report_employee_names(_serialize_report(updated))
+            serialized['visiting_status'] = visiting_status
+            return JsonResponse(serialized, safe=False, status=200)
+        else:
+            new_doc = {
+                'date': now,
+                'investBillNo': investBillNo,
+                'uhid': request.data.get('uhid', ''),
+                'package_id': request.data.get('package_id', ''),
+                'packageName': request.data.get('packageName', ''),
+                'billTypeNo': 'PACK',
+                'valuedetails': {},
+                'impression': '',
+                'communication_details': [],
+                'visiting_details': [new_entry] if target_array_field == 'visiting_details' else [],
+                'admitted_details': [new_entry] if target_array_field == 'admitted_details' else [],
+                'is_approved': False,
+                'has_report': False,
+                'is_active': True,
+                'created_by': user_id,
+                'created_date': now,
+                'lastmodified_by': user_id,
+                'lastmodified_date': now,
+                'branch_code': request.data.get('auth-branch-code', 'SHB001'),
+                'outlet_code': request.data.get('auth-outlet-code', 'OLET003'),
+                'hospital_code': request.data.get('auth-hospital-code', 'SH001'),
+            }
+            collection.insert_one(new_doc)
+            updated = collection.find_one({'investBillNo': investBillNo, 'is_active': True})
+            serialized = _enrich_report_employee_names(_serialize_report(updated))
+            serialized['visiting_status'] = visiting_status
+            return JsonResponse(serialized, safe=False, status=201)
+
+    except Exception as e:
+        logger.exception("update_mhc_visiting_status failed")
         return JsonResponse({'error': str(e)}, status=500)
 
 

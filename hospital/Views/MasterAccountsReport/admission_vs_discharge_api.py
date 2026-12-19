@@ -348,6 +348,3 @@ def admission_vs_discharge_api(request):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    finally:
-        if client:
-            client.close()

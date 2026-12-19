@@ -458,10 +458,11 @@ def get_cathlab_intents(request):
                 query["date"]["$lte"] = datetime.strptime(str(to_date)[:10], "%Y-%m-%d") + timezone.timedelta(days=1)
 
         if ipnumber:
-            query["ipnumber"] = {"$regex": str(ipnumber).strip(), "$options": "i"}
+            query["ipnumber"] = {"$regex": re.escape(str(ipnumber).strip()), "$options": "i"}
 
         if search:
             search_str = str(search).strip()
+            escaped_search = re.escape(search_str)
             # Find matching IPs from Patient/Admission if user searched by patient name or UHID
             matching_ips = set()
             try:
@@ -476,11 +477,11 @@ def get_cathlab_intents(request):
                 pass
 
             or_conds = [
-                {"intent_id": {"$regex": search_str, "$options": "i"}},
-                {"ipnumber": {"$regex": search_str, "$options": "i"}},
-                {"uhid": {"$regex": search_str, "$options": "i"}},
-                {"patient_name": {"$regex": search_str, "$options": "i"}},
-                {"items.name": {"$regex": search_str, "$options": "i"}}
+                {"intent_id": {"$regex": escaped_search, "$options": "i"}},
+                {"ipnumber": {"$regex": escaped_search, "$options": "i"}},
+                {"uhid": {"$regex": escaped_search, "$options": "i"}},
+                {"patient_name": {"$regex": escaped_search, "$options": "i"}},
+                {"items.name": {"$regex": escaped_search, "$options": "i"}}
             ]
             if matching_ips:
                 or_conds.append({"ipnumber": {"$in": list(matching_ips)}})
@@ -632,28 +633,42 @@ def update_cathlab_intent(request, pk=None):
             str(d.get("item_id", "")).strip(): d
             for d in hms_db["hospital_itemmaster"].find(
                 {"item_id": {"$in": item_ids_req}, "is_active": True},
-                {"item_id": 1, "itemName": 1, "total_quantity": 1, "approved_quantity": 1}
+                {"item_id": 1, "itemName": 1, "total_quantity": 1, "opening_stock": 1, "approved_quantity": 1}
             )
         }
 
+        prev_qty_by_item = {}
+        for prev_it in (doc.get("items") or []):
+            if isinstance(prev_it, dict) and prev_it.get("item_id"):
+                piid = str(prev_it["item_id"]).strip()
+                prev_qty_by_item[piid] = prev_qty_by_item.get(piid, 0) + int(_to_num(prev_it.get("quantity")))
+
         clean_items = []
+        new_qty_by_item = {}
         for it in raw_items:
             iid = str(it.get("item_id", "")).strip()
-            qty = int(it.get("quantity") or 1)
+            qty = int(_to_num(it.get("quantity") or 1))
+            if qty <= 0:
+                return Response(
+                    {"error": f"Quantity must be greater than zero for '{it.get('name') or iid}'."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             sdoc = stock_docs.get(iid)
             if not sdoc:
                 return Response(
                     {"error": f"Item '{it.get('name') or iid}' not found or inactive in Item Master."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            tot = int(float(str(sdoc.get("total_quantity") or 0)))
-            appr = int(float(str(sdoc.get("approved_quantity") or 0)))
-            avail = max(0, tot - appr)
+            tot = _to_num(sdoc.get("total_quantity")) + _to_num(sdoc.get("opening_stock"))
+            appr = _to_num(sdoc.get("approved_quantity"))
+            prev_reserved = prev_qty_by_item.get(iid, 0)
+            avail = max(0, tot - appr + prev_reserved)
             if avail <= 0 or qty > avail:
                 return Response(
                     {"error": f"Insufficient stock for '{sdoc.get('itemName') or it.get('name') or iid}' (Available: {avail}, Requested: {qty})."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            new_qty_by_item[iid] = new_qty_by_item.get(iid, 0) + qty
             clean_items.append({
                 "item_id": iid,
                 "name": str(it.get("name") or it.get("itemName") or ""),
@@ -661,9 +676,16 @@ def update_cathlab_intent(request, pk=None):
                 "batch": str(it.get("batch") or ""),
                 "mrp": it.get("mrp") if it.get("mrp") is not None else "",
                 "quantity": qty,
-                "status": it.get("status") or "Pending",
-                "approved_quantity": int(it.get("approved_quantity") or 0)
+                "status": "Pending",
+                "approved_quantity": 0
             })
+
+        # Atomically adjust approved_quantity deltas in Item Master
+        item_col = hms_db["hospital_itemmaster"]
+        for iid in set(prev_qty_by_item.keys()) | set(new_qty_by_item.keys()):
+            delta = new_qty_by_item.get(iid, 0) - prev_qty_by_item.get(iid, 0)
+            if delta != 0:
+                item_col.update_one({"item_id": iid}, {"$inc": {"approved_quantity": delta}})
 
         now_dt = timezone.now()
         update_fields = {
@@ -1021,10 +1043,10 @@ def get_cathlab_stock_report(request):
                         "batch": b_val,
                         "grn_number": grn_no,
                         "grn_date": formatted_date,
-                        "mrp": float(str(mrp_val)) if mrp_val else 0,
-                        "purchase_rate": float(str(p_rate)) if p_rate else 0,
-                        "purchase_cost": float(str(p_cost)) if p_cost else 0,
-                        "quantity": float(str(qty_val)) if qty_val else 0,
+                        "mrp": _to_num(mrp_val),
+                        "purchase_rate": _to_num(p_rate),
+                        "purchase_cost": _to_num(p_cost),
+                        "quantity": _to_num(qty_val),
                         "expiry": gi.get("expiry") or ""
                     })
                     if len(batches_for_item) >= MAX_BATCHES_PER_ITEM:
@@ -1043,7 +1065,7 @@ def get_cathlab_stock_report(request):
             batches = item_batches.get(iid, [])[:MAX_BATCHES_PER_ITEM]
             latest_b = batches[0] if batches else None
             
-            top_mrp = latest_b["mrp"] if (latest_b and latest_b.get("mrp")) else (float(str(unit_price)) if unit_price else 0)
+            top_mrp = latest_b["mrp"] if (latest_b and latest_b.get("mrp")) else _to_num(unit_price)
             top_prate = latest_b["purchase_rate"] if (latest_b and latest_b.get("purchase_rate")) else 0
             top_batch = latest_b["batch"] if latest_b else "-"
             top_grn_no = latest_b["grn_number"] if latest_b else "-"

@@ -358,20 +358,33 @@ class StoresGRNSerializer(serializers.ModelSerializer):
         calc_sgst = 0.0
         calc_igst = 0.0
         calc_disc = 0.0
+        def _sf(v):
+            if v is None or v == '':
+                return 0.0
+            if hasattr(v, 'to_decimal'):
+                try:
+                    return float(v.to_decimal())
+                except Exception:
+                    return 0.0
+            try:
+                return float(str(v).replace(',', '').strip())
+            except Exception:
+                return 0.0
+
         for it in items_list:
             if isinstance(it, dict):
-                q = float(it.get('quantity') or it.get('qty') or 0.0)
-                p = float(it.get('packing') or it.get('pack') or 1.0) or 1.0
-                rate = float(it.get('unitPrice') or it.get('purchaseRate') or it.get('packingPrice') or it.get('packing_price') or it.get('rate') or 0.0)
-                disc = float(it.get('purchase_discount_amt') or it.get('discountedAmt') or it.get('discount') or 0.0)
-                taxable = float(it.get('item_value') or it.get('itemValue') or it.get('taxableAmt') or ((rate * (q / p)) - disc))
-                cgst_rate = float(it.get('cgst_percent') or it.get('cgstPercent') or (float(it.get('tax') or 0.0) / 2.0 if it.get('tax') else 0.0) or 0.0)
-                sgst_rate = float(it.get('sgst_percent') or it.get('sgstPercent') or (float(it.get('tax') or 0.0) / 2.0 if it.get('tax') else 0.0) or 0.0)
-                igst_rate = float(it.get('igst_percent') or it.get('igstPercent') or 0.0)
+                q = _sf(it.get('quantity') or it.get('qty') or 0.0)
+                p = _sf(it.get('packing') or it.get('pack') or 1.0) or 1.0
+                rate = _sf(it.get('unitPrice') or it.get('purchaseRate') or it.get('packingPrice') or it.get('packing_price') or it.get('rate') or 0.0)
+                disc = _sf(it.get('purchase_discount_amt') or it.get('discountedAmt') or it.get('discount') or 0.0)
+                taxable = _sf(it.get('item_value') or it.get('itemValue') or it.get('taxableAmt') or ((rate * (q / p)) - disc))
+                cgst_rate = _sf(it.get('cgst_percent') or it.get('cgstPercent') or (_sf(it.get('tax') or 0.0) / 2.0 if it.get('tax') else 0.0) or 0.0)
+                sgst_rate = _sf(it.get('sgst_percent') or it.get('sgstPercent') or (_sf(it.get('tax') or 0.0) / 2.0 if it.get('tax') else 0.0) or 0.0)
+                igst_rate = _sf(it.get('igst_percent') or it.get('igstPercent') or 0.0)
 
-                cgst_amt = round((taxable * cgst_rate) / 100.0, 2) if cgst_rate > 0 else float(it.get('cgst_amt') or it.get('cgstAmt') or 0.0)
-                sgst_amt = round((taxable * sgst_rate) / 100.0, 2) if sgst_rate > 0 else float(it.get('sgst_amt') or it.get('sgstAmt') or 0.0)
-                igst_amt = round((taxable * igst_rate) / 100.0, 2) if igst_rate > 0 else float(it.get('igst_amt') or it.get('igstAmt') or it.get('igst') or 0.0)
+                cgst_amt = round((taxable * cgst_rate) / 100.0, 2) if cgst_rate > 0 else _sf(it.get('cgst_amt') or it.get('cgstAmt') or 0.0)
+                sgst_amt = round((taxable * sgst_rate) / 100.0, 2) if sgst_rate > 0 else _sf(it.get('sgst_amt') or it.get('sgstAmt') or 0.0)
+                igst_amt = round((taxable * igst_rate) / 100.0, 2) if igst_rate > 0 else _sf(it.get('igst_amt') or it.get('igstAmt') or it.get('igst') or 0.0)
 
                 calc_taxable += taxable
                 calc_cgst += cgst_amt
@@ -749,7 +762,7 @@ class GroupSerializer(serializers.ModelSerializer):
         if name:
             try:
                 from ..dbcollection import hms_db
-                hms_db['hospital_group'].update_one({'_id': instance.pk}, {'$set': {'groupName': name, 'group_name': name}})
+                hms_db['hospital_group'].update_one({'group_id': instance.group_id}, {'$set': {'groupName': name, 'group_name': name}})
             except Exception:
                 pass
         return instance
@@ -760,7 +773,7 @@ class GroupSerializer(serializers.ModelSerializer):
         if name:
             try:
                 from ..dbcollection import hms_db
-                hms_db['hospital_group'].update_one({'_id': instance.pk}, {'$set': {'groupName': name, 'group_name': name}})
+                hms_db['hospital_group'].update_one({'group_id': instance.group_id}, {'$set': {'groupName': name, 'group_name': name}})
             except Exception:
                 pass
         return instance
@@ -810,7 +823,7 @@ class CategorySerializer(serializers.ModelSerializer):
         if name:
             try:
                 from ..dbcollection import hms_db
-                hms_db['hospital_category'].update_one({'_id': instance.pk}, {'$set': {'categoryName': name, 'category_name': name}})
+                hms_db['hospital_category'].update_one({'category_id': instance.category_id}, {'$set': {'categoryName': name, 'category_name': name}})
             except Exception:
                 pass
         return instance
@@ -821,7 +834,7 @@ class CategorySerializer(serializers.ModelSerializer):
         if name:
             try:
                 from ..dbcollection import hms_db
-                hms_db['hospital_category'].update_one({'_id': instance.pk}, {'$set': {'categoryName': name, 'category_name': name}})
+                hms_db['hospital_category'].update_one({'category_id': instance.category_id}, {'$set': {'categoryName': name, 'category_name': name}})
             except Exception:
                 pass
         return instance
@@ -888,93 +901,6 @@ class StoresIntentSerializer(serializers.ModelSerializer):
         return representation
 
 
-class CathLabIntentSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    class Meta:
-        model = cathlabIntent
-        fields = '__all__'
-
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        import json
-        import ast
-        from collections import OrderedDict
-
-        for field in ['items']:
-            val = getattr(instance, field, None)
-            if isinstance(val, list):
-                clean_list = []
-                for item in val:
-                    if isinstance(item, (dict, OrderedDict)):
-                        clean_list.append(dict(item))
-                    else:
-                        clean_list.append(item)
-                representation[field] = clean_list
-            elif isinstance(val, str):
-                try:
-                    representation[field] = json.loads(val)
-                except:
-                    try:
-                        representation[field] = ast.literal_eval(val)
-                    except:
-                        representation[field] = []
-            elif val is None:
-                representation[field] = []
-            else:
-                try:
-                    representation[field] = list(val)
-                except:
-                    representation[field] = []
-                    
-        return representation
-
-
-
-from rest_framework import serializers
-from .models import Stores_LabApprovedItem, Stores_LabUsedQtyDetail
-
-class CathLabIntentSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    class Meta:
-        model = cathlabIntent
-        fields = '__all__'
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        import json
-        import ast
-        from collections import OrderedDict
-
-        for field in ['items']:
-            val = getattr(instance, field, None)
-            if isinstance(val, list):
-                clean_list = []
-                for item in val:
-                    if isinstance(item, (dict, OrderedDict)):
-                        clean_list.append(dict(item))
-                    else:
-                        clean_list.append(item)
-                representation[field] = clean_list
-            elif isinstance(val, str):
-                try:
-                    representation[field] = json.loads(val)
-                except:
-                    try:
-                        representation[field] = ast.literal_eval(val)
-                    except:
-                        representation[field] = []
-            elif val is None:
-                representation[field] = []
-            else:
-                try:
-                    representation[field] = list(val)
-                except:
-                    representation[field] = []
-                    
-        return representation
-
-
 class Stores_LabApprovedItemSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
     class Meta:
@@ -1030,47 +956,6 @@ class Stores_LabUsedQtyDetailSerializer(serializers.ModelSerializer):
 
 
 
-class CathLabIntentSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    class Meta:
-        model = cathlabIntent
-        fields = '__all__'
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        import json
-        import ast
-        from collections import OrderedDict
-
-        for field in ['items']:
-            val = getattr(instance, field, None)
-            if isinstance(val, list):
-                clean_list = []
-                for item in val:
-                    if isinstance(item, (dict, OrderedDict)):
-                        clean_list.append(dict(item))
-                    else:
-                        clean_list.append(item)
-                representation[field] = clean_list
-            elif isinstance(val, str):
-                try:
-                    representation[field] = json.loads(val)
-                except:
-                    try:
-                        representation[field] = ast.literal_eval(val)
-                    except:
-                        representation[field] = []
-            elif val is None:
-                representation[field] = []
-            else:
-                try:
-                    representation[field] = list(val)
-                except:
-                    representation[field] = []
-                    
-        return representation
-
-
 class GeneralStoreVendorSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
 
@@ -1122,47 +1007,6 @@ class StoresPurchaseOrderSerializer(serializers.ModelSerializer):
 
 
 
-class CathLabIntentSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    class Meta:
-        model = cathlabIntent
-        fields = '__all__'
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        import json
-        import ast
-        from collections import OrderedDict
-
-        for field in ['items']:
-            val = getattr(instance, field, None)
-            if isinstance(val, list):
-                clean_list = []
-                for item in val:
-                    if isinstance(item, (dict, OrderedDict)):
-                        clean_list.append(dict(item))
-                    else:
-                        clean_list.append(item)
-                representation[field] = clean_list
-            elif isinstance(val, str):
-                try:
-                    representation[field] = json.loads(val)
-                except:
-                    try:
-                        representation[field] = ast.literal_eval(val)
-                    except:
-                        representation[field] = []
-            elif val is None:
-                representation[field] = []
-            else:
-                try:
-                    representation[field] = list(val)
-                except:
-                    representation[field] = []
-                    
-        return representation
-
-
 class StoresPurchaseReturnSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
 
@@ -1207,47 +1051,6 @@ class StoresPurchaseReturnSerializer(serializers.ModelSerializer):
 
 
 
-class CathLabIntentSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    class Meta:
-        model = cathlabIntent
-        fields = '__all__'
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        import json
-        import ast
-        from collections import OrderedDict
-
-        for field in ['items']:
-            val = getattr(instance, field, None)
-            if isinstance(val, list):
-                clean_list = []
-                for item in val:
-                    if isinstance(item, (dict, OrderedDict)):
-                        clean_list.append(dict(item))
-                    else:
-                        clean_list.append(item)
-                representation[field] = clean_list
-            elif isinstance(val, str):
-                try:
-                    representation[field] = json.loads(val)
-                except:
-                    try:
-                        representation[field] = ast.literal_eval(val)
-                    except:
-                        representation[field] = []
-            elif val is None:
-                representation[field] = []
-            else:
-                try:
-                    representation[field] = list(val)
-                except:
-                    representation[field] = []
-                    
-        return representation
-
-
 class StoresIndentReturnSerializer(serializers.ModelSerializer):
     id = serializers.CharField(read_only=True)
 
@@ -1282,47 +1085,6 @@ class StoresIndentReturnSerializer(serializers.ModelSerializer):
             representation['items'] = []
         return representation
 
-
-
-class CathLabIntentSerializer(serializers.ModelSerializer):
-    id = serializers.CharField(read_only=True)
-    class Meta:
-        model = cathlabIntent
-        fields = '__all__'
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        import json
-        import ast
-        from collections import OrderedDict
-
-        for field in ['items']:
-            val = getattr(instance, field, None)
-            if isinstance(val, list):
-                clean_list = []
-                for item in val:
-                    if isinstance(item, (dict, OrderedDict)):
-                        clean_list.append(dict(item))
-                    else:
-                        clean_list.append(item)
-                representation[field] = clean_list
-            elif isinstance(val, str):
-                try:
-                    representation[field] = json.loads(val)
-                except:
-                    try:
-                        representation[field] = ast.literal_eval(val)
-                    except:
-                        representation[field] = []
-            elif val is None:
-                representation[field] = []
-            else:
-                try:
-                    representation[field] = list(val)
-                except:
-                    representation[field] = []
-                    
-        return representation
 
 
 class ItemOpeningStockLogSerializer(serializers.ModelSerializer):

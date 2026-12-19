@@ -232,9 +232,12 @@ def stores_assets_maintenance_details(request, pk=None):
             elif isinstance(new_data, str):
                 import json
                 try:
-                    data["maintenance_details"] = json.loads(new_data)
+                    parsed_md = json.loads(new_data)
+                    if not isinstance(parsed_md, list):
+                        return Response({"error": "maintenance_details must be a JSON list"}, status=400)
+                    data["maintenance_details"] = parsed_md
                 except Exception:
-                    data["maintenance_details"] = []
+                    return Response({"error": "Invalid JSON in maintenance_details"}, status=400)
             else:
                 return Response(
                     {"error": "maintenance_details must be list"},
@@ -539,7 +542,11 @@ def asset_maintenance_request_list_detail(request, pk=None):
                 service_date_str = completion_dt.strftime('%Y-%m-%d')
                 logs = list(asset_obj.maintenance_details or [])
                 new_log_desc = data.get('service_remarks', obj.service_remarks or obj.description or 'Completed Maintenance Request')
-                new_log_cost = float(data.get('service_cost', obj.service_cost) or 0)
+                try:
+                    raw_cost = data.get('service_cost', obj.service_cost)
+                    new_log_cost = float(str(raw_cost)) if raw_cost not in (None, '') else 0.0
+                except (ValueError, TypeError):
+                    return Response({"error": "service_cost must be a valid number"}, status=400)
                 
                 # Deduplication check: do not append if identical log already exists
                 already_exists = any(
@@ -557,7 +564,6 @@ def asset_maintenance_request_list_detail(request, pk=None):
                     asset_obj.maintenance_details = logs
                     asset_obj.last_service_date = service_date_str
                     asset_obj.save()
-                asset_obj.save()
 
         serializer = AssetMaintenanceRequestSerializer(obj, data=data, partial=True)
         if serializer.is_valid():

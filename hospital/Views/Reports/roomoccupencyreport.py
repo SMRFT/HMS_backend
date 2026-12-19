@@ -135,9 +135,9 @@ def room_occupancy_report_view(request):
         rooms = [r for r in Room.objects.filter(**room_query) if getattr(r, "is_active", False) is True]
         room_map = {r.room_number: r for r in rooms}
 
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, _, _ = _get_pooled_db()
         doctor_map = get_doctor_mapping(client)
-        client.close()
 
         def resolve_doctor_name(doc_id):
             return doctor_map.get(doc_id, doc_id) if doc_id else 'N/A'
@@ -318,9 +318,9 @@ def previous_day_room_occupancy_view(request):
         rooms = [r for r in Room.objects.filter(**room_query) if getattr(r, "is_active", False) is True]
         room_map = {r.room_number: r for r in rooms}
 
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, _, _ = _get_pooled_db()
         doctor_map = get_doctor_mapping(client)
-        client.close()
 
         def resolve_doctor_name(doc_id):
             return doctor_map.get(doc_id, doc_id) if doc_id else 'N/A'

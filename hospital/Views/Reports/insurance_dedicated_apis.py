@@ -36,36 +36,31 @@ def parse_date(date_str, is_end=False):
     return None
 
 _SHARED_CLIENT = None
+import threading as _threading
+_SHARED_CLIENT_LOCK = _threading.Lock()
 
 def get_db():
     global _SHARED_CLIENT
-    if _SHARED_CLIENT is not None:
-        try:
-            _SHARED_CLIENT.admin.command('ping')
-        except Exception:
-            try:
-                _SHARED_CLIENT.close()
-            except Exception:
-                pass
-            _SHARED_CLIENT = None
     if _SHARED_CLIENT is None:
-        mongo_uri = os.getenv('GLOBAL_DB_HOST')
-        if not mongo_uri:
-            env_path = os.path.join(os.path.dirname(__file__), '../../../.env')
-            if os.path.exists(env_path):
-                with open(env_path) as f:
-                    for line in f:
-                        if line.startswith('GLOBAL_DB_HOST'):
-                            mongo_uri = line.split('=', 1)[1].strip()
-        _SHARED_CLIENT = MongoClient(
-            mongo_uri,
-            maxPoolSize=50,
-            minPoolSize=5,
-            connectTimeoutMS=10000,
-            socketTimeoutMS=30000,
-            serverSelectionTimeoutMS=10000,
-            retryWrites=True
-        )
+        with _SHARED_CLIENT_LOCK:
+            if _SHARED_CLIENT is None:
+                mongo_uri = os.getenv('GLOBAL_DB_HOST')
+                if not mongo_uri:
+                    env_path = os.path.join(os.path.dirname(__file__), '../../../.env')
+                    if os.path.exists(env_path):
+                        with open(env_path) as f:
+                            for line in f:
+                                if line.startswith('GLOBAL_DB_HOST'):
+                                    mongo_uri = line.split('=', 1)[1].strip()
+                _SHARED_CLIENT = MongoClient(
+                    mongo_uri,
+                    maxPoolSize=50,
+                    minPoolSize=5,
+                    connectTimeoutMS=10000,
+                    socketTimeoutMS=30000,
+                    serverSelectionTimeoutMS=10000,
+                    retryWrites=True
+                )
     return _SHARED_CLIENT, _SHARED_CLIENT['HMS'], _SHARED_CLIENT['Global']
 
 
@@ -161,7 +156,6 @@ def resolve_doctor_display_name(doc_raw, global_db, fallback_name=''):
                     doc_str
                 ).strip()
                 if resolved and resolved != doc_str:
-                    doc_map[doc_str] = resolved
                     return resolved
         except Exception:
             pass
@@ -1775,18 +1769,24 @@ def insurance_branch_dues_api(request):
         dt_end = parse_date(to_date_str, is_end=True)
 
         query = {
-            "$or": [
-                {"status": {"$ne": "Estimate"}},
-                {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+            "$and": [
+                {
+                    "$or": [
+                        {"status": {"$ne": "Estimate"}},
+                        {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+                    ]
+                }
             ]
         }
         if dt_start and dt_end:
             dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
             dt_end_utc = dt_end - timedelta(hours=5, minutes=30)
-            query["$or"] = [
-                {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
-                {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}}
-            ]
+            query["$and"].append({
+                "$or": [
+                    {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                    {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}}
+                ]
+            })
 
         proj_dbill = {
             "uhid": 1, "ip_number": 1, "ipNumber": 1, "bill_no": 1, "bill_id": 1, "bill_date": 1, "created_date": 1,
