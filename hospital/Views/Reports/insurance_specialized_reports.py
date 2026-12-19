@@ -27,9 +27,27 @@ def parse_record_date(dt_val):
         return dt_val
     if isinstance(dt_val, str):
         val = dt_val.strip()
-        for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.fromisoformat(val.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            pass
+        for fmt in (
+            "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %I:%M %p",
+            "%d/%m/%Y",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d",
+            "%d-%m-%Y",
+            "%Y/%m/%d",
+        ):
             try:
-                return datetime.strptime(val[:19], fmt[:len(val[:19])])
+                return datetime.strptime(val[:19], fmt)
+            except Exception:
+                continue
+        for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(val[:10], fmt)
             except Exception:
                 continue
     return None
@@ -112,8 +130,8 @@ def build_specialized_insurance_report(request, report_key):
     """
     client = None
     try:
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        hms_db = client['HMS']
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, hms_db, _ = _get_pooled_db()
         global_db = client['Global']
 
         start_date_str = request.GET.get('start_date') or request.GET.get('from_date')
@@ -363,10 +381,10 @@ def build_specialized_insurance_report(request, report_key):
                     return s if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip') else ''
 
                 is_explicit_cash = (
-                    b.get('is_insurance_bill') is False
-                    and not _nonempty(b.get('insurance_bill_number') or b.get('sh_bill_number') or b.get('sh_bill_no') or b.get('company_name') or b.get('insurance_company'))
-                    and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
-                    and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                    ib.get('is_insurance_bill') is False
+                    and not _nonempty(ib.get('insurance_bill_number') or ib.get('sh_bill_number') or ib.get('sh_bill_no') or ib.get('company_name') or ib.get('insurance_company'))
+                    and str(ib.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                    and str(ib.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
                     and not clm
                     and not _nonempty(adm.get('insurance_company') or adm.get('company_name') or adm.get('company_code'))
                 )
@@ -386,10 +404,7 @@ def build_specialized_insurance_report(request, report_key):
                 net_amt = clean_num(b.get('net_amount')) or max(0.0, b_amt - adv_amt)
 
                 is_cancelled = bool(b.get('is_cancelled')) or str(b.get('status') or '').strip().lower() == 'cancelled'
-                is_billed = (b.get('status') == 'Billed') and not is_cancelled
                 settled = clean_num(b.get('paid_amount') or b.get('settled_amount') or clm.get('approved_amount', 0))
-                if is_billed and settled == 0:
-                    settled = net_amt
 
                 disallowed = clean_num(b.get('disallowed_amount') or clm.get('disallowed_amount', 0))
                 due_amt = 0.0 if is_cancelled else (clean_num(b.get('due_amount')) or max(0.0, net_amt - settled))
@@ -451,10 +466,10 @@ def build_specialized_insurance_report(request, report_key):
                     return s if s and s.lower() not in ('none', 'null', 'undefined', 'n', 'y', '-', 'general', 'self', 'general ip') else ''
 
                 is_explicit_cash = (
-                    b.get('is_insurance_bill') is False
-                    and not _nonempty(b.get('insurance_bill_number') or b.get('sh_bill_number') or b.get('sh_bill_no') or b.get('company_name') or b.get('insurance_company'))
-                    and str(b.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
-                    and str(b.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
+                    ib.get('is_insurance_bill') is False
+                    and not _nonempty(ib.get('insurance_bill_number') or ib.get('sh_bill_number') or ib.get('sh_bill_no') or ib.get('company_name') or ib.get('insurance_company'))
+                    and str(ib.get('customer_type') or '').strip().upper() in ('GENERAL', 'GENERAL IP', 'CASH', 'SELF', 'PRIVATE', '')
+                    and str(ib.get('payment_method') or '').strip().lower() not in ('credit', 'insurance')
                     and not clm
                     and not _nonempty(adm.get('insurance_company') or adm.get('company_name') or adm.get('company_code'))
                 )
@@ -624,15 +639,28 @@ def build_specialized_insurance_report(request, report_key):
                         unit_p = clean_num(itm.get('price'))
                         amt = round(unit_p * qty, 2) if unit_p > 0 else 0.0
 
-                    cgst_pct = 6.0
-                    sgst_pct = 6.0
-                    taxable = round(amt / 1.12, 2) if amt > 0 else 0.0
+                    stored_cgst_pct = clean_num(itm.get('cgst_percentage') or itm.get('cgst_percent') or ref_pi.get('cgst_percentage') or ref_pi.get('cgst'))
+                    stored_sgst_pct = clean_num(itm.get('sgst_percentage') or itm.get('sgst_percent') or ref_pi.get('sgst_percentage') or ref_pi.get('sgst'))
+                    stored_gst_pct = clean_num(itm.get('gst_percentage') or itm.get('gst_rate') or itm.get('tax_percentage') or ref_pi.get('gst_percentage') or ref_pi.get('gst'))
+                    if stored_cgst_pct > 0 or stored_sgst_pct > 0:
+                        cgst_pct = stored_cgst_pct
+                        sgst_pct = stored_sgst_pct
+                    elif stored_gst_pct > 0:
+                        cgst_pct = stored_gst_pct / 2.0
+                        sgst_pct = stored_gst_pct / 2.0
+                    else:
+                        # Fallback to 12% only when stored GST fields are absent
+                        cgst_pct = 6.0
+                        sgst_pct = 6.0
+                    total_gst_pct = cgst_pct + sgst_pct
+                    slab_label = f"{int(total_gst_pct) if total_gst_pct == int(total_gst_pct) else round(total_gst_pct, 2)}%"
+                    taxable = round(amt / (1.0 + total_gst_pct / 100.0), 2) if amt > 0 else 0.0
                     cgst = round((taxable * cgst_pct) / 100.0, 2)
                     sgst = round((taxable * sgst_pct) / 100.0, 2)
 
-                    tax_map["12%"]["taxable"] += taxable
-                    tax_map["12%"]["cgst"] += cgst
-                    tax_map["12%"]["sgst"] += sgst
+                    tax_map[slab_label]["taxable"] += taxable
+                    tax_map[slab_label]["cgst"] += cgst
+                    tax_map[slab_label]["sgst"] += sgst
                     overall_gross += amt
                     overall_cgst += cgst
                     overall_sgst += sgst
@@ -2002,5 +2030,4 @@ def build_specialized_insurance_report(request, report_key):
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
     finally:
-        if client:
-            client.close()
+        pass

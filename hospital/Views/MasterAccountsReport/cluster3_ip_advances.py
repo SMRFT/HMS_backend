@@ -381,7 +381,7 @@ def insurance_advance_registration_api(request):
                 "data": records
             }, status=status.HTTP_200_OK)
         finally:
-            client.close()
+            pass
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -758,7 +758,7 @@ def ip_advance_collection_register_api(request):
                 }
             }, status=status.HTTP_200_OK)
         finally:
-            client.close()
+            pass
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -983,7 +983,7 @@ def debit_and_due_bills_api(request):
                 "data": rows
             }, status=status.HTTP_200_OK)
         finally:
-            client.close()
+            pass
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -1526,9 +1526,3 @@ def bill_cancellation_register_api(request):
         }, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    finally:
-        if client:
-            try:
-                client.close()
-            except Exception:
-                pass
