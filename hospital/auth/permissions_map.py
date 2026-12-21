@@ -616,6 +616,9 @@ PAGE_MAPPING = DynamicPageMapping({
     '/_b_a_c_k_e_n_d/HMS/cancel_surgery_schedule/': 'HMS-P-OTSSD',                
     '/_b_a_c_k_e_n_d/HMS/update_schedule_status/': 'HMS-P-OTSSA',                
     '/_b_a_c_k_e_n_d/HMS/list_diagnosis/': 'HMS-P-OTSS',
+    '/_b_a_c_k_e_n_d/HMS/create_diagnosis/': 'HMS-P-OTSS',
+    r'^/_b_a_c_k_e_n_d/HMS/update_diagnosis/\d+/?$': 'HMS-P-OTSS',
+    r'^/_b_a_c_k_e_n_d/HMS/delete_diagnosis/\d+/?$': 'HMS-P-OTSS',
     r'^/_b_a_c_k_e_n_d/HMS/ot_staffs/?(\?.*)?$': 'HMS-P-OTSS',
 
     r'^/_b_a_c_k_e_n_d/HMS/get_medicine_packages/?(\?.*)?$': 'HMS-P-IPKG',  
