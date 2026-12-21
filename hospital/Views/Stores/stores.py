@@ -2077,24 +2077,43 @@ def soft_delete_intent(request, pk):
 
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
-def get_stores_lab_approved_items(request):
-    """Return all Stores_LabApprovedItem records with remaining balance calculated."""
-    employee_id  = request.data.get('auth-user-id')
+def stores_get_lab_items(request):
+    """Return all DEPT002 items from hospital_itemmaster with available_stock = total_quantity - approved_quantity."""
+    from ..dbcollection import hospital_itemmaster
+
     branch_code = request.data.get('auth-branch-code')
     hospital_code = request.data.get('auth-hospital-code')
+    outlet_code = request.data.get('auth-outlet-code')
 
-    items_qs = Stores_LabApprovedItem.objects.all().order_by('-date')
-    serializer = Stores_LabApprovedItemSerializer(items_qs, many=True)
+    query = {
+        "department": "DEPT002",
+        "is_active": True,
+    }
+    if hospital_code:
+        query["hospital_code"] = hospital_code[0] if isinstance(hospital_code, (list, tuple)) and hospital_code else hospital_code
+
+    docs = list(hospital_itemmaster.find(query).sort("created_date", -1))
 
     result = []
-    for item_obj, item_data in zip(items_qs, serializer.data):
-        qty = item_data.get('quantity') or 0
-        used = item_data.get('used_qty') or 0
-        remaining = qty - used
+    for doc in docs:
+        total_qty = int(float(doc.get("total_quantity") or 0))
+        approved_qty = int(float(doc.get("approved_quantity") or 0))
+        available_stock = max(0, total_qty - approved_qty)
+        created_dt = doc.get("created_date")
         result.append({
-            **dict(item_data),
-            'id': str(item_obj.pk),   # always inject the real PK as a string
-            'remaining_qty': remaining
+            "id": str(doc.get("_id")),
+            "item_id": doc.get("item_id"),
+            "name": doc.get("itemName") or doc.get("name") or "",
+            "itemName": doc.get("itemName") or "",
+            "hsn": doc.get("hsn") or "",
+            "department": doc.get("department") or "DEPT002",
+            "hospital_code": doc.get("hospital_code") or "",
+            "branch_code": doc.get("branch_code") or "",
+            "outlet_code": doc.get("outlet_code") or "",
+            "total_quantity": total_qty,
+            "approved_quantity": approved_qty,
+            "available_stock": available_stock,
+            "created_date": created_dt.isoformat() if hasattr(created_dt, "isoformat") else created_dt,
         })
 
     return Response(result)
@@ -2103,11 +2122,19 @@ def get_stores_lab_approved_items(request):
 
 @api_view(['POST'])
 @permission_classes([HasRoleAndDataPermission])
-def stores_daily_usage_items(request):
+def stores_used_items(request):
+    from ..dbcollection import hospital_itemmaster, hms_db
+
     employee_id  = request.data.get('auth-user-id')
     branch_code = request.data.get('auth-branch-code')
     hospital_code = request.data.get('auth-hospital-code')
+    auth_outlet = request.data.get('auth-outlet-code')
     used_date = request.data.get('used_date') or datetime.now().strftime('%Y-%m-%d')
+
+    if isinstance(hospital_code, (list, tuple)):
+        hospital_code = hospital_code[0] if hospital_code else None
+    if isinstance(branch_code, (list, tuple)):
+        branch_code = branch_code[0] if branch_code else None
 
     items_to_process = []
     
@@ -2123,10 +2150,17 @@ def stores_daily_usage_items(request):
             return Response({'error': 'item_id is required'}, status=status.HTTP_400_BAD_REQUEST)
         if new_used_qty is None:
             return Response({'error': 'used_qty is required'}, status=status.HTTP_400_BAD_REQUEST)
-        items_to_process = [{'item_id': item_id, 'used_qty': new_used_qty}]
+        items_to_process = [{
+            'item_id': item_id,
+            'used_qty': new_used_qty,
+            'hospital_code': request.data.get('hospital_code'),
+            'branch_code': request.data.get('branch_code'),
+            'outlet_code': request.data.get('outlet_code'),
+        }]
 
-    # Validate all items first
+    # Validate all items first against hospital_itemmaster
     validated_items = []
+    pending_by_doc = {}
     for it in items_to_process:
         it_id = it.get('item_id')
         it_qty = it.get('used_qty')
@@ -2138,21 +2172,54 @@ def stores_daily_usage_items(request):
             return Response({'error': f'used_qty must be an integer for item {it_id}'}, status=status.HTTP_400_BAD_REQUEST)
         if it_qty <= 0:
             return Response({'error': f'used_qty must be greater than 0 for item {it_id}'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        try:
-            approved_item = Stores_LabApprovedItem.objects.get(item_id=it_id)
-        except Stores_LabApprovedItem.DoesNotExist:
-            return Response({'error': f'Lab approved item not found: {it_id}'}, status=status.HTTP_404_NOT_FOUND)
 
-        current_used = approved_item.used_qty or 0
-        total_after = current_used + it_qty
-        if total_after > approved_item.quantity:
-            remaining = approved_item.quantity - current_used
+        it_hospital = it.get('hospital_code') or hospital_code
+        it_branch = it.get('branch_code') or branch_code
+        it_outlet = it.get('outlet_code')
+        if isinstance(it_hospital, (list, tuple)):
+            it_hospital = it_hospital[0] if it_hospital else None
+        if isinstance(it_branch, (list, tuple)):
+            it_branch = it_branch[0] if it_branch else None
+        if isinstance(it_outlet, (list, tuple)):
+            it_outlet = it_outlet[0] if it_outlet else None
+
+        item_query = {
+            "item_id": it_id,
+            "department": "DEPT002",
+            "is_active": True,
+        }
+        if it_hospital:
+            item_query["hospital_code"] = it_hospital
+        if it_branch:
+            item_query["branch_code"] = it_branch
+        if it_outlet:
+            item_query["outlet_code"] = it_outlet
+        elif auth_outlet:
+            if isinstance(auth_outlet, (list, tuple)):
+                out_list = [str(o).strip() for o in auth_outlet if o]
+                if "system" not in out_list:
+                    out_list.append("system")
+                item_query["outlet_code"] = {"$in": out_list}
+            else:
+                item_query["outlet_code"] = {"$in": [str(auth_outlet).strip(), "system"]}
+
+        item_doc = hospital_itemmaster.find_one(item_query)
+        if not item_doc:
+            return Response({'error': f'DEPT002 item not found: {it_id}'}, status=status.HTTP_404_NOT_FOUND)
+
+        total_qty = int(float(item_doc.get("total_quantity") or 0))
+        curr_approved = int(float(item_doc.get("approved_quantity") or 0))
+        doc_key = str(item_doc["_id"])
+        already_queued = pending_by_doc.get(doc_key, 0)
+        available_stock = max(0, total_qty - curr_approved - already_queued)
+        if it_qty > available_stock:
+            item_name = item_doc.get("itemName") or it_id
             return Response({
-                'error': f'Cannot exceed approved quantity for item "{approved_item.name}". Remaining balance: {remaining}'
+                'error': f'Cannot exceed available stock for item "{item_name}". Available stock: {available_stock}'
             }, status=status.HTTP_400_BAD_REQUEST)
-        
-        validated_items.append((approved_item, it_qty))
+
+        pending_by_doc[doc_key] = already_queued + it_qty
+        validated_items.append((item_doc, it_qty))
 
     # Get or create the usage detail for the date
     usage_detail, created = Stores_LabUsedQtyDetail.objects.get_or_create(
@@ -2176,18 +2243,32 @@ def stores_daily_usage_items(request):
 
     formatted_date = str(used_date)[:10]
 
-    for approved_item, it_qty in validated_items:
-        # 1) Update cumulative used_qty on Stores_LabApprovedItem
-        approved_item.used_qty = (approved_item.used_qty or 0) + it_qty
-        approved_item.lastmodified_by = employee_id
-        approved_item.save()
+    for item_doc, it_qty in validated_items:
+        # 1) Increment approved_quantity in hospital_itemmaster by item_id, department, outlet_code, hospital_code, branch_code
+        hospital_itemmaster.update_one(
+            {
+                "_id": item_doc["_id"],
+                "item_id": item_doc.get("item_id"),
+                "department": "DEPT002",
+                "outlet_code": item_doc.get("outlet_code"),
+                "hospital_code": item_doc.get("hospital_code"),
+                "branch_code": item_doc.get("branch_code"),
+            },
+            {
+                "$inc": {"approved_quantity": it_qty},
+                "$set": {
+                    "lastmodified_by": employee_id,
+                    "lastmodified_date": datetime.now(),
+                },
+            },
+        )
 
-        # 2) Always store each usage entry separately into usage_detail items list with date
+        # 2) Store each usage entry into usage_detail items list with date
         existing_items.append({
             'date': formatted_date,
-            'item_id': approved_item.item_id,
-            'name': approved_item.name,
-            'hsn': approved_item.hsn,
+            'item_id': item_doc.get('item_id'),
+            'name': item_doc.get('itemName') or item_doc.get('name') or '',
+            'hsn': item_doc.get('hsn') or '',
             'used_qty': it_qty,
             'created_by': employee_id,
             'lastmodified_by': employee_id,
@@ -2199,7 +2280,6 @@ def stores_daily_usage_items(request):
 
     # Direct PyMongo update to ensure native BSON Array of Objects in MongoDB, bypassing Djongo JSONField stringification
     try:
-        from ..dbcollection import hms_db
         hms_db["hospital_stores_labusedqtydetail"].update_one(
             {"$or": [{"date": usage_detail.date}, {"date": used_date}]},
             {"$set": {"items": existing_items}}
@@ -2209,7 +2289,10 @@ def stores_daily_usage_items(request):
 
     return Response({
         'message': 'Usage recorded successfully',
-        'processed_count': len(validated_items)
+        'processed_count': len(validated_items),
+        'hospital_code': hospital_code,
+        'branch_code': branch_code,
+        'outlet_code': auth_outlet,
     })
 
 
@@ -2275,7 +2358,10 @@ def stores_lab_used_qty_report(request):
             doc_date_raw = doc.get('date')
             doc_date_str = ""
             if isinstance(doc_date_raw, datetime):
-                doc_date_str = doc_date_raw.strftime('%Y-%m-%d')
+                import pytz
+                ist_tz = pytz.timezone("Asia/Kolkata")
+                dt_u = pytz.utc.localize(doc_date_raw) if doc_date_raw.tzinfo is None else doc_date_raw
+                doc_date_str = dt_u.astimezone(ist_tz).strftime('%Y-%m-%d')
             elif isinstance(doc_date_raw, dict) and '$date' in doc_date_raw:
                 doc_date_str = str(doc_date_raw['$date'])[:10]
             elif doc_date_raw:

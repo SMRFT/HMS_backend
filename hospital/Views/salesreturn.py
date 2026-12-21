@@ -36,10 +36,33 @@ from .dbcollection import get_employee_name_by_id
 @permission_classes([HasRoleAndDataPermission])
 def get_salesreturn_details(request):
     try:
+        data = request.data
+        hospital_code = data.get("auth-hospital-code")
+        branch_code   = data.get("auth-branch-code")
+        outlet_code   = data.get("auth-outlet-code")
+
+        if isinstance(hospital_code, (list, tuple)):
+            hospital_code = hospital_code[0] if hospital_code else None
+        if isinstance(branch_code, (list, tuple)):
+            branch_code = branch_code[0] if branch_code else None
+
         from_date = request.GET.get("from_date")
         to_date   = request.GET.get("to_date")
 
         qs = SalesReturn.objects.all()
+        if hospital_code:
+            qs = qs.filter(hospital_code=hospital_code)
+        if branch_code:
+            qs = qs.filter(branch_code=branch_code)
+        if outlet_code:
+            if isinstance(outlet_code, (list, tuple)):
+                cleaned_outlets = [str(o).strip() for o in outlet_code if o]
+                if len(cleaned_outlets) == 1:
+                    qs = qs.filter(outlet_code=cleaned_outlets[0])
+                elif cleaned_outlets:
+                    qs = qs.filter(outlet_code__in=cleaned_outlets)
+            else:
+                qs = qs.filter(outlet_code=str(outlet_code).strip())
 
         # ✅ FIX 1: Proper datetime filtering (NO __date)
         if from_date and to_date:
@@ -71,7 +94,21 @@ def get_salesreturn_details(request):
 
         # ✅ Collect IDs
         uhids = {r.uhid for r in records if r.uhid}
+        bill_nos = {r.bill_no for r in records if r.bill_no}
         created_by_ids = {r.created_by for r in records if r.created_by} | {r.pharmacist_id for r in records if r.pharmacist_id}
+
+        bill_payment_map = {}
+        if bill_nos:
+            try:
+                from .dbcollection import pharmacy_billing_collection
+                for b_doc in pharmacy_billing_collection.find(
+                    {"bill_no": {"$in": list(bill_nos)}},
+                    {"bill_no": 1, "payment_mode": 1, "_id": 0}
+                ):
+                    if b_doc.get("bill_no") and b_doc.get("payment_mode"):
+                        bill_payment_map[b_doc["bill_no"]] = b_doc["payment_mode"]
+            except Exception:
+                pass
 
         # ✅ Patient Lookup
         patient_map = {}
@@ -210,6 +247,15 @@ def get_salesreturn_details(request):
                 except Exception:
                     formatted_dt = str(r.return_bill_date)[:19]
 
+            pay_mode = bill_payment_map.get(r.bill_no) or r.PaymentType or ""
+            pay_mode_lower = str(pay_mode).strip().lower()
+            if pay_mode_lower == "credit":
+                display_mode = "Credit"
+            elif pay_mode_lower == "cash":
+                display_mode = "Cash Return"
+            else:
+                display_mode = pay_mode or "Cash Return"
+
             data.append({
                 "return_bill_no":   r.return_bill_no,
                 "return_bill_date": r.return_bill_date,
@@ -219,7 +265,8 @@ def get_salesreturn_details(request):
                 "return_amount":    r.return_amount,
                 "status":           r.status,
                 "bill_type":        r.bill_type,
-                "mode": "Cash Return" if r.PaymentType == "Cash" else "IP Credit",
+                "payment_mode":     pay_mode,
+                "mode":             display_mode,
                 "patient_name":     patient_map.get(r.uhid, ""),
                 "pharmacist_name":  user_display,
                 "created_by":       user_display,
@@ -449,7 +496,7 @@ def salesreturn_get_patientdetails(request):
         # Prioritize patient with pharmacy bills in the last 90 days
         client, db = _get_db()
         bill_col = db["hospital_pharmacybilling"]
-        cutoff_date = datetime.utcnow() - timedelta(days=90)
+        cutoff_date = datetime.utcnow() - timedelta(days=30)
         patient_bills_map = {}
         uhid_list = [p.uhid for p in matching_patients if p.uhid]
         if uhid_list:
@@ -502,10 +549,38 @@ def _convert_decimal(val):
 
 
 
+def _allowed_billing_statuses_for_outlet(outlet_code):
+    """Return allowed billing_status values for sales return based on outlet_code."""
+    if isinstance(outlet_code, (list, tuple)):
+        statuses = []
+        for o in outlet_code:
+            if o:
+                statuses.extend(_allowed_billing_statuses_for_outlet(o))
+        return list(dict.fromkeys(statuses)) or ["Paid", "paid", "Billed", "billed", "Completed", "completed"]
+
+    oc = str(outlet_code or "").strip().upper()
+    if oc == "OLET001":
+        return ["Billed", "billed"]
+    if oc == "OLET002":
+        return ["Paid", "paid"]
+    return ["Paid", "paid", "Billed", "billed", "Completed", "completed"]
+
+
 @api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
 def salesreturn_get_uhid_bills(request):
     try:
-        uhid_input = request.GET.get("uhid", "").strip()
+        data = request.data
+        hospital_code = data.get("auth-hospital-code")
+        branch_code   = data.get("auth-branch-code")
+        outlet_code   = data.get("auth-outlet-code")
+
+        if isinstance(hospital_code, (list, tuple)):
+            hospital_code = hospital_code[0] if hospital_code else None
+        if isinstance(branch_code, (list, tuple)):
+            branch_code = branch_code[0] if branch_code else None
+
+        uhid_input = (request.GET.get("uhid") or request.GET.get("bill_no") or "").strip()
  
         if not uhid_input:
             return Response({
@@ -516,7 +591,7 @@ def salesreturn_get_uhid_bills(request):
         client, db = _get_db()
         bill_col = db["hospital_pharmacybilling"]
  
-        cutoff_date = datetime.utcnow() - timedelta(days=90)
+        cutoff_date = datetime.utcnow() - timedelta(days=30)
 
         # Build patterns matching Pharmacy billing UHID search logic
         clean_uhid = str(uhid_input).strip()
@@ -581,12 +656,27 @@ def salesreturn_get_uhid_bills(request):
                 or_clauses.append({"uhid": {"$regex": esc, "$options": "i"}})
 
             or_clauses.append({"inpatient_number": {"$regex": esc, "$options": "i"}})
+            or_clauses.append({"bill_no": {"$regex": esc, "$options": "i"}})
 
+        allowed_statuses = _allowed_billing_statuses_for_outlet(outlet_code)
         query = {
             "$or": or_clauses,
-            "billing_status":  {"$in": ["Paid", "paid", "Billed", "billed", "Completed", "completed"]},
+            "billing_status":  {"$in": allowed_statuses},
             "bill_date":       {"$gte": cutoff_date},
         }
+        if hospital_code:
+            query["hospital_code"] = hospital_code
+        if branch_code:
+            query["branch_code"] = branch_code
+        if outlet_code:
+            if isinstance(outlet_code, (list, tuple)):
+                cleaned_outlets = [str(o).strip() for o in outlet_code if o]
+                if len(cleaned_outlets) == 1:
+                    query["outlet_code"] = cleaned_outlets[0]
+                elif cleaned_outlets:
+                    query["outlet_code"] = {"$in": cleaned_outlets}
+            else:
+                query["outlet_code"] = str(outlet_code).strip()
  
         bills_cursor = bill_col.find(
             query,
@@ -623,9 +713,16 @@ def salesreturn_get_uhid_bills(request):
  
         client.close()
  
+        if len(bills) == 0:
+            return Response({
+                "status":  "success",
+                "message": "No bills found within the last 30 days in this outlet.",
+                "data":    [],
+            }, status=status.HTTP_200_OK)
+
         return Response({
             "status":  "success",
-            "message": f"{len(bills)} bill(s) found within the last 90 days.",
+            "message": f"{len(bills)} bill(s) found within the last 30 days.",
             "data":    bills,
         }, status=status.HTTP_200_OK)
  
@@ -676,7 +773,7 @@ def get_salesreturn_billdetails(request):
         # =========================
         # ✅ AUTH CODES
         # =========================
-        employee_id   = data.get("auth-user-id")
+    
         hospital_code = data.get("auth-hospital-code")
         branch_code   = data.get("auth-branch-code")
         outlet_code   = data.get("auth-outlet-code")
@@ -684,9 +781,10 @@ def get_salesreturn_billdetails(request):
         # =========================
         # ✅ FETCH BILL
         # =========================
+        allowed_statuses = _allowed_billing_statuses_for_outlet(outlet_code)
         bill_query = {
             "bill_no": str(bill_no).strip(),
-            "billing_status": {"$in": ["Paid", "paid", "Billed", "billed", "Completed", "completed"]}
+            "billing_status": {"$in": allowed_statuses}
         }
         if hospital_code:
             bill_query["hospital_code"] = hospital_code
@@ -694,9 +792,19 @@ def get_salesreturn_billdetails(request):
             bill_query["branch_code"] = branch_code
 
         if outlet_code:
-            bill = bill_collection.find_one({**bill_query, "outlet_code": outlet_code})
+            if isinstance(outlet_code, (list, tuple)):
+                cleaned_outlets = [str(o).strip() for o in outlet_code if o]
+                outlet_filter = cleaned_outlets[0] if len(cleaned_outlets) == 1 else ({"$in": cleaned_outlets} if cleaned_outlets else None)
+            else:
+                outlet_filter = str(outlet_code).strip()
+            bill = bill_collection.find_one({**bill_query, "outlet_code": outlet_filter}) if outlet_filter else bill_collection.find_one(bill_query)
             if not bill:
-                bill = bill_collection.find_one(bill_query)
+                other_outlet_bill = bill_collection.find_one(bill_query, {"_id": 1, "outlet_code": 1})
+                if other_outlet_bill:
+                    return Response({
+                        "status": "error",
+                        "message": f"Bill {bill_no} is not available in this outlet."
+                    }, status=status.HTTP_404_NOT_FOUND)
         else:
             bill = bill_collection.find_one(bill_query)
 
@@ -708,8 +816,8 @@ def get_salesreturn_billdetails(request):
             }, status=status.HTTP_404_NOT_FOUND)
 
         # =========================
-        # ✅ BILL DATE VALIDATION (90 DAYS)
-        # Must be within 90 days from TODAY going backwards
+        # ✅ BILL DATE VALIDATION (30 DAYS)
+        # Must be within 30 days from TODAY going backwards
         # =========================
         bill_date = bill.get("bill_date")
 
@@ -726,15 +834,15 @@ def get_salesreturn_billdetails(request):
         # Normalize to date-only (strip time) for fair day comparison
         current_date  = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
         bill_date_day = bill_date.replace(hour=0, minute=0, second=0, microsecond=0)
-        allowed_from  = current_date - timedelta(days=90)
+        allowed_from  = current_date - timedelta(days=30)
 
         if bill_date_day < allowed_from:
             return Response({
                 "status": "error",
                 "message": (
                     f"Sales return is not allowed. Bill dated "
-                    f"{bill_date_day.strftime('%d-%m-%Y')} is older than 90 days. "
-                    f"Returns are accepted only within 90 days from the bill date."
+                    f"{bill_date_day.strftime('%d-%m-%Y')} is older than 30 days. "
+                    f"Returns are accepted only within 30 days from the bill date."
                 )
             }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -807,6 +915,34 @@ def get_salesreturn_billdetails(request):
         items_data          = []
         partial_return_count = len(fully_returned_keys)   # how many lines were excluded
 
+        def _item_post_discount_total(it):
+            try:
+                c_val = float(it.get("calculated_price") or 0)
+                t_val = float(it.get("total") or 0)
+                d_val = float(it.get("discount_amount") or 0)
+            except (ValueError, TypeError):
+                return 0.0
+            if t_val > 0:
+                if d_val > 0 and c_val > 0 and abs(t_val - c_val) < 0.01:
+                    return max(0.0, c_val - d_val)
+                return t_val
+            return max(0.0, c_val - d_val)
+
+        sum_item_totals = sum(
+            _item_post_discount_total(it)
+            for it in medicine_particulars
+            if not it.get("is_deleted")
+        )
+        try:
+            bill_net_amt = float(convert_decimal(bill.get("net_amount") or 0) or 0)
+        except (ValueError, TypeError):
+            bill_net_amt = 0.0
+        net_scale = (
+            (bill_net_amt / sum_item_totals)
+            if (bill_net_amt > 0 and sum_item_totals > 0 and (sum_item_totals - bill_net_amt) > 0.5)
+            else 1.0
+        )
+
         for item in medicine_particulars:
             item_id = item.get("item_id")
             batch   = item.get("batch_number")
@@ -828,13 +964,8 @@ def get_salesreturn_billdetails(request):
             billed_qty       = summary.get("billed_qty",    parsed_qty)
             total_returned   = summary.get("total_returned", 0.0)
 
-            # Pro-rate item total (post-discount) to the remaining qty; fallback to calculated_price
-            try:
-                calc_val = float(item.get("calculated_price") or 0)
-                tot_val = float(item.get("total") or 0)
-                original_calc_price = tot_val if tot_val > 0 else calc_val
-            except (ValueError, TypeError):
-                original_calc_price = 0.0
+            # Pro-rate net discounted item total to the remaining qty
+            original_calc_price = _item_post_discount_total(item) * net_scale
 
             per_unit_price      = (original_calc_price / billed_qty) if billed_qty > 0 else 0.0
             remaining_calc_price = round(per_unit_price * remaining_qty, 2)

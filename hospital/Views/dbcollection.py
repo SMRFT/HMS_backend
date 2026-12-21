@@ -53,6 +53,7 @@ stores_intent_dept_approval_collection = hms_db["hospital_storesintentdepartment
 hospital_CardPaymentList = hms_db["hospital_CardPaymentList"]
 salesreturn_collection   = hms_db["hospital_salesreturn"]
 hospital_wardrequest = hms_db["hospital_wardrequest"]
+hospital_itemmaster = hms_db["hospital_itemmaster"]
 
 import re
 
