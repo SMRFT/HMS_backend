@@ -25,6 +25,14 @@ class IsHMSAuthenticated(BasePermission):
         if not token:
             return False
 
+        portal_secret = (os.getenv("ABDM_PORTAL_JWT_SECRET") or "").strip()
+        if portal_secret:
+            try:
+                jwt.decode(token, portal_secret, algorithms=["HS256"], options={"verify_aud": False})
+                return True
+            except Exception:
+                pass
+
         pub_key = os.getenv("GLOBAL_PUBLIC_KEY")
         if pub_key:
             try:
