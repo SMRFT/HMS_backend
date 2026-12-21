@@ -507,14 +507,12 @@ def pharmacy_item_view(request, pk=None):
             search = str(request.GET.get("search", "") or request.GET.get("q", "")).strip()
             if search:
                 clean_s = re.escape(search)
-                clean_u = re.escape(search.upper())
-                # Anchored prefix: strictly matches items starting with search using B-tree index
-                prefix_reg = {"$regex": f"^{clean_u}"}
+                contains_reg = {"$regex": clean_s, "$options": "i"}
                 _, db = get_hms_db()
 
                 # Look up matching categories in hospital_pharmacycategory by name
                 matched_cats = list(db["hospital_pharmacycategory"].find(
-                    {"category_name": prefix_reg},
+                    {"category_name": contains_reg},
                     {"category_id": 1, "category_name": 1}
                 ).limit(20))
                 cat_ids_for_search = []
@@ -527,31 +525,14 @@ def pharmacy_item_view(request, pk=None):
                     if mc.get("category_name"):
                         cat_ids_for_search.append(mc.get("category_name"))
 
-                # Look up matching compositions in hospital_chemicalcomposition by name
-                matched_comps = list(db["hospital_chemicalcomposition"].find(
-                    {"composition_name": prefix_reg},
-                    {"composition_id": 1, "composition_name": 1}
-                ).limit(20))
-                comp_ids_for_search = []
-                for mcp in matched_comps:
-                    cpid = mcp.get("composition_id")
-                    if cpid is not None:
-                        comp_ids_for_search.append(str(cpid).strip())
-                        if str(cpid).strip().isdigit():
-                            comp_ids_for_search.append(int(str(cpid).strip()))
-                    if mcp.get("composition_name"):
-                        comp_ids_for_search.append(mcp.get("composition_name"))
-
                 or_clauses = [
-                    {"item_name": prefix_reg},
-                    {"item_code": prefix_reg},
-                    {"brand_name": prefix_reg},
-                    {"hsn": prefix_reg}
+                    {"item_name": contains_reg},
+                    {"item_code": contains_reg},
+                    {"brand_name": contains_reg},
+                    {"hsn": contains_reg}
                 ]
                 if cat_ids_for_search:
                     or_clauses.append({"category": {"$in": list(set(cat_ids_for_search))}})
-                if comp_ids_for_search:
-                    or_clauses.append({"chemical_composition": {"$in": list(set(comp_ids_for_search))}})
 
                 filter_q["$or"] = or_clauses
 
@@ -578,6 +559,30 @@ def pharmacy_item_view(request, pk=None):
                     if cname:
                         cat_match_values.append(cname)
                 filter_q["category"] = {"$in": list(set(cat_match_values))}
+
+            comp_param = str(request.GET.get("chemical_composition", "")).strip()
+            if comp_param:
+                comp_match_values = [comp_param]
+                if comp_param.isdigit():
+                    comp_match_values.append(int(comp_param))
+                _, db = get_hms_db()
+                matched_comps = list(db["hospital_chemicalcomposition"].find({
+                    "$or": [
+                        {"composition_id": int(comp_param) if comp_param.isdigit() else comp_param},
+                        {"composition_id": comp_param},
+                        {"composition_name": {"$regex": f"^{re.escape(comp_param)}$", "$options": "i"}}
+                    ]
+                }))
+                for mcp in matched_comps:
+                    cpid = mcp.get("composition_id")
+                    cpname = mcp.get("composition_name")
+                    if cpid is not None:
+                        comp_match_values.append(str(cpid).strip())
+                        if str(cpid).strip().isdigit():
+                            comp_match_values.append(int(str(cpid).strip()))
+                    if cpname:
+                        comp_match_values.append(cpname)
+                filter_q["chemical_composition"] = {"$in": list(set(comp_match_values))}
 
             def _enrich_pharmacy_items(docs):
                 if not docs:
@@ -2570,6 +2575,7 @@ def pharmacy_item_purchase_history(request):
                 "grn_number": 1,
                 "draft_number": 1,
                 "date": 1,
+                "created_date": 1,
                 "vendor_id": 1,
                 "vendor_name": 1,
                 "invoice_no": 1,
@@ -2615,16 +2621,20 @@ def pharmacy_item_purchase_history(request):
             vid = g.get("vendor_id")
             vname = vendor_map.get(vid) or vendor_map.get(str(vid)) or g.get("vendor_name") or str(vid or "—")
 
-            p_date_raw = g.get("date")
+            p_date_raw = g.get("date") or g.get("created_date")
             p_date_str = "—"
             p_date_sort = ""
+            grn_ymd = ""
             if p_date_raw:
                 if hasattr(p_date_raw, "strftime"):
                     p_date_str = p_date_raw.strftime("%d/%m/%Y")
                     p_date_sort = p_date_raw.strftime("%Y%m%d%H%M%S")
+                    grn_ymd = p_date_raw.strftime("%Y-%m-%d")
                 else:
                     p_date_str = str(p_date_raw)[:10]
                     p_date_sort = str(p_date_raw)
+                    grn_ymd = str(p_date_raw)[:10]
+            is_new_software_grn = bool(grn_ymd and grn_ymd >= "2026-11-15")
 
             inv_date_raw = g.get("invoice_date")
             inv_date_str = "—"
@@ -2650,16 +2660,9 @@ def pharmacy_item_purchase_history(request):
                 cur_id = itm.get("item_id")
                 itm_raw_name = itm.get("item_name") or itm.get("name") or itm.get("medicine_name") or ""
                 itm_name_clean = _norm_med_name(itm_raw_name)
-                id_matched = cur_id is not None and str(cur_id) in id_str_set
                 name_matched = bool(target_name_clean and itm_name_clean == target_name_clean)
-
-                # Guard against legacy/colliding item_id pointing to a completely different medicine in GRN
-                if not name_matched and id_matched and target_name_clean and itm_name_clean:
-                    itm_words = {w for w in itm_name_clean.split() if len(w) >= 3}
-                    if target_words:
-                        id_matched = bool(target_words & itm_words)
-                    else:
-                        id_matched = (itm_name_clean == target_name_clean)
+                # Old records up to 2026-11-14: match strictly by item_name only; from 2026-11-15 onwards: match by item_id (or name)
+                id_matched = bool(is_new_software_grn and cur_id is not None and str(cur_id) in id_str_set)
 
                 if id_matched or name_matched:
                     if vid and vname and vname != "—":

@@ -2028,7 +2028,7 @@ def admission_detail(request, ipNumber):
                 adm.is_admitted        = False
                 adm.lastmodified_by    = employee_id
                 adm.lastmodified_date  = _now_ist()
-                _save_admission(adm, rd, sd, ap, extra_fields=extra_sync or None)
+                _save_admission(adm, rd, sd, ap)
                 return JsonResponse({"success": True, "message": "Admission cancelled successfully"})
 
             # ── action=edit  (regular PUT with edit tracking) ─────────────────
