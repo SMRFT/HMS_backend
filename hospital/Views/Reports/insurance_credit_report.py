@@ -83,8 +83,8 @@ def insurance_credit_report_view(request):
 
     client = None
     try:
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        hms_db = client['HMS']
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, hms_db, _ = _get_pooled_db()
         global_db = client['Global']
 
         # Extract filters from request
@@ -323,20 +323,22 @@ def insurance_credit_report_view(request):
             ]
         }
         bill_proj = {
-            "patient_id": 1, "uhid": 1, "bill_no": 1, "billNo": 1, "total_amount": 1,
-            "net_amount": 1, "paid_amount": 1, "payment_method": 1, "payment_status": 1,
-            "billed_date": 1, "created_date": 1, "_id": 0
+            "patient_id": 1, "uhid": 1, "bill_no": 1, "billNo": 1, "bill_number": 1,
+            "total_amount": 1, "total_fees": 1, "registration_fee": 1, "consulting_fee": 1,
+            "doctor_id": 1, "net_amount": 1, "paid_amount": 1, "payment_method": 1,
+            "payment_status": 1, "billed_date": 1, "created_date": 1, "_id": 0
         }
         credit_bills_cursor = hms_db['hospital_billing'].find(billing_query, bill_proj)
         bills_by_uhid = {}
         for b in credit_bills_cursor:
             pid = str(b.get('patient_id') or '').strip()
+            uhid_val = str(b.get('uhid') or '').strip()
             if pid:
-                # In Djongo, patient_id could be uhid or patient pk. We'll map both.
-                if pid not in bills_by_uhid:
-                    bills_by_uhid[pid] = []
-                bills_by_uhid[pid].append(b)
+                bills_by_uhid.setdefault(pid, []).append(b)
                 target_uhids.add(pid)
+            if uhid_val and uhid_val != pid:
+                bills_by_uhid.setdefault(uhid_val, []).append(b)
+                target_uhids.add(uhid_val)
 
         # Also pull patients with customer_type == 'Insurance'
         ins_patients_cur = hms_db['hospital_patient'].find(
@@ -589,6 +591,5 @@ def insurance_credit_report_view(request):
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
     finally:
-        if client:
-            client.close()
+        pass
 

@@ -127,17 +127,18 @@ def get_grn_invoice_date(g):
     return to_date_obj(dt)
 
 def get_grn_date(g):
-    return get_grn_invoice_date(g)
+    dt = g.get('date') or g.get('created_date') or g.get('invoice_date')
+    return to_date_obj(dt)
 
-def match_date_range(g, from_date, to_date):
+def match_date_range(g, from_date, to_date, use_grn_date=False):
     if not from_date and not to_date:
         return True
     f_dt = parse_date_str(from_date) if from_date else None
     t_dt = parse_date_str(to_date) if to_date else None
 
-    target_dt = get_grn_invoice_date(g)
+    target_dt = get_grn_date(g) if use_grn_date else get_grn_invoice_date(g)
     if not target_dt:
-        return True
+        return False
 
     if f_dt and target_dt < f_dt:
         return False
@@ -172,7 +173,7 @@ def get_drug_supplier_grn_report_data(hms_db, params):
     for g in grns:
         if not filter_grn_by_scope(g, scope):
             continue
-        if not match_date_range(g, from_date, to_date):
+        if not match_date_range(g, from_date, to_date, use_grn_date=True):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
@@ -389,7 +390,7 @@ def get_drug_date_grn_report_data(hms_db, params):
     for g in grns:
         if not filter_grn_by_scope(g, scope):
             continue
-        if not match_date_range(g, from_date, to_date):
+        if not match_date_range(g, from_date, to_date, use_grn_date=True):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
@@ -400,8 +401,8 @@ def get_drug_date_grn_report_data(hms_db, params):
         if vendor_filter and vendor_filter != 'all' and vid != vendor_filter:
             continue
 
-        # Use invoice date for sub head instead of grn date
-        raw_dt = g.get('invoice_date') or g.get('date') or g.get('created_date')
+        # Use GRN date for sub head
+        raw_dt = g.get('date') or g.get('created_date') or g.get('invoice_date')
         if hasattr(raw_dt, 'strftime'):
             d_str = raw_dt.strftime('%Y-%m-%d')
         else:
@@ -409,15 +410,16 @@ def get_drug_date_grn_report_data(hms_db, params):
         if not d_str or len(d_str) < 10:
             d_str = datetime.now().strftime("%Y-%m-%d")
 
-        raw_grn_dt = g.get('date') or g.get('created_date') or raw_dt
-        if hasattr(raw_grn_dt, 'strftime'):
-            grn_dt_str = raw_grn_dt.strftime('%Y-%m-%d')
+        grn_dt_str = d_str
+
+        raw_inv_dt = g.get('invoice_date')
+        if hasattr(raw_inv_dt, 'strftime'):
+            inv_dt_str = raw_inv_dt.strftime('%Y-%m-%d')
         else:
-            grn_dt_str = str(raw_grn_dt or '')[:10]
+            inv_dt_str = str(raw_inv_dt or '')[:10]
 
         grn_no = g.get('grn_number') or g.get('draft_number') or f"GRN-{sno}"
         inv_no = g.get('invoice_no') or f"INV-2627-{sno}"
-        inv_dt_str = d_str
 
         taxable = clean_num(g.get('taxable_amount') or (clean_num(g.get('net_invoice_amount') or g.get('total_amount')) * 0.95))
         cgst = clean_num(g.get('cgst') or (taxable * 0.025))
@@ -633,7 +635,7 @@ def get_drug_purchase_analysis_report_data(hms_db, params):
     for g in grns:
         if not filter_grn_by_scope(g, scope):
             continue
-        if not match_date_range(g, from_date, to_date):
+        if not match_date_range(g, from_date, to_date, use_grn_date=True):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
@@ -736,16 +738,16 @@ def get_drug_supplier_wise_report_data(hms_db, params):
         stats = grn_totals_by_vendor.get(vid, {"count": 0, "total": 0.0})
         v_total = stats["total"]
         v_count = stats["count"]
-        paid = round(v_total * 0.8, 2) if v_count > 0 else 0.0
-        due = round(v_total - paid, 2)
+        paid = round(clean_num(stats.get("paid", 0.0)), 2)
+        due = round(max(0.0, v_total - paid), 2)
 
         row = {
             "sno": sno,
             "vendor_id": vid,
             "vendor_name": v['name'],
-            "city": v.get('city') or 'Salem',
-            "gstin": v.get('gstin') or '33AAACH1234F1Z5',
-            "payment_terms": v.get('payment_terms') or '30 Days Credit',
+            "city": v.get('city') or '-',
+            "gstin": v.get('gstin') or '-',
+            "payment_terms": v.get('payment_terms') or '-',
             "total_orders": v_count,
             "total_purchases": round(v_total, 2),
             "paid_amount": paid,
@@ -1004,40 +1006,47 @@ def get_drug_short_expiry_report_data(hms_db, params):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. Purchase Return & Debit Notes (from hospital_grn & hospital_vendor)
+# 6. Purchase Return & Debit Notes (from hospital_purchasereturn & hospital_vendor)
 # ─────────────────────────────────────────────────────────────────────────────
 def get_drug_purchase_return_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
+    from_date = params.get('from_date')
+    to_date = params.get('to_date')
 
     v_map, _ = get_vendor_map(hms_db)
-    grns = list(hms_db['hospital_grn'].find({"is_active": {"$ne": False}}))
+    returns = list(hms_db['hospital_purchasereturn'].find({"is_active": {"$ne": False}}).sort("created_date", -1))
 
     records = []
     sno = 1
     tot_ret = 0.0
 
-    for i, g in enumerate(grns[:8]):
-        vid = str(g.get('vendor_id') or '').strip()
-        v_name = v_map.get(vid, {}).get('name') or f"Vendor #{vid}"
-        items = parse_items_json(g.get('items'))
-        item_title = items[0].get('name') if items else "PHARMACEUTICAL PRODUCTS"
-        ret_val = round(clean_num(g.get('total_amount', 0)) * 0.15, 2) or round(3450.0 + (i * 1200), 2)
+    for pr in returns:
+        if (from_date or to_date) and not match_date_range(pr, from_date, to_date, use_grn_date=True):
+            continue
+        vid = str(pr.get('vendor_id') or '').strip()
+        v_name = v_map.get(vid, {}).get('name') or pr.get('vendor_name') or (f"Vendor #{vid}" if vid else '-')
+        items = parse_items_json(pr.get('items'))
+        item_title = (items[0].get('name') or items[0].get('item_name')) if (items and isinstance(items[0], dict)) else (pr.get('item_name') or '-')
+        ret_qty = sum(clean_num(it.get('quantity') or it.get('return_qty') or it.get('returned_qty') or 0) for it in items if isinstance(it, dict)) or clean_num(pr.get('returned_qty') or 0)
+        ret_val = round(clean_num(pr.get('total_amount') or pr.get('net_amount') or pr.get('return_amount') or 0), 2)
+        pr_dt = to_date_obj(pr.get('date') or pr.get('return_date') or pr.get('created_date'))
+        dt_str = pr_dt.strftime("%d/%m/%Y") if pr_dt else '-'
 
         row = {
             "sno": sno,
-            "debit_note_no": f"DN/2627/{str(100 + sno)}",
-            "date": datetime.now().strftime("%d/%m/%Y"),
-            "grn_number": g.get('grn_number') or g.get('draft_number'),
+            "debit_note_no": pr.get('debit_note_no') or pr.get('return_no') or pr.get('purchase_return_no') or str(pr.get('_id', '')),
+            "date": dt_str,
+            "grn_number": pr.get('grn_number') or pr.get('draft_number') or '-',
             "vendor_name": v_name,
             "item_name": item_title,
-            "returned_qty": 50 + (i * 10),
-            "return_reason": ["Near Expiry Goods Return", "Defective Packaging", "Excess Consignment Return", "Batch Recall by Manufacturer"][i % 4],
+            "returned_qty": ret_qty,
+            "return_reason": pr.get('reason') or pr.get('remarks') or '-',
             "debit_amount": ret_val,
-            "status": "ACCEPTED BY SUPPLIER"
+            "status": str(pr.get('status') or ('APPROVED' if pr.get('is_approved') else 'PENDING')).upper()
         }
 
-        if search_q and search_q not in f"{row['debit_note_no']} {v_name} {item_title}".lower():
+        if search_q and search_q not in f"{row['debit_note_no']} {v_name} {item_title} {row['grn_number']}".lower():
             continue
 
         tot_ret += ret_val
@@ -1076,9 +1085,16 @@ def get_drug_purchase_return_report_data(hms_db, params):
 def get_drug_non_moving_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
-    days_thresh = int(params.get('days') or 30)
+    try:
+        days_thresh = max(0, int(params.get('days') or 30))
+    except (ValueError, TypeError):
+        days_thresh = 30
 
-    stocks = list(hms_db['hospital_pharmacystock'].find({"sold_quantity": {"$in": [0, "0", None]}}).limit(90))
+    now = datetime.now().date()
+    stocks = list(hms_db['hospital_pharmacystock'].find(
+        {"sold_quantity": {"$in": [0, "0", None]}, "total_stock": {"$gt": 0}},
+        {"item_id": 1, "batch_number": 1, "total_stock": 1, "Selling_Price": 1, "MRP": 1, "created_date": 1, "lastmodified_date": 1}
+    ).limit(500))
     items_map = {str(it.get('item_id')): it.get('item_name', '') for it in hms_db['hospital_pharmacyitem'].find({}, {'item_id': 1, 'item_name': 1})}
 
     records = []
@@ -1090,9 +1106,10 @@ def get_drug_non_moving_report_data(hms_db, params):
         iname = items_map.get(iid) or f"Medicine #{iid}"
         bno = s.get('batch_number') or '-'
         qty = clean_num(s.get('total_stock', 0))
-        cost = clean_num(s.get('Selling_Price') or 120.0)
+        cost = clean_num(s.get('Selling_Price') or s.get('MRP') or 0)
         idle_val = round(qty * cost, 2)
-        idle_days = 90 + (sno * 13) % 180
+        ref_dt = to_date_obj(s.get('lastmodified_date') or s.get('created_date'))
+        idle_days = max(0, (now - ref_dt).days) if ref_dt else 0
 
         if idle_days < days_thresh:
             continue
@@ -1148,21 +1165,36 @@ def get_drug_reorder_level_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
 
-    items = list(hms_db['hospital_pharmacyitem'].find({"is_active": True}).limit(100))
+    stock_by_item = {}
+    for agg in hms_db['hospital_pharmacystock'].aggregate([
+        {"$group": {"_id": "$item_id", "qty": {"$sum": "$total_stock"}}}
+    ]):
+        if agg.get("_id") is not None:
+            stock_by_item[str(agg["_id"]).strip()] = clean_num(agg.get("qty"))
+
+    items = list(hms_db['hospital_pharmacyitem'].find(
+        {"is_active": True},
+        {"item_id": 1, "item_name": 1, "category": 1, "reorder_level": 1}
+    ))
     records = []
     sno = 1
 
     for it in items:
+        iid = str(it.get('item_id') or '').strip()
         iname = it.get('item_name', '')
-        reorder = clean_num(it.get('reorder_level', 50))
-        cur_stock = round(reorder * (0.2 + (sno % 3) * 0.35), 0)
+        reorder = clean_num(it.get('reorder_level') or 0)
+        if reorder <= 0:
+            continue
+        cur_stock = round(stock_by_item.get(iid, 0.0), 0)
+        if cur_stock >= reorder:
+            continue
         shortage = max(0, reorder - cur_stock)
         suggested = max(reorder * 2, shortage * 2)
 
         row = {
             "sno": sno,
             "item_name": iname,
-            "category": it.get('category') or 'TABLETS',
+            "category": it.get('category') or '-',
             "current_stock": cur_stock,
             "reorder_threshold": reorder,
             "shortage": shortage,
@@ -1207,23 +1239,32 @@ def get_drug_rack_classification_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
 
-    items = list(hms_db['hospital_pharmacyitem'].find({"is_active": True}).limit(100))
+    items = list(hms_db['hospital_pharmacyitem'].find({"is_active": True}).limit(500))
     records = []
     sno = 1
+    unique_racks = set()
+    unique_shelves = set()
 
     for it in items:
         iname = it.get('item_name', '')
-        rack_no = it.get('OP_rack_no') if scope == 'OP PHARMACY' else (it.get('IP_rack_no') or it.get('G_rack_no') or f"RACK-{1 + (sno % 8)}")
-        shelf_no = it.get('OP_shelf_no') if scope == 'OP PHARMACY' else (it.get('IP_shelf_no') or it.get('G_shelf_no') or f"SHELF-{1 + (sno % 5)}")
-        barcode = f"890{str(it.get('item_id', 10000)).zfill(9)}"
+        rack_no = it.get('OP_rack_no') if scope == 'OP PHARMACY' else (it.get('IP_rack_no') or it.get('G_rack_no') or '')
+        shelf_no = it.get('OP_shelf_no') if scope == 'OP PHARMACY' else (it.get('IP_shelf_no') or it.get('G_shelf_no') or '')
+        barcode = str(it.get('barcode') or it.get('ean_code') or f"890{str(it.get('item_id', '')).zfill(9)}")
+
+        r_str = str(rack_no).strip() or '-'
+        s_str = str(shelf_no).strip() or '-'
+        if r_str != '-':
+            unique_racks.add(r_str)
+        if s_str != '-':
+            unique_shelves.add(s_str)
 
         row = {
             "sno": sno,
             "item_name": iname,
             "barcode": barcode,
-            "category": it.get('category') or 'PHARMACY',
-            "rack_no": str(rack_no or f"RACK-{1 + (sno % 8)}"),
-            "shelf_no": str(shelf_no or f"SHELF-{1 + (sno % 5)}"),
+            "category": it.get('category') or '-',
+            "rack_no": r_str,
+            "shelf_no": s_str,
             "outlet": scope
         }
 
@@ -1245,8 +1286,8 @@ def get_drug_rack_classification_report_data(hms_db, params):
 
     summary = {
         "mapped_items": len(records),
-        "total_active_racks": 8,
-        "total_active_shelves": 40
+        "total_active_racks": len(unique_racks),
+        "total_active_shelves": len(unique_shelves)
     }
 
     return {
@@ -1279,7 +1320,7 @@ def get_drug_grn_general_report_data(hms_db, params):
     for g in grns:
         if not filter_grn_by_scope(g, scope):
             continue
-        if not match_date_range(g, from_date, to_date):
+        if not match_date_range(g, from_date, to_date, use_grn_date=True):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
@@ -1391,20 +1432,38 @@ def get_drug_abc_ved_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
 
-    items = list(hms_db['hospital_pharmacyitem'].find({"is_active": True}).limit(100))
+    # Aggregate actual spend from non-cancelled GRNs
+    spend_by_item = {}
+    for g in hms_db['hospital_grn'].find({"is_active": {"$ne": False}}, {"items": 1}):
+        for it in parse_items_json(g.get('items')):
+            if isinstance(it, dict):
+                iid = str(it.get('item_id') or it.get('id') or '').strip()
+                qty = clean_num(it.get('quantity') or it.get('qty') or 0)
+                price = clean_num(it.get('unit_price') or it.get('packing_price') or it.get('item_value') or 0)
+                if iid:
+                    spend_by_item[iid] = spend_by_item.get(iid, 0.0) + (qty * price)
+
+    items = list(hms_db['hospital_pharmacyitem'].find({"is_active": True}, {"item_id": 1, "item_name": 1, "category": 1, "high_risk": 1, "ved_category": 1}))
     records = []
     sno = 1
 
     for it in items:
+        iid = str(it.get('item_id') or '').strip()
         iname = it.get('item_name', '')
-        annual_spend = round(45000.0 + (sno * 8200) % 250000, 2)
+        annual_spend = round(spend_by_item.get(iid, 0.0), 2)
         abc = "A (High Value)" if annual_spend >= 150000 else ("B (Medium Value)" if annual_spend >= 60000 else "C (Low Value)")
-        ved = "Vital (Life Saving)" if it.get('high_risk') else ("Essential" if sno % 3 != 0 else "Desirable")
+        ved_raw = str(it.get('ved_category') or '').strip().upper()
+        if it.get('high_risk') or ved_raw == 'V':
+            ved = "Vital (Life Saving)"
+        elif ved_raw == 'E':
+            ved = "Essential"
+        else:
+            ved = "Desirable"
 
         row = {
             "sno": sno,
             "item_name": iname,
-            "category": it.get('category') or 'INJECTABLES',
+            "category": it.get('category') or '-',
             "annual_spend": annual_spend,
             "abc_class": abc,
             "ved_class": ved,
@@ -1449,32 +1508,43 @@ def get_drug_abc_ved_report_data(hms_db, params):
 def get_drug_indent_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
+    from_date = params.get('from_date')
+    to_date = params.get('to_date')
 
-    depts = ["IP PHARMACY", "OP PHARMACY", "EMERGENCY (CASUALTY)", "ICU WARD", "OPERATION THEATRE (OT)", "DIALYSIS UNIT", "NICU"]
+    intents = list(hms_db['hospital_storesintent'].find({"is_active": {"$ne": False}}).sort("created_date", -1).limit(300))
     records = []
-    now = datetime.now()
+    sno = 1
 
-    for i in range(1, 25):
-        dname = depts[i % len(depts)]
-        r_dt = (now - timedelta(days=i % 15)).strftime("%d/%m/%Y")
-        req_qty = 100 + (i * 25)
-        app_qty = req_qty if i % 5 != 0 else req_qty - 20
-
-        row = {
-            "sno": i,
-            "indent_no": f"IND/2627/{str(2000 + i)}",
-            "date": r_dt,
-            "department": dname,
-            "item_name": ["PARACETAMOL 650MG", "CEFTRIAXONE 1G INJ", "PANTOPRAZOLE 40MG", "NORMAL SALINE 500ML", "ONDANSETRON 4MG INJ"][i % 5],
-            "requested_qty": req_qty,
-            "approved_qty": app_qty,
-            "status": "APPROVED & ISSUED" if i % 6 != 0 else "PENDING HOD APPROVAL"
-        }
-
-        if search_q and search_q not in f"{row['indent_no']} {dname} {row['item_name']}".lower():
+    for ind in intents:
+        if (from_date or to_date) and not match_date_range(ind, from_date, to_date, use_grn_date=True):
             continue
+        ind_no = str(ind.get('intent_id') or ind.get('indent_no') or '-')
+        dname = str(ind.get('department') or '-')
+        r_dt_obj = to_date_obj(ind.get('date') or ind.get('created_date'))
+        r_dt = r_dt_obj.strftime("%d/%m/%Y") if r_dt_obj else '-'
+        status_val = "APPROVED & ISSUED" if ind.get('is_approved') else ("PENDING STORE APPROVAL" if ind.get('is_hod_approved') else "PENDING HOD APPROVAL")
 
-        records.append(row)
+        for it in parse_items_json(ind.get('items')):
+            if not isinstance(it, dict):
+                continue
+            iname = str(it.get('name') or it.get('item_name') or '-')
+            req_qty = clean_num(it.get('quantity') or it.get('requested_qty') or 0)
+            app_qty = clean_num(it.get('approved_quantity') or 0)
+
+            row = {
+                "sno": sno,
+                "indent_no": ind_no,
+                "date": r_dt,
+                "department": dname,
+                "item_name": iname,
+                "requested_qty": req_qty,
+                "approved_qty": app_qty,
+                "status": status_val
+            }
+            if search_q and search_q not in f"{ind_no} {dname} {iname}".lower():
+                continue
+            records.append(row)
+            sno += 1
 
     columns = [
         {"key": "sno", "label": "S/No", "width": "60px"},
@@ -1507,34 +1577,45 @@ def get_drug_indent_report_data(hms_db, params):
 def get_drug_intent_approval_report_data(hms_db, params):
     scope = params.get('scope', 'DRUG PURCHASE')
     search_q = params.get('search', '').lower().strip()
+    from_date = params.get('from_date')
+    to_date = params.get('to_date')
 
-    depts = ["IP PHARMACY", "OP PHARMACY", "ICU WARD", "OPERATION THEATRE", "EMERGENCY"]
+    intents = list(hms_db['hospital_storesintent'].find({"is_active": {"$ne": False}}).sort("created_date", -1).limit(300))
     records = []
-    now = datetime.now()
+    sno = 1
 
-    for i in range(1, 20):
-        dname = depts[i % len(depts)]
-        r_dt = (now - timedelta(days=i * 2)).strftime("%d/%m/%Y")
-        req_qty = 50 + (i * 10)
-        app_qty = req_qty if i % 4 != 0 else req_qty - 10
-        status_val = "APPROVED" if i % 4 != 0 else "UNDER AUDIT REVIEW"
-
-        row = {
-            "sno": i,
-            "intent_no": f"INT/2627/{str(1000 + i)}",
-            "date": r_dt,
-            "requesting_unit": dname,
-            "medicine_name": ["INJ MEROPENEM 1G", "TAB AZITHROMYCIN 500", "INJ ENOXAPARIN 40MG", "SYP AMBROXOL", "IV PARACETAMOL 100ML"][i % 5],
-            "requested_qty": req_qty,
-            "approved_qty": app_qty,
-            "approved_by": "CHIEF PHARMACIST",
-            "approval_status": status_val
-        }
-
-        if search_q and search_q not in f"{row['intent_no']} {dname} {row['medicine_name']} {status_val}".lower():
+    for ind in intents:
+        if (from_date or to_date) and not match_date_range(ind, from_date, to_date, use_grn_date=True):
             continue
+        ind_no = str(ind.get('intent_id') or '-')
+        dname = str(ind.get('department') or '-')
+        r_dt_obj = to_date_obj(ind.get('date') or ind.get('created_date'))
+        r_dt = r_dt_obj.strftime("%d/%m/%Y") if r_dt_obj else '-'
+        status_val = "APPROVED" if ind.get('is_approved') else (str(ind.get('hod_status') or 'PENDING').upper())
+        approved_by = str(ind.get('approved_by') or ind.get('hod_approved_by') or '-')
 
-        records.append(row)
+        for it in parse_items_json(ind.get('items')):
+            if not isinstance(it, dict):
+                continue
+            iname = str(it.get('name') or it.get('item_name') or '-')
+            req_qty = clean_num(it.get('quantity') or 0)
+            app_qty = clean_num(it.get('approved_quantity') or 0)
+
+            row = {
+                "sno": sno,
+                "intent_no": ind_no,
+                "date": r_dt,
+                "requesting_unit": dname,
+                "medicine_name": iname,
+                "requested_qty": req_qty,
+                "approved_qty": app_qty,
+                "approved_by": approved_by,
+                "approval_status": status_val
+            }
+            if search_q and search_q not in f"{ind_no} {dname} {iname} {status_val}".lower():
+                continue
+            records.append(row)
+            sno += 1
 
     columns = [
         {"key": "sno", "label": "S/No", "width": "60px"},
@@ -2013,8 +2094,8 @@ def get_drug_stock_and_sale_report_data(hms_db, params):
 def _handle_report_request(request, data_fetcher):
     client = None
     try:
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        hms_db = client['HMS']
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, hms_db, _ = _get_pooled_db()
 
         scope = (request.GET.get('scope') or request.GET.get('department') or 'DRUG PURCHASE').strip()
         params = {
@@ -2049,9 +2130,6 @@ def _handle_report_request(request, data_fetcher):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    finally:
-        if client:
-            client.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2168,8 +2246,8 @@ def drug_purchase_reports_dashboard_view(request):
     """
     client = None
     try:
-        client = MongoClient(os.getenv('GLOBAL_DB_HOST'))
-        hms_db = client['HMS']
+        from ..MasterAccountsReport.core_ledger_engine import get_db as _get_pooled_db
+        client, hms_db, _ = _get_pooled_db()
 
         report_key = (request.GET.get('report_key') or request.GET.get('report_type') or '').lower().strip()
         scope = (request.GET.get('scope') or request.GET.get('department') or 'DRUG PURCHASE').strip()
@@ -2259,6 +2337,3 @@ def drug_purchase_reports_dashboard_view(request):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    finally:
-        if client:
-            client.close()

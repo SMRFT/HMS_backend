@@ -11,8 +11,14 @@ Strict UHID vs IP Number separation. Full mathematical tally.
 from pymongo import MongoClient
 from datetime import datetime, date, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+import copy
+import json
 import os
+import threading
 import time
+
+_CLIENT_LOCK = threading.Lock()
+_LEDGER_CACHE_MAX_SIZE = 64
 
 _MASTER_CACHE = {
     "package_map": None,
@@ -195,7 +201,7 @@ def split_payment_modes(net_amt, payment_mode, payment_details=None, is_credit_b
 def extract_card_metadata(pd, pm_str="", b_val=0.0):
     if isinstance(pd, str):
         try:
-            pd = _json.loads(pd)
+            pd = json.loads(pd)
         except Exception:
             pd = {}
     if not isinstance(pd, dict):
@@ -377,16 +383,18 @@ _SHARED_CLIENT = None
 def get_db():
     global _SHARED_CLIENT
     if _SHARED_CLIENT is None:
-        mongo_uri = os.getenv("GLOBAL_DB_HOST")
-        _SHARED_CLIENT = MongoClient(
-            mongo_uri,
-            maxPoolSize=50,
-            minPoolSize=5,
-            connectTimeoutMS=10000,
-            socketTimeoutMS=30000,
-            serverSelectionTimeoutMS=10000,
-            retryWrites=True
-        )
+        with _CLIENT_LOCK:
+            if _SHARED_CLIENT is None:
+                mongo_uri = os.getenv("GLOBAL_DB_HOST")
+                _SHARED_CLIENT = MongoClient(
+                    mongo_uri,
+                    maxPoolSize=50,
+                    minPoolSize=5,
+                    connectTimeoutMS=10000,
+                    socketTimeoutMS=30000,
+                    serverSelectionTimeoutMS=10000,
+                    retryWrites=True
+                )
     return _SHARED_CLIENT, _SHARED_CLIENT["HMS"], _SHARED_CLIENT["Global"]
 
 class AccountsLedgerEngine:
@@ -395,21 +403,29 @@ class AccountsLedgerEngine:
         cache_key = (
             str(from_str),
             str(to_str),
-            str(outlet_code or "all").lower(),
-            str(shift_no or "all").lower(),
+            str(outlet_code or "all"),
+            str(shift_no or "all"),
             str(category or "all").lower()
         )
         now = time.time()
         if not force_refresh and cache_key in _LEDGER_RESULT_CACHE:
             cached_time, cached_val = _LEDGER_RESULT_CACHE[cache_key]
             if now - cached_time < _LEDGER_CACHE_TTL:
-                return cached_val
+                return copy.deepcopy(cached_val)
+
+        if len(_LEDGER_RESULT_CACHE) > _LEDGER_CACHE_MAX_SIZE:
+            expired = [k for k, (ts, _) in _LEDGER_RESULT_CACHE.items() if now - ts >= _LEDGER_CACHE_TTL]
+            for k in expired:
+                _LEDGER_RESULT_CACHE.pop(k, None)
 
         client, db, g_db = get_db()
         try:
             # Parse IST Dates
-            f_d = parse_date(from_str) if from_str else datetime.now().date()
-            t_d = parse_date(to_str, is_end=True) if to_str else datetime.now()
+            parsed_f = parse_date(from_str) if from_str else None
+            parsed_t = parse_date(to_str, is_end=True) if to_str else None
+            today_start = datetime.combine(datetime.now().date(), datetime.min.time())
+            f_d = parsed_f if parsed_f else today_start
+            t_d = parsed_t if parsed_t else datetime.now()
             
             # IST to UTC query bounds (IST = UTC + 5:30)
             f_dt_utc = f_d - timedelta(hours=5, minutes=30)
@@ -689,13 +705,14 @@ class AccountsLedgerEngine:
                 shifts_in_db = f_shifts.result()
 
             pharm_map = {}
+            pharm_map_noslash = {}
             pharm_bid_shift_map = {}
             for d in pharm_docs:
                 for fld in ["bill_no", "bill_number", "billed_bill_no", "converted_bill_no"]:
                     bn = str(d.get(fld) or "").strip()
                     if bn:
                         pharm_map[bn] = d
-                        pharm_map[bn.replace("/", "")] = d
+                        pharm_map_noslash[bn.replace("/", "")] = d
                 bid = d.get("Bill_id")
                 sno = str(d.get("shiftno") or "").strip()
                 if bid is not None:
@@ -882,7 +899,7 @@ class AccountsLedgerEngine:
                     "refund" in str(r.get("remarks") or "").lower()
                 )
                 is_explicit_registration = (
-                    cat_str in ["Registration", "RegistrationBills", "REGISTRATION"] or
+                    cat_str in ["Billing", "Registration", "RegistrationBills", "REGISTRATION"] or
                     "registration" in cat_lower or
                     "op registration" in cat_lower or
                     b_type == 0
@@ -904,15 +921,19 @@ class AccountsLedgerEngine:
                 # Non-pharmacy records must NEVER be hijacked by slash-stripped pharmacy bill collisions
                 is_non_pharm = is_explicit_advance or is_expense_payment or is_refund_record or is_explicit_registration or is_explicit_investigation or is_explicit_discharge or is_misc
 
+                is_explicit_pharm_cat = (
+                    cat_str in ["Pharmacy", "PharmacyBills", "OPPharmacyBills", "IPPharmacyBills"] or
+                    cat_str.upper().startswith("PHARM")
+                )
+
                 pharm_doc = None
                 if not is_non_pharm:
                     pharm_doc = pharm_map.get(b_no) or (pharm_bid_shift_map.get((str(bid), s_no_val)) if bid else None)
-                    if not pharm_doc and "/" in b_no:
-                        pharm_doc = pharm_map.get(b_no.replace("/", ""))
+                    if not pharm_doc and is_explicit_pharm_cat and "/" in b_no:
+                        pharm_doc = pharm_map_noslash.get(b_no.replace("/", ""))
 
                 is_pharm = not is_non_pharm and (
-                    cat_str in ["Pharmacy", "PharmacyBills", "OPPharmacyBills"] or
-                    cat_str.upper().startswith("PHARM") or
+                    is_explicit_pharm_cat or
                     (pharm_doc is not None)
                 )
 

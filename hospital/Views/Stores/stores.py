@@ -75,8 +75,9 @@ def generate_custom_id_without_fy(model_class, id_field_name, prefix, sequence_l
         from ..dbcollection import hms_db
         col_name = model_class._meta.db_table
         col = hms_db[col_name]
+        import re as _re
         last_doc = col.find_one(
-            {id_field_name: {'$regex': f'^{base_prefix}'}},
+            {id_field_name: {'$regex': f'^{_re.escape(base_prefix)}'}},
             sort=[(id_field_name, -1)]
         )
         max_seq = 0
@@ -1220,16 +1221,36 @@ def stores_grn_list_create(request):
             ).strip()
             limit_raw = (request.query_params.get('limit') or request.GET.get('limit') or '100').strip().lower()
             if search_q:
-                queryset = queryset.filter(
-                    Q(grn_number__icontains=search_q) | Q(invoice_no__icontains=search_q)
-                )
+                if isinstance(queryset, list):
+                    sq_l = search_q.lower()
+                    queryset = [
+                        g for g in queryset
+                        if sq_l in str(getattr(g, 'grn_number', '') or '').lower()
+                        or sq_l in str(getattr(g, 'invoice_no', '') or '').lower()
+                    ]
+                else:
+                    queryset = queryset.filter(
+                        Q(grn_number__icontains=search_q) | Q(invoice_no__icontains=search_q)
+                    )
             if limit_raw != 'all':
                 try:
                     limit_val = max(1, min(int(limit_raw), 1000))
                 except ValueError:
                     limit_val = 100
                 queryset = queryset[:limit_val]
-            raw_vals = list(queryset.values('grn_number', 'invoice_no', 'date', 'department', 'vendor_id'))
+            if isinstance(queryset, list):
+                raw_vals = [
+                    {
+                        'grn_number': getattr(g, 'grn_number', None),
+                        'invoice_no': getattr(g, 'invoice_no', None),
+                        'date': getattr(g, 'date', None),
+                        'department': getattr(g, 'department', None),
+                        'vendor_id': getattr(g, 'vendor_id', None),
+                    }
+                    for g in queryset
+                ]
+            else:
+                raw_vals = list(queryset.values('grn_number', 'invoice_no', 'date', 'department', 'vendor_id'))
             formatted_vals = []
             for item in raw_vals:
                 d_val = item.get('date')
@@ -1469,6 +1490,7 @@ def stores_grn_detail(request, pk):
     outlet_code = request.data.get('auth-outlet-code', 'system')
     hospital_code = request.data.get('auth-hospital-code', 'system')
     
+    grn = None
     try:
         if pk:
             import urllib.parse
@@ -1614,6 +1636,8 @@ def stores_grn_detail(request, pk):
                 grn.items = items
                 grn.is_approved = True
                 grn.save()
+                # Also persist items without double-saving over the approval state
+                return Response(StoresGRNSerializer(grn, context={'employee_map': get_employee_map_for_grns([grn]), 'department_map': get_department_map_for_grns([grn])}).data)
             # ────────────────────────────────────────────────────────────────
             serializer.save()
             return Response(serializer.data)
@@ -1671,10 +1695,21 @@ def get_stores_intents(request):
     hod_status = request.data.get('hod_status')
 
     scoped_employee_id = request.data.get('scoped_employee_id') or request.data.get('employee_id_for_hod')
+    only_my_intents = request.data.get('only_my_intents')
+    created_by_filter = request.data.get('created_by')
 
     query = {
         "is_active": True
     }
+
+    if only_my_intents:
+        target_creator = str(employee_id or created_by_filter or '').strip()
+        if target_creator and target_creator != 'system':
+            query["created_by"] = target_creator
+        elif created_by_filter:
+            query["created_by"] = str(created_by_filter).strip()
+    elif created_by_filter:
+        query["created_by"] = str(created_by_filter).strip()
 
     if departments_list and isinstance(departments_list, list) and len(departments_list) > 0:
         query["department"] = {"$in": departments_list}
@@ -1696,13 +1731,16 @@ def get_stores_intents(request):
 
     if hod_status:
         if hod_status == 'Pending':
-            query["$or"] = [
-                {"hod_status": "Pending"},
-                {"hod_status": {"$exists": False}},
-                {"hod_status": None},
-                {"is_hod_approved": False},
-                {"is_hod_approved": {"$exists": False}},
-                {"is_hod_approved": None}
+             query["$and"] = query.get("$and", []) + [
+                {"hod_status": {"$ne": "Rejected"}},
+                {"$or": [
+                    {"hod_status": "Pending"},
+                    {"hod_status": {"$exists": False}},
+                    {"hod_status": None},
+                    {"is_hod_approved": False},
+                    {"is_hod_approved": {"$exists": False}},
+                    {"is_hod_approved": None}
+                ]}
             ]
         elif hod_status == 'Approved':
             query["$or"] = [
@@ -1827,6 +1865,15 @@ def create_stores_intent(request):
     data['branch_code'] = branch_code
     data['outlet_code'] = outlet_code
 
+    # Enforce server-controlled initial workflow flags (prevent self-approval via body payload)
+    data['is_approved'] = False
+    data['is_hod_approved'] = False
+    data['hod_status'] = 'Pending'
+    data.pop('hod_approved_by', None)
+    data.pop('hod_approved_date', None)
+    data.pop('approved_by', None)
+    data.pop('approved_date', None)
+
     # Auto-approve HOD stage if the creator is an assigned HOD for the indent department
     try:
         emp_id_str = str(employee_id or '').strip()
@@ -1905,6 +1952,12 @@ def update_stores_intent(request, pk):
     )
     is_hod_approving_now = request.data.get('is_hod_approved') is True or request.data.get('hod_status') == 'Approved'
     already_hod_approved = bool(getattr(obj, 'is_hod_approved', False) or getattr(obj, 'hod_status', '') == 'Approved' or is_cathlab)
+
+    # Separation of duties: disallow combined HOD + Store approval in a single PATCH
+    if is_hod_approving_now and is_store_approval_attempt:
+        return Response({
+            "error": "HOD approval and Store approval must be submitted as separate steps."
+        }, status=status.HTTP_400_BAD_REQUEST)
 
     if is_store_approval_attempt and not is_hod_approving_now and not already_hod_approved:
         return Response({
@@ -2441,11 +2494,11 @@ def stores_lab_used_qty_report(request):
         }, status=status.HTTP_200_OK)
 
     except Exception as e:
-        import traceback
+        import logging
+        logging.getLogger(__name__).exception("Stores operation failed")
         return Response({
             'success': False,
-            'error': str(e),
-            'traceback': traceback.format_exc()
+            'error': 'Internal server error'
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -3170,18 +3223,18 @@ def stores_grn_supplier_report(request):
     grn_qs = storesGRN.objects.filter(is_active__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date, date__lte=to_date)
+            Q(date__gte=from_date, date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
         )
     elif from_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date)
+            Q(date__gte=from_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date)
         )
     elif to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__lte=to_date)
+            Q(date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__lte=to_date)
         )
     if vendor_id:
         grn_qs = grn_qs.filter(vendor_id=vendor_id)
@@ -3400,18 +3453,18 @@ def stores_grn_date_report(request):
     grn_qs = storesGRN.objects.filter(is_active__in=[True])
     if from_date and to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date, date__lte=to_date)
+            Q(date__gte=from_date, date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
         )
     elif from_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__gte=from_date) |
-            Q(invoice_date__isnull=True, date__gte=from_date)
+            Q(date__gte=from_date) |
+            Q(date__isnull=True, invoice_date__gte=from_date)
         )
     elif to_date:
         grn_qs = grn_qs.filter(
-            Q(invoice_date__lte=to_date) |
-            Q(invoice_date__isnull=True, date__lte=to_date)
+            Q(date__lte=to_date) |
+            Q(date__isnull=True, invoice_date__lte=to_date)
         )
     if vendor_id and vendor_id != 'all':
         grn_qs = grn_qs.filter(vendor_id=vendor_id)
@@ -3448,9 +3501,9 @@ def stores_grn_date_report(request):
     for grn in grn_qs:
         if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
             continue
-        d_str = _format_date(grn.invoice_date)
+        d_str = _format_date(grn.date)
         if not d_str:
-            d_str = _format_date(grn.date)
+            d_str = _format_date(grn.invoice_date)
         if not d_str:
             d_str = _format_date(grn.created_date)
         if not d_str:
@@ -4578,15 +4631,21 @@ def stores_item_master_stock_report(request):
         if stock_filter == 'in_stock':
             mongo_q["total_quantity"] = {"$gt": 0}
         elif stock_filter == 'zero_stock':
-            mongo_q["$or"] = [
+            zero_cond = {"$or": [
                 {"total_quantity": {"$lte": 0}},
                 {"total_quantity": None},
                 {"total_quantity": {"$exists": False}}
-            ]
+            ]}
+            if "$or" in mongo_q:
+                existing_or = mongo_q.pop("$or")
+                mongo_q.setdefault("$and", []).extend([{"$or": existing_or}, zero_cond])
+            else:
+                mongo_q["$or"] = zero_cond["$or"]
 
         # Fast lookup of latest MRP and Purchase Rate from GRNs
         grn_pipeline = [
             {'$match': {'is_active': True, 'items': {'$exists': True, '$ne': []}}},
+            {'$sort': {'date': 1, 'created_date': 1}},
             {'$unwind': '$items'},
             {'$project': {
                 'item_id': {'$ifNull': ['$items.item_id', {'$ifNull': ['$items.id', '$items.itemId']}]},
@@ -5112,6 +5171,7 @@ def stores_reorder_level_report(request):
     if group_filter:
         items_qs = items_qs.filter(group=group_filter)
 
+    cat_map, dept_map, group_map, _, _ = get_lookup_maps()
     report_items = []
     out_of_stock_count = 0
     low_stock_count = 0

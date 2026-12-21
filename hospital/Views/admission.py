@@ -1101,6 +1101,7 @@ def search_rooms(request):
                     active_shift = max(active_shifts, key=lambda s: int(str(s.get("shifting_id", "0")).replace("SH", "")))
                 except Exception:
                     active_shift = active_shifts[-1]
+            _STATUS_RANK = {"Available": 0, "Not Cleaned": 1, "Occupied": 2}
             for shift in shifts:
                 raw_room = str(shift.get("newRoomNo", "") or shift.get("roomNo", "")).strip()
                 bed_no   = str(shift.get("newBedNo",  "") or shift.get("bedNo", "")).strip()
@@ -1122,7 +1123,7 @@ def search_rooms(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None or status == "Occupied" or existing.get("status") != "Occupied":
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {"status": status, "patient": patient_data, "ip_number": ip_number, "is_roomActive": s_active, "is_roomCleaned": s_cleaned, "source": "roomShitingDetails"}
             for entry in details:
                 raw_room = str(entry.get("roomNo", "")).strip()
@@ -1145,9 +1146,7 @@ def search_rooms(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None:
-                        admission_map[k] = {"status": status, "patient": patient_data, "ip_number": ip_number, "is_roomActive": e_active, "is_roomCleaned": e_cleaned, "source": "room_details"}
-                    elif existing.get("status") != "Occupied" and status == "Occupied":
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {"status": status, "patient": patient_data, "ip_number": ip_number, "is_roomActive": e_active, "is_roomCleaned": e_cleaned, "source": "room_details"}
 
         req_block           = str(request.GET.get("block", "") or "").strip()
@@ -2002,27 +2001,34 @@ def admission_detail(request, ipNumber):
             sd = _safe_list(adm.roomShitingDetails)
             ap = _safe_list(adm.advance_payments)
 
+            def _close_rooms_on_cancel(rd_list, sd_list, ts_iso):
+                for room in rd_list:
+                    if isinstance(room, dict) and room.get("is_roomActive"):
+                        room["is_roomActive"] = False
+                        room["is_roomCleaned"] = True
+                        if not room.get("endDateTime"):
+                            room["endDateTime"] = ts_iso
+                for room in sd_list:
+                    if isinstance(room, dict) and room.get("is_roomActive"):
+                        room["is_roomActive"] = False
+                        room["is_roomCleaned"] = True
+                        if not room.get("endDateTime"):
+                            room["endDateTime"] = ts_iso
+
             # ── action=cancel ─────────────────────────────────────────────────
             if action == 'cancel':
                 cancel_reason = str(get_val(data.get('cancelled_Reason', '')) or '').strip()
                 if not cancel_reason:
                     return JsonResponse({'success': False, 'error': 'cancelled_Reason is required to cancel an admission.'}, status=400)
                 now_iso = _now_ist_iso()
-                for room in rd:
-                    if isinstance(room, dict) and room.get("is_roomActive"):
-                        room["is_roomActive"] = False
-                        if not room.get("endDateTime"): room["endDateTime"] = now_iso
-                for room in sd:
-                    if isinstance(room, dict) and room.get("is_roomActive"):
-                        room["is_roomActive"] = False
-                        if not room.get("endDateTime"): room["endDateTime"] = now_iso
+                _close_rooms_on_cancel(rd, sd, now_iso)
                 adm.is_cancelled       = True
                 adm.cancelled_by       = employee_id
                 adm.cancelled_Reason   = cancel_reason
                 adm.is_admitted        = False
                 adm.lastmodified_by    = employee_id
                 adm.lastmodified_date  = _now_ist()
-                _save_admission(adm, rd, sd, ap)
+                _save_admission(adm, rd, sd, ap, extra_fields=extra_sync or None)
                 return JsonResponse({"success": True, "message": "Admission cancelled successfully"})
 
             # ── action=edit  (regular PUT with edit tracking) ─────────────────
@@ -2030,6 +2036,17 @@ def admission_detail(request, ipNumber):
                 edit_reason = str(get_val(data.get('edited_Reason', '')) or '').strip()
                 if not edit_reason:
                     return JsonResponse({'success': False, 'error': 'edited_Reason is required to edit an admission.'}, status=400)
+
+                extra_sync = {}
+                if 'admissionDateTime' in data and not getattr(adm, "is_discharged", False):
+                    adm_dt_raw = str(get_val(data.get('admissionDateTime')) or '').strip()
+                    parsed_adm_dt = _to_ist_dt(adm_dt_raw)
+                    if parsed_adm_dt:
+                        adm.admissionDateTime = parsed_adm_dt
+                        extra_sync["admissionDateTime"] = parsed_adm_dt
+                        new_start_iso = parsed_adm_dt.isoformat()
+                        if rd and isinstance(rd[0], dict):
+                            rd[0]["startDateTime"] = new_start_iso
 
                 for f in ['admittingDoctor', 'consultingDoctor', 'reasonForAdmission', 'mlc_type', 'mlc_remarks', 'attender_name', 'attender_relationship', 'attender_phone']:
                     if f in data:
@@ -2134,6 +2151,11 @@ def admission_detail(request, ipNumber):
                                 adm.roomNo = rd[0]["roomNo"]
                                 adm.bedNo  = rd[0]["bedNo"]
                         elif new_room_no or new_bed_no:
+                            start_iso_val = (
+                                adm.admissionDateTime.isoformat()
+                                if hasattr(getattr(adm, "admissionDateTime", None), "isoformat")
+                                else _now_ist_iso()
+                            )
                             now_iso = _now_ist_iso()
                             rd = [{
                                 "room_entry_id": 1,
@@ -2141,7 +2163,7 @@ def admission_detail(request, ipNumber):
                                 "bedNo":  new_bed_no,
                                 "is_roomActive":  True,
                                 "is_roomCleaned": False,
-                                "startDateTime":  now_iso,
+                                "startDateTime":  start_iso_val,
                                 "endDateTime":    None,
                                 "created_by": employee_id,
                                 "created_date": now_iso,
@@ -2184,7 +2206,7 @@ def admission_detail(request, ipNumber):
                 adm.edit_history       = edit_history
                 adm.lastmodified_by    = employee_id
                 adm.lastmodified_date  = _now_ist()
-                _save_admission(adm, rd, sd, ap)
+                _save_admission(adm, rd, sd, ap, extra_fields=extra_sync or None)
                 return JsonResponse({"success": True, "message": "Updated successfully", "data": _build_result(adm, rd, sd, ap)})
 
         # ── DELETE  (legacy — kept for backward compat, uses cancel logic) ────
@@ -2196,10 +2218,12 @@ def admission_detail(request, ipNumber):
             for room in rd:
                 if isinstance(room, dict) and room.get("is_roomActive"):
                     room["is_roomActive"] = False
+                    room["is_roomCleaned"] = True
                     if not room.get("endDateTime"): room["endDateTime"] = now_iso
             for room in sd:
                 if isinstance(room, dict) and room.get("is_roomActive"):
                     room["is_roomActive"] = False
+                    room["is_roomCleaned"] = True
                     if not room.get("endDateTime"): room["endDateTime"] = now_iso
             adm.is_cancelled      = True
             adm.cancelled_by      = employee_id

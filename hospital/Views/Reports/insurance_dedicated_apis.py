@@ -36,36 +36,31 @@ def parse_date(date_str, is_end=False):
     return None
 
 _SHARED_CLIENT = None
+import threading as _threading
+_SHARED_CLIENT_LOCK = _threading.Lock()
 
 def get_db():
     global _SHARED_CLIENT
-    if _SHARED_CLIENT is not None:
-        try:
-            _SHARED_CLIENT.admin.command('ping')
-        except Exception:
-            try:
-                _SHARED_CLIENT.close()
-            except Exception:
-                pass
-            _SHARED_CLIENT = None
     if _SHARED_CLIENT is None:
-        mongo_uri = os.getenv('GLOBAL_DB_HOST')
-        if not mongo_uri:
-            env_path = os.path.join(os.path.dirname(__file__), '../../../.env')
-            if os.path.exists(env_path):
-                with open(env_path) as f:
-                    for line in f:
-                        if line.startswith('GLOBAL_DB_HOST'):
-                            mongo_uri = line.split('=', 1)[1].strip()
-        _SHARED_CLIENT = MongoClient(
-            mongo_uri,
-            maxPoolSize=50,
-            minPoolSize=5,
-            connectTimeoutMS=10000,
-            socketTimeoutMS=30000,
-            serverSelectionTimeoutMS=10000,
-            retryWrites=True
-        )
+        with _SHARED_CLIENT_LOCK:
+            if _SHARED_CLIENT is None:
+                mongo_uri = os.getenv('GLOBAL_DB_HOST')
+                if not mongo_uri:
+                    env_path = os.path.join(os.path.dirname(__file__), '../../../.env')
+                    if os.path.exists(env_path):
+                        with open(env_path) as f:
+                            for line in f:
+                                if line.startswith('GLOBAL_DB_HOST'):
+                                    mongo_uri = line.split('=', 1)[1].strip()
+                _SHARED_CLIENT = MongoClient(
+                    mongo_uri,
+                    maxPoolSize=50,
+                    minPoolSize=5,
+                    connectTimeoutMS=10000,
+                    socketTimeoutMS=30000,
+                    serverSelectionTimeoutMS=10000,
+                    retryWrites=True
+                )
     return _SHARED_CLIENT, _SHARED_CLIENT['HMS'], _SHARED_CLIENT['Global']
 
 
@@ -161,7 +156,6 @@ def resolve_doctor_display_name(doc_raw, global_db, fallback_name=''):
                     doc_str
                 ).strip()
                 if resolved and resolved != doc_str:
-                    doc_map[doc_str] = resolved
                     return resolved
         except Exception:
             pass
@@ -315,15 +309,22 @@ def patient_wise_pharmacy_ip_bill_api(request):
             if parsed_d:
                 adm_day_start = datetime.combine(parsed_d.date(), time.min)
 
-        # Fetch patient master
-        patient_doc = hms_db['hospital_patient'].find_one({
-            "$or": [
-                {"uhid": target_uhid},
-                {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
-                {"uhid": target_ip},
-                {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
-            ]
-        })
+        # Fetch patient master strictly by target_uhid (never match target_ip against uhid when target_uhid is known)
+        patient_doc = None
+        if target_uhid:
+            patient_doc = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_uhid},
+                    {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)}
+                ]
+            })
+        elif target_ip:
+            patient_doc = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_ip},
+                    {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+                ]
+            })
 
         patient_name = f"{patient_doc.get('firstName', '')} {patient_doc.get('lastName', '')}".strip() if patient_doc else (adm_doc.get('patientName', '') if adm_doc else '')
         age_val = (patient_doc.get('age') if patient_doc else None) or (adm_doc.get('age') if adm_doc else '')
@@ -906,28 +907,46 @@ def lab_abstract_api(request):
                 "summary": {}
             }, status=status.HTTP_200_OK)
 
-        # 1. Resolve Admission & Patient Info
-        adm = hms_db['hospital_admission'].find_one(
-            {"$or": [
-                {"ipNumber": search_term},
-                {"ipNumber": re.compile(f"^{re.escape(search_term)}$", re.IGNORECASE)},
-                {"uhid": search_term},
-                {"uhid": re.compile(f"^{re.escape(search_term)}$", re.IGNORECASE)}
-            ]},
-            sort=[("admissionDateTime", -1)]
-        )
+        # 1. Resolve Admission & Patient Info (prioritize ipNumber over uhid to avoid cross-patient collisions)
+        adm = None
+        ip_lookup = ip_number or search_term
+        if ip_lookup:
+            adm = hms_db['hospital_admission'].find_one(
+                {"$or": [
+                    {"ipNumber": ip_lookup},
+                    {"ipNumber": re.compile(f"^{re.escape(ip_lookup)}$", re.IGNORECASE)}
+                ]},
+                sort=[("admissionDateTime", -1)]
+            )
+        if not adm:
+            uhid_lookup = uhid or search_term
+            if uhid_lookup:
+                adm = hms_db['hospital_admission'].find_one(
+                    {"$or": [
+                        {"uhid": uhid_lookup},
+                        {"uhid": re.compile(f"^{re.escape(uhid_lookup)}$", re.IGNORECASE)}
+                    ]},
+                    sort=[("admissionDateTime", -1)]
+                )
 
-        target_ip = (adm.get('ipNumber') if adm else '') or ip_number or search_term
-        target_uhid = (adm.get('uhid') if adm else '') or uhid or search_term
+        target_ip = (adm.get('ipNumber') if adm else '') or ip_number or ''
+        target_uhid = (adm.get('uhid') if adm else '') or uhid or (search_term if not adm else '')
 
-        pat = hms_db['hospital_patient'].find_one({
-            "$or": [
-                {"uhid": target_uhid},
-                {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
-                {"uhid": target_ip},
-                {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
-            ]
-        })
+        pat = None
+        if target_uhid:
+            pat = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_uhid},
+                    {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)}
+                ]
+            })
+        elif target_ip:
+            pat = hms_db['hospital_patient'].find_one({
+                "$or": [
+                    {"uhid": target_ip},
+                    {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+                ]
+            })
 
         pname = f"{pat.get('firstName', '')} {pat.get('lastName', '')}".strip() if pat else (adm.get('patientName', '') if adm else '')
         fallback_doc = (pat.get('doctorName') if pat else '') or ''
@@ -1750,18 +1769,24 @@ def insurance_branch_dues_api(request):
         dt_end = parse_date(to_date_str, is_end=True)
 
         query = {
-            "$or": [
-                {"status": {"$ne": "Estimate"}},
-                {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+            "$and": [
+                {
+                    "$or": [
+                        {"status": {"$ne": "Estimate"}},
+                        {"status": "Estimate", "insurance_bill_number": {"$exists": True, "$nin": [None, "", "-", "None", "null", "N", "Y"]}},
+                    ]
+                }
             ]
         }
         if dt_start and dt_end:
             dt_start_utc = dt_start - timedelta(hours=5, minutes=30)
             dt_end_utc = dt_end - timedelta(hours=5, minutes=30)
-            query["$or"] = [
-                {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
-                {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}}
-            ]
+            query["$and"].append({
+                "$or": [
+                    {"bill_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}},
+                    {"created_date": {"$gte": dt_start_utc, "$lte": dt_end_utc}}
+                ]
+            })
 
         proj_dbill = {
             "uhid": 1, "ip_number": 1, "ipNumber": 1, "bill_no": 1, "bill_id": 1, "bill_date": 1, "created_date": 1,
@@ -4152,14 +4177,21 @@ def _resolve_old_patient_context(hms_db, global_db, search_ip='', search_uhid=''
             if pb_cand.get('uhid'):
                 all_uhids.add(pb_cand.get('uhid'))
 
-    patient_doc = hms_db['hospital_patient'].find_one({
-        "$or": [
-            {"uhid": target_uhid},
-            {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)},
-            {"uhid": target_ip},
-            {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
-        ]
-    }) if (target_uhid or target_ip) else None
+    patient_doc = None
+    if target_uhid:
+        patient_doc = hms_db['hospital_patient'].find_one({
+            "$or": [
+                {"uhid": target_uhid},
+                {"uhid": re.compile(f"^{re.escape(target_uhid)}$", re.IGNORECASE)}
+            ]
+        })
+    elif target_ip:
+        patient_doc = hms_db['hospital_patient'].find_one({
+            "$or": [
+                {"uhid": target_ip},
+                {"uhid": re.compile(f"^{re.escape(target_ip)}$", re.IGNORECASE)}
+            ]
+        }) if (target_uhid or target_ip) else None
 
     patient_name = f"{patient_doc.get('firstName', '')} {patient_doc.get('lastName', '')}".strip() if patient_doc else (adm_doc.get('patientName', '') if adm_doc else '')
     age_val = (patient_doc.get('age') if patient_doc else None) or (adm_doc.get('age') if adm_doc else '')

@@ -1394,6 +1394,7 @@ def room_enquiry_view(request):
                 except Exception:
                     active_shift = active_shifts[-1]
 
+            _STATUS_RANK = {"Available": 0, "Not Cleaned": 1, "Occupied": 2}
             # ── Process roomShiftingDetails entries ───────────────────
             for shift in shifts:
                 raw_room = str(shift.get("newRoomNo", "") or shift.get("roomNo", "")).strip()
@@ -1423,7 +1424,7 @@ def room_enquiry_view(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None or status == "Occupied" or existing.get("status") != "Occupied":
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {
                             "status":        status,
                             "patient":       patient_data,
@@ -1462,7 +1463,7 @@ def room_enquiry_view(request):
                 ]
                 for k in keys_to_set:
                     existing = admission_map.get(k)
-                    if existing is None or (existing.get("status") != "Occupied" and status == "Occupied"):
+                    if existing is None or _STATUS_RANK.get(status, 0) > _STATUS_RANK.get(existing.get("status"), 0):
                         admission_map[k] = {
                             "status":        status,
                             "patient":       patient_data,
@@ -1494,6 +1495,34 @@ def room_enquiry_view(request):
                 booking_map[(canonical_room, bed_number)] = b_info
                 booking_map[(_clean_room_str(canonical_room), bed_number.upper())] = b_info
                 booking_map[(_clean_room_str(raw_room), bed_number.upper())] = b_info
+
+        # ═══════════════════════════════════════════════
+        # STEP 5.5 — DISCHARGE CLEANING CHECKLISTS
+        # ═══════════════════════════════════════════════
+        checklist_by_ip_room = {}
+        checklist_by_room_bed = {}
+        checklist_by_room = {}
+        try:
+            for cl in hms_db["hospital_room_cleaning_checklist"].find(
+                {"is_active": {"$ne": False}}
+            ).sort("created_date", -1).limit(1000):
+                s_cl = dict(cl)
+                if "_id" in s_cl:
+                    s_cl["_id"] = str(s_cl["_id"])
+                for dt_k in ("created_date", "lastmodified_date"):
+                    if hasattr(s_cl.get(dt_k), "isoformat"):
+                        s_cl[dt_k] = s_cl[dt_k].isoformat()
+                ip_k = str(s_cl.get("ip_number") or "").strip()
+                rm_c = _clean_room_str(s_cl.get("room_no") or "")
+                bd_k = str(s_cl.get("bed_no") or "").strip().upper()
+                if ip_k and rm_c and (ip_k, rm_c) not in checklist_by_ip_room:
+                    checklist_by_ip_room[(ip_k, rm_c)] = s_cl
+                if rm_c and bd_k and (rm_c, bd_k) not in checklist_by_room_bed:
+                    checklist_by_room_bed[(rm_c, bd_k)] = s_cl
+                if rm_c and rm_c not in checklist_by_room:
+                    checklist_by_room[rm_c] = s_cl
+        except Exception:
+            pass
 
         # ═══════════════════════════════════════════════
         # STEP 6 — ROOMS & BEDS (POPULATE FLOORS)
@@ -1529,16 +1558,24 @@ def room_enquiry_view(request):
 
                 # 2. Admission-driven status (Occupied / Not Cleaned / Available)
                 info = admission_map.get(key) or admission_map.get(alt_key)
+                rm_clean_key = _clean_room_str(r_num_str)
+                bed_cl = (
+                    checklist_by_ip_room.get((info["ip_number"], rm_clean_key))
+                    if info and info.get("ip_number")
+                    else None
+                ) or checklist_by_room_bed.get((rm_clean_key, bed_number.upper())) or checklist_by_room.get(rm_clean_key)
+
                 if info:
                     beds_data.append({
-                        "bed_number":     bed_number,
-                        "status":         info["status"],
-                        "patient":        info["patient"],
-                        "booking":        None,
-                        "ip_number":      info["ip_number"],
-                        "shifting_id":    info.get("shifting_id", ""),
-                        "is_discharged":  info.get("is_discharged", False),
-                        "is_roomCleaned": info["is_roomCleaned"],
+                        "bed_number":         bed_number,
+                        "status":             info["status"],
+                        "patient":            info["patient"],
+                        "booking":            None,
+                        "ip_number":          info["ip_number"],
+                        "shifting_id":        info.get("shifting_id", ""),
+                        "is_discharged":      info.get("is_discharged", False),
+                        "is_roomCleaned":     info["is_roomCleaned"],
+                        "cleaning_checklist": bed_cl,
                     })
                     continue
 
@@ -1546,21 +1583,23 @@ def room_enquiry_view(request):
                 b_info = booking_map.get(key) or booking_map.get(alt_key)
                 if b_info:
                     beds_data.append({
-                        "bed_number": bed_number,
-                        "status":     "Reserved",
-                        "patient":    {},
-                        "booking":    b_info,
-                        "ip_number":  "",
+                        "bed_number":         bed_number,
+                        "status":             "Reserved",
+                        "patient":            {},
+                        "booking":            b_info,
+                        "ip_number":          "",
+                        "cleaning_checklist": bed_cl,
                     })
                     continue
 
                 # 4. Truly available
                 beds_data.append({
-                    "bed_number": bed_number,
-                    "status":     "Available",
-                    "patient":    {},
-                    "booking":    None,
-                    "ip_number":  "",
+                    "bed_number":         bed_number,
+                    "status":             "Available",
+                    "patient":            {},
+                    "booking":            None,
+                    "ip_number":          "",
+                    "cleaning_checklist": bed_cl,
                 })
 
             floor_map[floor].append({
@@ -2837,21 +2876,31 @@ def room_cleaning_checklist_view(request, pk=None):
 
             # Build room metadata map (room_number -> floor, block, room_category)
             room_meta = {}
-            for r in hms_db["hospital_room"].find({}, {"room_number": 1, "floor": 1, "block": 1, "room_category": 1, "_id": 0}):
+            for r in hms_db["hospital_room"].find({}, {"room_number": 1, "floor": 1, "nursing_station": 1, "block": 1, "room_category": 1, "_id": 0}):
                 rn = str(r.get("room_number") or "").strip()
                 if rn:
-                    room_meta[rn.upper()] = {
-                        "floor": str(r.get("floor") or "").strip(),
+                    meta_val = {
+                        "floor": str(r.get("floor") or r.get("nursing_station") or "").strip(),
                         "block": str(r.get("block") or "").strip(),
                         "room_category": str(r.get("room_category") or "").strip(),
                     }
+                    room_meta[rn.upper()] = meta_val
+                    room_meta[_clean_room_str(rn)] = meta_val
 
-            adm_q = {"is_cancelled": {"$ne": True}}
-            if status_filter == "admitted":
-                adm_q["is_admitted"] = True
-                adm_q["is_discharged"] = {"$ne": True}
-            elif status_filter == "discharged":
-                adm_q["is_discharged"] = True
+            gp_ip_list = list({
+                str(g.get("ip_number") or "").strip()
+                for g in hms_db["hospital_gatepass"].find({"is_active": {"$ne": False}}, {"ip_number": 1, "_id": 0})
+                if g.get("ip_number")
+            })
+
+            adm_q = {
+                "is_cancelled": {"$ne": True},
+                "$or": [
+                    {"ipNumber": {"$in": gp_ip_list}},
+                    {"gate_pass_issued": True},
+                    {"ward_status": {"$regex": "^gate pass issued$", "$options": "i"}},
+                ],
+            }
 
             # Fetch admissions sorted newest first
             adm_docs = list(
@@ -2880,11 +2929,24 @@ def room_cleaning_checklist_view(request, pk=None):
             if uhids:
                 for p in hms_db["hospital_patient"].find(
                     {"uhid": {"$in": uhids}},
-                    {"uhid": 1, "patient_name": 1, "mobile": 1, "age": 1, "gender": 1, "_id": 0},
+                    {
+                        "uhid": 1,
+                        "patient_name": 1,
+                        "salutation": 1,
+                        "firstName": 1,
+                        "middleName": 1,
+                        "lastName": 1,
+                        "mobile": 1,
+                        "mobilePhone": 1,
+                        "age": 1,
+                        "gender": 1,
+                        "_id": 0,
+                    },
                 ):
                     u = str(p.get("uhid") or "").strip()
                     if u:
                         patient_map[u] = p
+                        patient_map[u.upper()] = p
 
             ip_list = list({str(a.get("ipNumber") or a.get("ip_number") or "").strip() for a in adm_docs if (a.get("ipNumber") or a.get("ip_number"))})
             checklist_by_ip_room = {}
@@ -2905,8 +2967,18 @@ def room_cleaning_checklist_view(request, pk=None):
             for adm in adm_docs:
                 uhid = str(adm.get("uhid") or "").strip()
                 ip_no = str(adm.get("ipNumber") or adm.get("ip_number") or "").strip()
-                pat = patient_map.get(uhid, {})
+                pat = patient_map.get(uhid) or patient_map.get(uhid.upper()) or {}
                 pat_name = str(pat.get("patient_name") or "").strip()
+                if not pat_name:
+                    pat_name = " ".join(
+                        part for part in [
+                            str(pat.get("salutation") or "").strip(),
+                            str(pat.get("firstName") or "").strip(),
+                            str(pat.get("middleName") or "").strip(),
+                            str(pat.get("lastName") or "").strip(),
+                        ]
+                        if part
+                    ).strip()
 
                 r_details = _safe_list(adm.get("room_details"))
                 active_rm = next((r for r in reversed(r_details) if isinstance(r, dict) and r.get("is_roomActive")), None)
@@ -2916,7 +2988,7 @@ def room_cleaning_checklist_view(request, pk=None):
 
                 room_no = str((active_rm or {}).get("roomNo") or (active_rm or {}).get("roomNumber") or "").strip()
                 bed_no = str((active_rm or {}).get("bedNo") or (active_rm or {}).get("bedNumber") or "").strip()
-                rm_info = room_meta.get(room_no.upper(), {})
+                rm_info = room_meta.get(room_no.upper()) or room_meta.get(_clean_room_str(room_no)) or {}
                 floor = rm_info.get("floor") or ""
                 block = rm_info.get("block") or ""
                 room_cat = str((active_rm or {}).get("room_category") or adm.get("room_category") or rm_info.get("room_category") or "").strip()
@@ -2933,13 +3005,17 @@ def room_cleaning_checklist_view(request, pk=None):
                         continue
 
                 cl_doc = checklist_by_ip_room.get((ip_no, room_no.upper())) or checklist_by_ip.get(ip_no)
+                if status_filter == "pending" and cl_doc:
+                    continue
+                if status_filter == "completed" and not cl_doc:
+                    continue
                 adm_dt = adm.get("admissionDateTime")
                 dis_dt = adm.get("dischargeDateTime")
                 rows.append({
                     "uhid": uhid,
                     "ip_number": ip_no,
                     "patient_name": pat_name,
-                    "mobile": pat.get("mobile") or "",
+                    "mobile": pat.get("mobile") or pat.get("mobilePhone") or "",
                     "age": pat.get("age") or "",
                     "gender": pat.get("gender") or "",
                     "room_no": room_no,

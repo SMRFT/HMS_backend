@@ -182,6 +182,10 @@ except Exception:
     _IST_TZ = _dt_module.timezone(timedelta(hours=5, minutes=30))
 
 
+def _now_ist():
+    return timezone.now().astimezone(_IST_TZ)
+
+
 def _to_ist_dt(val):
     dt = _parse_dt(val)
     if not dt:
@@ -585,6 +589,8 @@ def _sync_mongo_items_array(obj_or_id, raw_items=None):
             update_dict["insurance_bill_number"] = str(getattr(obj, "insurance_bill_number", "") or "") if is_ins else ""
             update_dict["company_name"] = str(getattr(obj, "company_name", "") or "") if is_ins else ""
             if getattr(obj, "implant_amount", None) is not None: update_dict["implant_amount"] = _to_float(obj.implant_amount)
+            if getattr(obj, "package_amount", None) is not None: update_dict["package_amount"] = _to_float(obj.package_amount)
+            if getattr(obj, "lab_amount", None) is not None: update_dict["lab_amount"] = _to_float(obj.lab_amount)
             if getattr(obj, "payment_method", None) is not None: update_dict["payment_method"] = str(obj.payment_method)
             update_dict["billTypeNo"] = str(getattr(obj, "billTypeNo", None) or "DIS01")
             update_dict["bill_type"] = int(getattr(obj, "bill_type")) if getattr(obj, "bill_type", None) is not None else 2
@@ -628,6 +634,7 @@ def _safe_isoformat(dt):
 # DecimalField names — used by _normalise_decimals before every .save()
 _DECIMAL_FIELDS = [
     "total_amount", "advance_amount", "sales_return", "medicines_amount", "implant_amount",
+    "package_amount", "lab_amount",
     "taxable_amount", "non_tax_amount",
     "gst_amount", "room_tax",
     "discount_percent", "discount_amount", "net_amount",
@@ -1348,6 +1355,8 @@ def _format_raw_bill_doc(doc, patient_map=None, adm_map=None, ins_map=None, emp_
         "pharmacy_medicines": doc.get("pharmacy_medicines") or [],
         "lab_investigations": doc.get("lab_investigations") or [],
         "implant_amount":    _to_float(doc.get("implant_amount")),
+        "package_amount":    _to_float(doc.get("package_amount")),
+        "lab_amount":        _to_float(doc.get("lab_amount")),
         "taxable_amount":    _to_float(doc.get("taxable_amount")),
         "non_tax_amount":    _to_float(doc.get("non_tax_amount")),
         "gst_amount":        _to_float(doc.get("gst_amount")),
@@ -1434,6 +1443,8 @@ def _obj_to_dict(obj):
         "pharmacy_medicines": getattr(obj, "pharmacy_medicines", None) or [],
         "lab_investigations": getattr(obj, "lab_investigations", None) or [],
         "implant_amount": getattr(obj, "implant_amount", 0),
+        "package_amount": getattr(obj, "package_amount", 0),
+        "lab_amount": getattr(obj, "lab_amount", 0),
         "taxable_amount": getattr(obj, "taxable_amount", None),
         "non_tax_amount": getattr(obj, "non_tax_amount", None),
         "gst_amount": getattr(obj, "gst_amount", None),
@@ -1552,6 +1563,8 @@ def _apply_fields(obj, data, existing=None, request=None):
     obj.sales_return     = flt("sales_return")
     obj.medicines_amount = meds_val
     obj.implant_amount   = imp_val
+    obj.package_amount   = flt("package_amount")
+    obj.lab_amount       = flt("lab_amount")
     obj.taxable_amount   = flt("taxable_amount")
     obj.non_tax_amount   = flt("non_tax_amount") or obj.total_amount
     obj.gst_amount       = flt("gst_amount")
@@ -2334,12 +2347,24 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
         if isinstance(room_details, str):
             room_details = parse_json_field(room_details)
 
+        # Read roomShitingDetails first so we know whether the latest active room is a shift
+        shifts = []
+        if adm and adm.roomShitingDetails:
+            shifts = parse_json_field(adm.roomShitingDetails)
+        if (not shifts or not isinstance(shifts, list)) and adm_doc:
+            shifts = adm_doc.get("roomShitingDetails") or []
+        if isinstance(shifts, str):
+            shifts = parse_json_field(shifts)
+
+        raw_shifts_list = [s for s in (shifts if isinstance(shifts, list) else []) if s]
+        has_shifts = any(isinstance(s, dict) for s in raw_shifts_list)
+
         updated_room_details = []
-        raw_rd_list = room_details if isinstance(room_details, list) else []
+        raw_rd_list = [r for r in (room_details if isinstance(room_details, list) else []) if r]
         for idx, r in enumerate(raw_rd_list):
             if isinstance(r, dict):
                 r_copy = dict(r)
-                if idx == len(raw_rd_list) - 1:
+                if not has_shifts and idx == len(raw_rd_list) - 1:
                     r_copy["is_roomActive"] = True
                     r_copy["is_roomCleaned"] = False
                     r_copy["endDateTime"] = None
@@ -2351,17 +2376,7 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             elif r:
                 updated_room_details.append(r)
 
-        # Read roomShitingDetails
-        shifts = []
-        if adm and adm.roomShitingDetails:
-            shifts = parse_json_field(adm.roomShitingDetails)
-        if (not shifts or not isinstance(shifts, list)) and adm_doc:
-            shifts = adm_doc.get("roomShitingDetails") or []
-        if isinstance(shifts, str):
-            shifts = parse_json_field(shifts)
-
         updated_shifts = []
-        raw_shifts_list = shifts if isinstance(shifts, list) else []
         for idx, s in enumerate(raw_shifts_list):
             if isinstance(s, dict):
                 s_copy = dict(s)
@@ -2981,12 +2996,12 @@ def search_discharge_patient(request):
     total_days = 0
     if adm_ist:
         today = _datetime.now(_IST_TZ).date()
-        total_days = max(1, (today - adm_ist.date()).days)
+        total_days = max(1, (today - adm_ist.date()).days + 1)
     elif adm_dt:
         try:
             today = _datetime.now(_IST_TZ).date()
             adm_date = adm_dt if isinstance(adm_dt, _date) else _parse_dt(adm_dt).date()
-            total_days = max(1, (today - adm_date).days)
+            total_days = max(1, (today - adm_date).days + 1)
         except Exception:
             total_days = 1
     else:
@@ -3315,12 +3330,14 @@ def search_discharge_patient(request):
             for idx, stay in enumerate(room_stays):
                 r_no = stay["room_no"]
                 s_dt = stay["start_dt"] or adm_start_dt
+                if idx == 0 and adm_start_dt and (not s_dt or s_dt.date() > adm_start_dt.date()):
+                    s_dt = adm_start_dt
                 e_dt = stay["end_dt"] or disch_fallback_dt
                 is_last_stay = (idx == len(room_stays) - 1)
 
                 days_diff = max(0, (e_dt.date() - s_dt.date()).days)
                 if is_last_stay:
-                    stay_days = max(1, days_diff)
+                    stay_days = max(1, days_diff + 1)
                 else:
                     stay_days = days_diff
 
@@ -3624,23 +3641,10 @@ def search_discharge_patient(request):
                     matched_rec = None
                     norm_orig = re.sub(r"[^a-zA-Z0-9]", "", orig_name.lower())
 
-                    if is_insurance:
+                    if is_insurance and nabh_code:
                         if is_lab:
-                            t_s = str(test_id).strip() if test_id is not None else ""
-                            if t_s and t_s in lab_map_tid:
-                                matched_rec = lab_map_tid[t_s]
-                            elif nabh_code and nabh_code.upper() in lab_map_code:
+                            if nabh_code.upper() in lab_map_code:
                                 matched_rec = lab_map_code[nabh_code.upper()]
-                            elif norm_orig in lab_map_name:
-                                matched_rec = lab_map_name[norm_orig]
-                            elif "hcv" in norm_orig or "hepatitisc" in norm_orig:
-                                matched_rec = lab_map_code.get("LB043")
-                            elif "urea" in norm_orig and "bun" not in norm_orig:
-                                matched_rec = lab_map_code.get("LB057")
-                            elif "creatinine" in norm_orig:
-                                matched_rec = lab_map_code.get("LB058")
-                            elif "hba1c" in norm_orig:
-                                matched_rec = lab_map_code.get("LB122")
 
                             if matched_rec:
                                 lab_name = matched_rec.get("test_name") or matched_rec.get("name")
@@ -3651,18 +3655,8 @@ def search_discharge_patient(request):
                                 if matched_rec.get("nabh_rate") is not None:
                                     price = _to_float(matched_rec.get("nabh_rate"))
                         else:
-                            if nabh_code and nabh_code.upper() in pkg_map_code:
+                            if nabh_code.upper() in pkg_map_code:
                                 matched_rec = pkg_map_code[nabh_code.upper()]
-                            elif norm_orig in pkg_map_name:
-                                matched_rec = pkg_map_name[norm_orig]
-                            elif norm_orig == "ecg" or "electrocardio" in norm_orig:
-                                matched_rec = pkg_map_code.get("CI001")
-                            elif "mrifistulo" in norm_orig or ("mri" in norm_orig and "fistul" in norm_orig):
-                                matched_rec = pkg_map_code.get("RI143")
-                            elif "chestpa" in norm_orig or ("chest" in norm_orig and "pa" in norm_orig):
-                                matched_rec = pkg_map_code.get("RI034") or pkg_map_code.get("RI035")
-                            elif "echo" in norm_orig:
-                                matched_rec = pkg_map_code.get("RI001")
 
                             if matched_rec:
                                 pkg_item_name = matched_rec.get("name") or matched_rec.get("itemName") or matched_rec.get("package_name")
@@ -3954,9 +3948,29 @@ def search_discharge_patient(request):
         patient_info["sales_return"] = round(total_sales_return, 2)
 
         # ── 6. hospital_surgeryschedule ────────────────────────────────────────
+        def _parse_extra_doc_ids(raw_val):
+            parsed = raw_val
+            if isinstance(parsed, str) and parsed.strip():
+                try:
+                    parsed = _json.loads(parsed)
+                except Exception:
+                    parsed = None
+            out = []
+            if isinstance(parsed, dict):
+                for v in parsed.values():
+                    v_str = str(v or "").strip()
+                    if v_str:
+                        out.append(v_str)
+            elif isinstance(parsed, list):
+                for v in parsed:
+                    v_str = str(v or "").strip()
+                    if v_str:
+                        out.append(v_str)
+            return out
+
         surgery_q = get_query(
             ["ip_number", "ipNumber", "inpatient_number"],
-            {"status": "Confirmed", "is_active": {"$ne": False}}
+            {"status": {"$in": ["Confirmed", "Scheduled"]}, "is_active": {"$ne": False}}
         )
         if surgery_q:
             for doc in db["hospital_surgeryschedule"].find(surgery_q):
@@ -3965,61 +3979,39 @@ def search_discharge_patient(request):
                 qty       = int(doc.get("quantity", 1) or 1)
                 disc      = _to_float(doc.get("discount", 0))
                 amt       = _to_float(doc.get("amount")) or max(0.0, price * qty - disc)
-                
+                ref_no    = doc.get("reference_no", "")
+                obj_id_s  = str(doc.get("_id"))
+
                 doctors_list = []
                 seen_ids = set()
+                surgery_doc_rows = []
+                seen_doc_roles = set()
 
-                s_id = str(doc.get("surgeon_id") or "").strip()
-                if s_id and s_id not in seen_ids:
-                    doctors_list.append({"surgeon_id": s_id, "doctor_fee": ""})
-                    seen_ids.add(s_id)
+                def _add_surg_doc(role_item_name, role_desc, emp_id_raw, list_key, emit_row=True):
+                    eid = str(emp_id_raw or "").strip()
+                    if not eid:
+                        return
+                    if eid not in seen_ids:
+                        doctors_list.append({list_key: eid, "doctor_fee": ""})
+                        seen_ids.add(eid)
+                    if not emit_row:
+                        return
+                    rk = (role_item_name, eid)
+                    if rk not in seen_doc_roles:
+                        seen_doc_roles.add(rk)
+                        d_name = _resolve_employee_name(eid) or eid
+                        surgery_doc_rows.append((role_item_name, role_desc, d_name))
 
-                a_id = str(doc.get("anaesthetist_id") or "").strip()
-                if a_id and a_id not in seen_ids:
-                    doctors_list.append({"anaesthetist_id": a_id, "doctor_fee": ""})
-                    seen_ids.add(a_id)
+                _add_surg_doc("SURGEON FEES", "Surgeon", doc.get("surgeon_id"), "surgeon_id", emit_row=False)
+                _add_surg_doc("ANAESTHETIST FEES", "Anaesthetist", doc.get("anaesthetist_id"), "anaesthetist_id")
+                for eid in _parse_extra_doc_ids(doc.get("additional_anaesthetists")):
+                    _add_surg_doc("ADDITIONAL ANAESTHETIST FEES", "Additional Anaesthetist", eid, "anaesthetist_id")
+                for eid in _parse_extra_doc_ids(doc.get("additional_doctors")):
+                    _add_surg_doc("ADDITIONAL DOCTOR FEES", "Additional Doctor", eid, "doctor_id")
 
-                add_a = doc.get("additional_anaesthetists")
-                if isinstance(add_a, str) and add_a.strip():
-                    try:
-                        add_a = _json.loads(add_a)
-                    except Exception:
-                        add_a = None
-                if isinstance(add_a, dict):
-                    for v in add_a.values():
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"anaesthetist_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-                elif isinstance(add_a, list):
-                    for v in add_a:
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"anaesthetist_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-
-                add_d = doc.get("additional_doctors")
-                if isinstance(add_d, str) and add_d.strip():
-                    try:
-                        add_d = _json.loads(add_d)
-                    except Exception:
-                        add_d = None
-                if isinstance(add_d, dict):
-                    for v in add_d.values():
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"doctor_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-                elif isinstance(add_d, list):
-                    for v in add_d:
-                        v_str = str(v or "").strip()
-                        if v_str and v_str not in seen_ids:
-                            doctors_list.append({"doctor_id": v_str, "doctor_fee": ""})
-                            seen_ids.add(v_str)
-                
                 invest_items.append({
-                    "invest_bill_no":           doc.get("reference_no", ""),
-                    "bill_object_id":           str(doc.get("_id")),
+                    "invest_bill_no":           ref_no,
+                    "bill_object_id":           obj_id_s,
                     "itemName":                 surg_name,
                     "price":                    price,
                     "rate":                     str(price),
@@ -4028,11 +4020,11 @@ def search_discharge_patient(request):
                     "amount":                   amt,
                     "billTypeNo":               "DIS01",
                     "bill_type":                2,
-                    "surgeon_id":              doc.get("surgeon_id", ""),
-                    "anaesthetist_id":         doc.get("anaesthetist_id", ""),
-                    "anesthesia_id":           doc.get("anesthesia_id", ""),
+                    "surgeon_id":               doc.get("surgeon_id", ""),
+                    "anaesthetist_id":          doc.get("anaesthetist_id", ""),
+                    "anesthesia_id":            doc.get("anesthesia_id", ""),
                     "additional_anaesthetists": doc.get("additional_anaesthetists"),
-                    "additional_doctors":      doc.get("additional_doctors"),
+                    "additional_doctors":       doc.get("additional_doctors"),
                     "doctors":                  doctors_list,
                     "test_id":                  None,
                     "doctor":                   _resolve_employee_name(str(doc.get("surgeon_id") or "").strip()) if doc.get("surgeon_id") else "",
@@ -4041,11 +4033,56 @@ def search_discharge_patient(request):
                     "source":                   "hospital_surgeryschedule",
                 })
 
-        # ── 7. hospital_implant_request ───────────────────────────────────────
+                # Add individual doctor rows one by one so user can type doctor fees
+                for role_item_name, role_desc, d_name in surgery_doc_rows:
+                    invest_items.append({
+                        "invest_bill_no":   ref_no,
+                        "bill_object_id":   obj_id_s,
+                        "itemName":         role_item_name,
+                        "price":            0.0,
+                        "rate":             "0",
+                        "quantity":         1,
+                        "discount":         0.0,
+                        "amount":           0.0,
+                        "billTypeNo":       "DIS01",
+                        "bill_type":        2,
+                        "test_id":          None,
+                        "doctor":           d_name,
+                        "doctor_fee":       "",
+                        "item_description": f"{surg_name} ({role_desc})",
+                        "payment_status":   doc.get("status", ""),
+                        "package_name":     doc.get("surgery_type", ""),
+                        "source":           "hospital_surgeryschedule_doctor",
+                    })
+
+        # ── 7. hospital_implant_request + hospital_velavansalesbill ──────────
         implant_q = get_query(
             ["inpatient_number", "ipNumber", "ip_number"],
             {"status": "Pending", "is_active": {"$ne": False}}
         )
+        velavan_bill_q = get_query(
+            ["ip_number", "ipNumber", "inpatient_number"],
+            {"is_cancelled": {"$ne": True}, "is_active": {"$ne": False}}
+        )
+        velavan_mrp_by_item = {}
+        if velavan_bill_q:
+            for vb_doc in db["hospital_velavansalesbill"].find(velavan_bill_q):
+                raw_vb_items = vb_doc.get("items", [])
+                if isinstance(raw_vb_items, str):
+                    try:
+                        raw_vb_items = _json.loads(raw_vb_items)
+                    except Exception:
+                        raw_vb_items = []
+                for vb_item in (raw_vb_items if isinstance(raw_vb_items, list) else []):
+                    if not isinstance(vb_item, dict):
+                        continue
+                    vb_iid = vb_item.get("item_id")
+                    if vb_iid is None:
+                        continue
+                    vb_mrp = _to_float(vb_item.get("mrp") or 0)
+                    if vb_mrp > 0:
+                        velavan_mrp_by_item[str(vb_iid).strip()] = vb_mrp
+
         total_implant_amt = 0.0
         if implant_q:
             for imp_doc in db["hospital_implant_request"].find(implant_q):
@@ -4059,23 +4096,28 @@ def search_discharge_patient(request):
                     if not isinstance(imp_item, dict):
                         continue
                     item_id_val = imp_item.get("item_id")
-                    qty = int(imp_item.get("quantity") or imp_item.get("qty") or 1)
-
-                    v_stock = None
-                    try:
-                        if item_id_val is not None:
-                            v_stock = db["hospital_velavan_stock"].find_one(
-                                {"item_id": int(item_id_val)},
-                                sort=[("created_date", -1)]
-                            )
-                    except Exception:
-                        pass
-                    if not v_stock and item_id_val is not None:
-                        v_stock = db["hospital_velavan_stock"].find_one({"item_id": str(item_id_val)})
+                    qty = _to_float(imp_item.get("quantity") or imp_item.get("qty") or 1)
+                    if qty <= 0:
+                        qty = 1
 
                     rate = 0.0
-                    if v_stock:
-                        rate = _to_float(v_stock.get("unitSellingCost") or v_stock.get("mrp") or v_stock.get("sellingCost") or 0)
+                    if item_id_val is not None:
+                        iid_key = str(item_id_val).strip()
+                        if iid_key in velavan_mrp_by_item:
+                            rate = velavan_mrp_by_item[iid_key]
+                        else:
+                            v_stock = None
+                            try:
+                                v_stock = db["hospital_velavan_stock"].find_one(
+                                    {"item_id": int(item_id_val)},
+                                    sort=[("created_date", -1)]
+                                )
+                            except Exception:
+                                pass
+                            if not v_stock:
+                                v_stock = db["hospital_velavan_stock"].find_one({"item_id": iid_key})
+                            if v_stock:
+                                rate = _to_float(v_stock.get("mrp") or v_stock.get("unitSellingCost") or v_stock.get("sellingCost") or 0)
 
                     total_implant_amt += (rate * qty)
 
@@ -5002,6 +5044,12 @@ def discharge_billing_list_create(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if (_to_float(data.get("discount_percent")) > 0 or _to_float(data.get("discount_amount")) > 0) and not str(data.get("disc_reason") or "").strip():
+            return Response(
+                {"error": "Discount reason is mandatory when discount is applied."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         req_uhid = str(data.get("uhid") or "").strip()
         req_ip   = str(data.get("ip_number") or data.get("ipNumber") or "").strip()
 
@@ -5171,6 +5219,11 @@ def discharge_billing_detail(request, pk):
         if curr_status in ("Billed", "Paid", "Partial") and req_status == "Estimate":
             return Response(
                 {"error": "Cannot save as Estimate once already Billed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if (_to_float(request.data.get("discount_percent")) > 0 or _to_float(request.data.get("discount_amount")) > 0) and not str(request.data.get("disc_reason") or "").strip():
+            return Response(
+                {"error": "Discount reason is mandatory when discount is applied."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         _apply_fields(billing, request.data, existing=billing, request=request)

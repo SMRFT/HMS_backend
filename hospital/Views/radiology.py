@@ -252,8 +252,11 @@ def get_investigations(request):
     from_date = request.GET.get('from_date')
     to_date = request.GET.get('to_date')
     invest_bill_no_filter = request.GET.get('investBillNo')
+    uhid_filter = (request.GET.get('uhid') or '').strip()
+    only_reported = (request.GET.get('only_reported') or '').strip().lower() in ('1', 'true', 'yes')
+    all_bill_types = bool(uhid_filter and (not bill_type_no or bill_type_no.upper() == 'ALL'))
 
-    if not bill_type_no:
+    if not bill_type_no and not uhid_filter:
         return JsonResponse({'error': 'billTypeNo query parameter is required'}, status=400)
 
     branch_code   = request.data.get('auth-branch-code',   'system')
@@ -268,20 +271,41 @@ def get_investigations(request):
     invest_price_collection      = db['hospital_investigationprice']
     refund_collection            = db['hospital_investrefund']
     radiology_format_collection  = db['hospital_radiology_formats']
+    bill_type_collection         = db['hospital_billtype']
     diagnostics_profile_coll     = global_db['backend_diagnostics_profile']   # ← new
 
     try:
-        # ── 0. Build item_id → itemName map from investigationprice ──────────
-        price_doc = invest_price_collection.find_one(
-            {'billTypeNo': bill_type_no, 'is_active': True},
-            {'_id': 0, 'Items': 1}
-        )
+        # ── 0. Build (billTypeNo, item_id) → itemName & billTypeNo → name maps ──
+        price_query = {'is_active': True} if all_bill_types else {'billTypeNo': bill_type_no, 'is_active': True}
         item_name_map = {}
-        if price_doc:
+        bill_type_name_map = {
+            'CT01': 'CT',
+            'MRI01': 'MRI',
+            'USG01': 'USG',
+            'XRAY01': 'X-RAY',
+            'CAR01': 'CARDIOLOGY',
+        }
+        for bt_doc in bill_type_collection.find(
+            {'is_active': True} if all_bill_types else {'billTypeNo': bill_type_no, 'is_active': True},
+            {'_id': 0, 'billTypeNo': 1, 'bill_name': 1}
+        ):
+            bt_code = (bt_doc.get('billTypeNo') or '').strip()
+            bt_name = (bt_doc.get('bill_name') or '').strip()
+            if bt_code and bt_name:
+                bill_type_name_map[bt_code] = bt_name
+
+        for price_doc in invest_price_collection.find(price_query, {'_id': 0, 'billTypeNo': 1, 'BillType': 1, 'Items': 1}):
+            bt = (price_doc.get('billTypeNo') or '').strip()
+            bt_label = (price_doc.get('BillType') or '').strip()
+            if bt and bt_label and bt not in bill_type_name_map:
+                bill_type_name_map[bt] = bt_label
             for itm in price_doc.get('Items', []):
                 raw_id = itm.get('item_id')
                 if raw_id is not None:
-                    item_name_map[int(raw_id)] = itm.get('itemName', '')
+                    try:
+                        item_name_map[(bt, int(raw_id))] = itm.get('itemName', '')
+                    except (ValueError, TypeError):
+                        pass
 
         # ── 1. Fetch billing records ──────────────────────────────────────────
         billing_filter = {'is_active': True}
@@ -291,6 +315,8 @@ def get_investigations(request):
             billing_filter['branch_code'] = branch_code
         if invest_bill_no_filter:
             billing_filter['investBillNo'] = invest_bill_no_filter
+        if uhid_filter:
+            billing_filter['uhid'] = uhid_filter
 
         if from_date or to_date:
             date_filter = {}
@@ -359,7 +385,7 @@ def get_investigations(request):
 
             matched_items = []
             for i in items:
-                if i.get('billTypeNo') != bill_type_no:
+                if not all_bill_types and i.get('billTypeNo') != bill_type_no:
                     continue
                 tid = i.get('item_id') or i.get('test_id')
                 try:
@@ -383,17 +409,23 @@ def get_investigations(request):
         bill_nos = [r['investBillNo'] for r in filtered_records if r.get('investBillNo')]
         report_filter = {
             'investBillNo': {'$in': bill_nos},
-            'billTypeNo':   bill_type_no,
             'is_active':    True
         }
+        if not all_bill_types:
+            report_filter['billTypeNo'] = bill_type_no
+        if only_reported:
+            report_filter['has_report'] = True
         if hospital_code:
             report_filter['hospital_code'] = hospital_code
         if branch_code:
             report_filter['branch_code'] = branch_code
 
         ct_reports = list(ct_report_collection.find(report_filter, {'_id': 0}))
+        if only_reported and not ct_reports:
+            return JsonResponse([], safe=False)
 
         report_map = {}
+        report_empty_bt_map = {}
         for r in ct_reports:
             for field in ['date', 'created_date', 'lastmodified_date',
                           'approved_date', 'deleted_date',
@@ -407,7 +439,10 @@ def get_investigations(request):
 
             raw_item_id        = r.get('item_id')
             normalized_item_id = int(raw_item_id) if raw_item_id is not None else None
-            report_map[(r.get('investBillNo'), r.get('billTypeNo'), normalized_item_id)] = r
+            r_bt = (r.get('billTypeNo') or '').strip()
+            report_map[(r.get('investBillNo'), r_bt, normalized_item_id)] = r
+            if all_bill_types and not r_bt:
+                report_empty_bt_map[(r.get('investBillNo'), normalized_item_id)] = r
 
         # ── 5. Fetch patients ─────────────────────────────────────────────────
         uhid_list = list({r['uhid'] for r in filtered_records if r.get('uhid', '').strip()})
@@ -437,30 +472,27 @@ def get_investigations(request):
                     insurance_map[str(ip['company_code'])] = ip.get('company_name', '')
 
         # ── 5b. Doctor / ReferredBy Cache ─────────────────────────────────────
-        doctor_ids      = set()
-        referred_by_ids = set()
+        all_profile_ids = set()
 
         for record in filtered_records:
-            doc_val = record.get('doctor', '')
-            ref_val = record.get('referredBy', '')
+            for field_name in ('doctor', 'referredBy'):
+                raw_val = str(record.get(field_name) or '').strip()
+                if raw_val and raw_val.upper() != 'SELF':
+                    all_profile_ids.add(raw_val)
+                    if raw_val.isdigit():
+                        all_profile_ids.add(int(raw_val))
 
-            if doc_val and str(doc_val).upper() != 'SELF':
-                doctor_ids.add(str(doc_val))
-            if ref_val and str(ref_val).upper() != 'SELF':
-                referred_by_ids.add(str(ref_val))
+        diagnostics_profile_cache = {}  # str(employeeId).strip() → employeeName
 
-        diagnostics_profile_cache = {}  # employeeId → employeeName
-
-        all_profile_ids = doctor_ids | referred_by_ids
         if all_profile_ids:
             profile_docs = diagnostics_profile_coll.find(
                 {'employeeId': {'$in': list(all_profile_ids)}},
                 {'_id': 0, 'employeeId': 1, 'employeeName': 1}
             )
             for p in profile_docs:
-                emp_id = str(p.get('employeeId', ''))
+                emp_id = str(p.get('employeeId') or '').strip()
                 if emp_id:
-                    diagnostics_profile_cache[emp_id] = p.get('employeeName', '')
+                    diagnostics_profile_cache[emp_id] = str(p.get('employeeName') or '').strip()
 
         # ── 5c. Admission Cache for IP Patients (High Risk) ──────────────────
         ip_numbers = list({
@@ -485,24 +517,33 @@ def get_investigations(request):
 
         # ── 6. Batch Radiology Format Cache ──────────────────────────────────
         all_item_ids = set()
-        for record in filtered_records:
-            for item in record.get('_matched_items', []):
-                tid = item.get('test_id') or item.get('item_id')
-                if tid is not None:
+        if only_reported:
+            for r in ct_reports:
+                raw_id = r.get('item_id')
+                if raw_id is not None:
                     try:
-                        all_item_ids.add(int(tid))
+                        all_item_ids.add(int(raw_id))
                     except (ValueError, TypeError):
                         pass
+        else:
+            for record in filtered_records:
+                for item in record.get('_matched_items', []):
+                    tid = item.get('test_id') or item.get('item_id')
+                    if tid is not None:
+                        try:
+                            all_item_ids.add(int(tid))
+                        except (ValueError, TypeError):
+                            pass
 
         format_map = {}
         if all_item_ids:
-            format_docs = radiology_format_collection.find(
-                {
-                    'item_id':    {'$in': list(all_item_ids)},
-                    'billTypeNo': bill_type_no,
-                    'is_active':  True
-                }
-            )
+            format_query = {
+                'item_id':   {'$in': list(all_item_ids)},
+                'is_active': True
+            }
+            if not all_bill_types:
+                format_query['billTypeNo'] = bill_type_no
+            format_docs = radiology_format_collection.find(format_query)
             for fdoc in format_docs:
                 fdoc.pop('_id', None)
                 for field in ['last_modified_date']:
@@ -511,12 +552,13 @@ def get_investigations(request):
                 fid = fdoc.get('item_id')
                 if fid is not None:
                     try:
-                        format_map[int(fid)] = fdoc
+                        format_map[(fdoc.get('billTypeNo'), int(fid))] = fdoc
                     except (ValueError, TypeError):
                         pass
 
         # ── 7. Build result ───────────────────────────────────────────────────
         result = []
+        seen_reported_keys = set()
         for record in filtered_records:
             invest_bill_no = record.get('investBillNo')
             if not invest_bill_no:
@@ -581,18 +623,18 @@ def get_investigations(request):
             base['insurance_company'] = comp_name
 
             # ── Doctor name ───────────────────────────────────────────────────
-            doc_val = record.get('doctor', '')
-            if doc_val and str(doc_val).upper() == 'SELF':
+            doc_val = str(record.get('doctor') or '').strip()
+            if doc_val and doc_val.upper() == 'SELF':
                 base['doctorName'] = 'SELF'
             else:
-                base['doctorName'] = diagnostics_profile_cache.get(str(doc_val), '')
+                base['doctorName'] = diagnostics_profile_cache.get(doc_val, '')
 
             # ── ReferredBy name ───────────────────────────────────────────────
-            ref_val = record.get('referredBy', '')
-            if ref_val and str(ref_val).upper() == 'SELF':
+            ref_val = str(record.get('referredBy') or '').strip()
+            if ref_val and ref_val.upper() == 'SELF':
                 base['referredByName'] = 'SELF'
             else:
-                base['referredByName'] = diagnostics_profile_cache.get(str(ref_val), '')
+                base['referredByName'] = diagnostics_profile_cache.get(ref_val, '')
 
             # ── High Risk Alert from Admission ────────────────────────────────
             ip_val = str(record.get('ipNumber') or '').strip()
@@ -605,17 +647,44 @@ def get_investigations(request):
             for item in matched_items:
                 raw_item_id = item.get('item_id') or item.get('test_id')
                 item_id     = int(raw_item_id) if raw_item_id is not None else None
+                item_bill_type = (item.get('billTypeNo') or record.get('billTypeNo') or ('' if all_bill_types else bill_type_no)).strip()
 
-                item_name = item_name_map.get(item_id) or item.get('itemName', '')
-                report    = report_map.get((invest_bill_no, bill_type_no, item_id))
+                report = report_map.get((invest_bill_no, item_bill_type, item_id))
+                if not report and all_bill_types and not item_bill_type:
+                    report = report_empty_bt_map.get((invest_bill_no, item_id))
+
+                if only_reported and not (report and report.get('has_report', False)):
+                    continue
+
+                effective_bt = (report.get('billTypeNo') if report else None) or item_bill_type
+                effective_bt = effective_bt.strip() if isinstance(effective_bt, str) else ''
+
+                if only_reported:
+                    dedup_key = (invest_bill_no, effective_bt, item_id)
+                    if dedup_key in seen_reported_keys:
+                        continue
+                    seen_reported_keys.add(dedup_key)
+
+                item_name = (
+                    item_name_map.get((effective_bt, item_id))
+                    or item_name_map.get((item_bill_type, item_id))
+                    or item.get('itemName', '')
+                    or (report.get('itemName', '') if report else '')
+                )
+
+                fmt_doc = format_map.get((effective_bt, item_id)) or format_map.get((item_bill_type, item_id))
+                bill_type_label = bill_type_name_map.get(effective_bt) or bill_type_name_map.get(item_bill_type) or effective_bt or item_bill_type or ''
+                dept_name = (fmt_doc.get('department') if fmt_doc else '') or bill_type_label
 
                 row = base.copy()
+                row['billTypeNo']   = effective_bt or item_bill_type
+                row['billTypeName'] = bill_type_label
+                row['department']   = dept_name
                 row['item_id']   = item_id
                 row['itemName']  = item_name
                 row['report']    = report
                 row['hasReport'] = report.get('has_report', False) if report else False
 
-                fmt_doc = format_map.get(item_id)
                 if fmt_doc:
                     fmt_base = {
                         k: v for k, v in fmt_doc.items()

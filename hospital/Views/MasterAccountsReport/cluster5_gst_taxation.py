@@ -31,8 +31,10 @@ def sales_tax_register_api(request):
         from_str = data.get("from_date") or data.get("start_date")
         to_str = data.get("to_date") or data.get("end_date")
         
-        f_d = parse_date(from_str) if from_str else datetime.now().date()
-        t_d = parse_date(to_str, is_end=True) if to_str else datetime.now()
+        parsed_f = parse_date(from_str) if from_str else None
+        parsed_t = parse_date(to_str, is_end=True) if to_str else None
+        f_d = parsed_f if parsed_f else datetime.combine(datetime.now().date(), datetime.min.time())
+        t_d = parsed_t if parsed_t else datetime.now()
         f_dt_utc = f_d - timedelta(hours=5, minutes=30)
         t_dt_utc = t_d - timedelta(hours=5, minutes=30)
 
@@ -54,11 +56,21 @@ def sales_tax_register_api(request):
                 c_date = p.get("created_date") or p.get("bill_date")
                 d_str = format_ist_date(c_date) if c_date else str(f_d)[:10]
                 
-                # Standard pharmacy medicine rate in India: 5% GST (2.5% CGST + 2.5% SGST)
-                taxable = round(gross_amt / 1.05, 2)
-                gst = round(gross_amt - taxable, 2)
-                cgst = round(gst / 2.0, 2)
-                sgst = round(gst - cgst, 2)
+                gst_rate = clean_num(p.get("gst_percentage") or p.get("gst_rate") or p.get("tax_percentage"))
+                stored_cgst = clean_num(p.get("cgst") or p.get("cgst_amount"))
+                stored_sgst = clean_num(p.get("sgst") or p.get("sgst_amount"))
+                stored_taxable = clean_num(p.get("taxable_amount") or p.get("taxable_value"))
+                if stored_taxable > 0 or stored_cgst > 0 or stored_sgst > 0:
+                    taxable = round(stored_taxable, 2) if stored_taxable > 0 else round(gross_amt - stored_cgst - stored_sgst, 2)
+                    cgst = round(stored_cgst, 2)
+                    sgst = round(stored_sgst, 2)
+                else:
+                    # Fallback to 5% standard pharmacy GST only when stored GST fields are absent
+                    eff_rate = gst_rate if gst_rate > 0 else 5.0
+                    taxable = round(gross_amt / (1.0 + eff_rate / 100.0), 2)
+                    gst = round(gross_amt - taxable, 2)
+                    cgst = round(gst / 2.0, 2)
+                    sgst = round(gst - cgst, 2)
                 
                 day_map.setdefault(d_str, {"date": d_str, "taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "total": 0.0, "invoices": 0})
                 day_map[d_str]["taxable"] += taxable
@@ -93,7 +105,7 @@ def sales_tax_register_api(request):
                 "data": rows
             }, status=status.HTTP_200_OK)
         finally:
-            client.close()
+            pass
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 

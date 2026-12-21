@@ -636,8 +636,10 @@ def miscellaneous_payment_api(request):
         
         client, db, g_db = get_db()
         try:
-            f_d = parse_date(f_str) if f_str else datetime.now().date()
-            t_d = parse_date(t_str, is_end=True) if t_str else datetime.now()
+            parsed_f = parse_date(f_str) if f_str else None
+            parsed_t = parse_date(t_str, is_end=True) if t_str else None
+            f_d = parsed_f if parsed_f else datetime.combine(datetime.now().date(), datetime.min.time())
+            t_d = parsed_t if parsed_t else datetime.now()
             f_dt_utc = f_d - timedelta(hours=5, minutes=30)
             t_dt_utc = t_d - timedelta(hours=5, minutes=30)
             
@@ -939,7 +941,7 @@ def miscellaneous_payment_api(request):
                 "sales_returns": [v for v in vouchers if v.get("is_sales_return") or v["voucher_type"] == "Sales Return"]
             }, status=status.HTTP_200_OK)
         finally:
-            client.close()
+            pass
     except Exception as e:
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 

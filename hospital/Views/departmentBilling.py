@@ -360,10 +360,13 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                     patients_map[p.uhid] = p
 
             company_codes = list({
-                (adm.company_code or getattr(pt, 'company_code', '') or '').strip()
+                (
+                    (adm.company_code or '') if (adm.customer_type or '').strip()
+                    else (adm.company_code or getattr(pt, 'company_code', '') or '')
+                ).strip()
                 for adm in admissions
                 for pt in [patients_map.get(adm.uhid)]
-                if pt and (adm.company_code or getattr(pt, 'company_code', None))
+                if pt
             })
             company_codes = [c for c in company_codes if c]
             insurance_map = {}
@@ -401,10 +404,17 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                     room_no = latest_room.get("roomNo")
                     bed_no = latest_room.get("bedNo")
 
-                comp_code = (adm.company_code or getattr(pt, 'company_code', '') or '').strip()
-                comp_name = insurance_map.get(comp_code, None) if comp_code else None
-                if not comp_name and getattr(adm, 'insurance_company', None):
-                    comp_name = adm.insurance_company
+                adm_cust_type = (getattr(adm, 'customer_type', None) or '').strip()
+                if adm_cust_type:
+                    comp_code = (adm.company_code or '').strip()
+                    comp_name = insurance_map.get(comp_code, None) if comp_code else None
+                    if not comp_name and getattr(adm, 'insurance_company', None):
+                        comp_name = adm.insurance_company
+                    cust_type_val = adm_cust_type
+                else:
+                    comp_code = (getattr(pt, 'company_code', '') or '').strip()
+                    comp_name = insurance_map.get(comp_code, None) if comp_code else None
+                    cust_type_val = getattr(pt, 'customer_type', '')
 
                 results_list.append({
                     'ipNumber': adm.ipNumber,
@@ -422,7 +432,7 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                     'city': pt.city,
                     'state': pt.state,
                     'zipcode': pt.zipcode,
-                    'customer_type': adm.customer_type or getattr(pt, 'customer_type', ''),
+                    'customer_type': cust_type_val,
                     'company_code': comp_code,
                     'company_name': comp_name,
                     'room_no': room_no,
@@ -482,7 +492,14 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        company_code = (getattr(admission, 'company_code', None) or getattr(patient, 'company_code', None) or "").strip()
+        adm_cust_type = (getattr(admission, 'customer_type', None) or '').strip()
+        if adm_cust_type:
+            company_code = (getattr(admission, 'company_code', None) or "").strip()
+            cust_type_val = adm_cust_type
+        else:
+            company_code = (getattr(admission, 'company_code', None) or getattr(patient, 'company_code', None) or "").strip()
+            cust_type_val = patient.customer_type
+
         company_name = None
         if company_code:
             insurance = InsuranceProvider.objects.filter(
@@ -569,7 +586,7 @@ def ip_patient_detail_by_ipNumber(request, ipNumber):
             'city': patient.city,
             'state': patient.state,
             'zipcode': patient.zipcode,
-            'customer_type': admission.customer_type or patient.customer_type,
+            'customer_type': cust_type_val,
             'company_code': company_code,
             'company_name': company_name,
         }
@@ -1937,6 +1954,7 @@ def billing_report_view(request):
                 },
                 {"_id": 0, "investBillNo": 1, "item": 1,
                  "refundBillNo": 1, "refundBillDate": 1, "refundRemarks": 1,
+                 "refund_finalPrice": 1,
                  "is_approved": 1, "approved_by": 1, "approved_date": 1}
             )
 
@@ -1968,13 +1986,14 @@ def billing_report_view(request):
                 # One entry per refund document (previously duplicated per item)
                 if items:
                     refund_details.setdefault(bill_no, []).append({
-                        "refundBillNo":   rdoc.get("refundBillNo", ""),
-                        "refundBillDate": rdoc.get("refundBillDate", ""),
-                        "refundRemarks":  rdoc.get("refundRemarks", ""),
-                        "is_approved":    rdoc.get("is_approved", False),
-                        "approved_by":    rdoc.get("approved_by", None),
-                        "approved_date":  rdoc.get("approved_date", None),
-                        "item":           items,
+                        "refundBillNo":      rdoc.get("refundBillNo", ""),
+                        "refundBillDate":    rdoc.get("refundBillDate", ""),
+                        "refundRemarks":     rdoc.get("refundRemarks", ""),
+                        "refund_finalPrice": rdoc.get("refund_finalPrice", ""),
+                        "is_approved":       rdoc.get("is_approved", False),
+                        "approved_by":       rdoc.get("approved_by", None),
+                        "approved_date":     rdoc.get("approved_date", None),
+                        "item":              items,
                     })
 
         # ── Batch Patient Cache ────────────────────────────────

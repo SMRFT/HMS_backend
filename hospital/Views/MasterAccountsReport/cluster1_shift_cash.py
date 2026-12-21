@@ -251,10 +251,16 @@ def daily_cash_report_api(request):
             outlet_code=data.get("outlet_code") or data.get("outlet")
         )
         
+        def _norm_iso_date(val):
+            s = str(val or "").strip()[:10]
+            if len(s) == 10 and s[2] == "/" and s[5] == "/":
+                return f"{s[6:10]}-{s[3:5]}-{s[0:2]}"
+            return s
+
         # Group cash flow day by day
         day_map = {}
         for b in res["bills"]:
-            dt_str = b["date"][:10]
+            dt_str = _norm_iso_date(b["date"])
             if not dt_str:
                 continue
             day_map.setdefault(dt_str, {
@@ -300,7 +306,7 @@ def daily_cash_report_api(request):
                     day_map[dt_str]["op_cash"] += amt
                 
         for v in res["expense_vouchers"]:
-            dt_str = v["date"][:10]
+            dt_str = _norm_iso_date(v["date"])
             if not dt_str:
                 continue
             day_map.setdefault(dt_str, {
@@ -324,7 +330,7 @@ def daily_cash_report_api(request):
         # Tally with shift-level resolved sales returns per date
         date_shift_returns = {}
         for s in res.get("shift_reconciliation", []):
-            s_dt = s.get("date") or ""
+            s_dt = _norm_iso_date(s.get("date") or "")
             if s_dt:
                 date_shift_returns[s_dt] = date_shift_returns.get(s_dt, 0.0) + clean_num(s.get("sales_return"))
 
