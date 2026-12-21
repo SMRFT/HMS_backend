@@ -5552,12 +5552,14 @@ def _get_param_from_core_test(core_test, device_id, test_code=None, param_index=
     return None
 
 
-def fetch_patient_diagnostic_lab_results(uhid, ip_number=None, client=None):
+def fetch_patient_diagnostic_lab_results(uhid, ip_number=None, client=None, ip_only=False):
     """
     Retrieve diagnostic test results for a patient from Diagnostics.core_testvalue & core_mbtestvalue
     joining with core_hmsbarcode and core_testdetails (same as Discharge Summary).
-    Retrieves all tests performed for this UHID across all historical dates.
+    When ip_only=True, restricts results strictly to the specified ip_number.
     """
+    if ip_only and not ip_number:
+        return {'testdetails': [], 'auto_blood_investigations': {}}
     if not uhid and not ip_number:
         return {'testdetails': [], 'auto_blood_investigations': {}}
 
@@ -5578,22 +5580,23 @@ def fetch_patient_diagnostic_lab_results(uhid, ip_number=None, client=None):
         seen_barcodes = set()
 
         # Query candidates for UHID & IP Number
-        candidates = []
-        if uhid:
-            u_clean = str(uhid).strip()
-            if u_clean:
-                candidates.append(u_clean)
-                if '/' in u_clean:
-                    suffix = u_clean.split('/')[-1]
-                    if suffix and suffix != u_clean:
-                        candidates.append(suffix)
+        if not ip_only:
+            candidates = []
+            if uhid:
+                u_clean = str(uhid).strip()
+                if u_clean:
+                    candidates.append(u_clean)
+                    if '/' in u_clean:
+                        suffix = u_clean.split('/')[-1]
+                        if suffix and suffix != u_clean:
+                            candidates.append(suffix)
 
-        for cand in candidates:
-            for b in core_hmsbarcode.find({'patient_id': cand}).sort('created_date', -1):
-                bc = b.get('barcode')
-                if bc and bc not in seen_barcodes:
-                    seen_barcodes.add(bc)
-                    barcode_docs.append(b)
+            for cand in candidates:
+                for b in core_hmsbarcode.find({'patient_id': cand}).sort('created_date', -1):
+                    bc = b.get('barcode')
+                    if bc and bc not in seen_barcodes:
+                        seen_barcodes.add(bc)
+                        barcode_docs.append(b)
 
         if ip_number:
             ip_clean = str(ip_number).strip()
@@ -5607,7 +5610,7 @@ def fetch_patient_diagnostic_lab_results(uhid, ip_number=None, client=None):
         # Also check hospital_investbilling for any linked investigation bills
         try:
             invest_q = []
-            if uhid:
+            if not ip_only and uhid:
                 invest_q.append({'uhid': str(uhid).strip()})
             if ip_number:
                 invest_q.append({'ipNumber': str(ip_number).strip()})
@@ -5853,7 +5856,7 @@ def fetch_patient_diagnostic_lab_results(uhid, ip_number=None, client=None):
 
 
 @api_view(['GET'])
-# @permission_classes([HasRoleAndDataPermission])
+@permission_classes([HasRoleAndDataPermission])
 def dialysis_patient_details(request):
 
     uhid      = request.GET.get('uhid')
@@ -6049,7 +6052,9 @@ def dialysis_patient_details(request):
 
         patient["is_admitted"] = is_admitted
         patient["admission_status"] = "ADMITTED" if is_admitted else "NOT ADMITTED"
-        if adm_ip and not patient.get("ip_number"):
+        if is_admitted and adm_ip:
+            patient["ip_number"] = adm_ip
+        elif adm_ip and not patient.get("ip_number"):
             patient["ip_number"] = adm_ip
         if adm_insurance:
             patient["insurance_company"] = adm_insurance
@@ -6061,11 +6066,12 @@ def dialysis_patient_details(request):
 
         # -----------------------------------------------------
         # DIAGNOSTIC LAB REPORTS / INVESTIGATIONS (Diagnostics DB)
+        # Filter strictly by currently admitted IP number (is_admitted: True)
         # -----------------------------------------------------
         include_lab = (len(patient_data) <= 2) or (request.GET.get('include_lab') == 'true')
-        if include_lab:
+        if include_lab and is_admitted and adm_ip:
             try:
-                diag_res = fetch_patient_diagnostic_lab_results(p_uhid, p_ip, client=client)
+                diag_res = fetch_patient_diagnostic_lab_results(p_uhid, adm_ip, client=client, ip_only=True)
                 patient["lab_reports"] = diag_res.get("testdetails", [])
                 patient["testdetails"] = diag_res.get("testdetails", [])
                 patient["auto_blood_investigations"] = diag_res.get("auto_blood_investigations", {})
@@ -6112,7 +6118,7 @@ import json
 from ..serializers import DialysisDischargeSummarySerializer
 
 
-@api_view(["POST"])
+@api_view(["POST", "PUT", "PATCH"])
 @permission_classes([HasRoleAndDataPermission])
 def create_dialysis_discharge_summary(request):
 
@@ -6217,6 +6223,7 @@ def create_dialysis_discharge_summary(request):
             "gender":     data.get("gender"),
 
             "uhid":       data.get("uhid"),
+            "ip_number":  data.get("ip_number") or data.get("ipNumber") or "",
             "consultant": data.get("consultant"),
             "icd":        icd_val,
             "id_no":      icd_val,
@@ -6257,10 +6264,61 @@ def create_dialysis_discharge_summary(request):
         else:
             target_date = today_date
 
-        existing_today = DialysisDischargeSummary.objects.filter(
-            uhid__iexact=str(payload["uhid"]).strip(),
-            date=target_date
-        ).first()
+        is_edit = request.method in ("PUT", "PATCH") or bool(data.get("is_edit"))
+        record_id = data.get("record_id") or data.get("id")
+
+        existing_today = None
+        if is_edit and record_id:
+            try:
+                existing_today = DialysisDischargeSummary.objects.filter(id=int(record_id)).first()
+            except Exception:
+                existing_today = None
+        if not existing_today:
+            existing_today = DialysisDischargeSummary.objects.filter(
+                uhid__iexact=str(payload["uhid"]).strip(),
+                date=target_date
+            ).first()
+
+        if is_edit:
+            if not existing_today:
+                return Response(
+                    {
+                        "success": False,
+                        "status_code": 404,
+                        "message": f"Dialysis discharge summary not found for UHID {payload['uhid']} on {target_date}.",
+                        "data": None
+                    },
+                    status=status.HTTP_404_NOT_FOUND
+                )
+            # Lab investigations cannot be edited in Edit mode — preserve existing blood_investigations
+            edit_payload = {k: v for k, v in payload.items() if k != "blood_investigations"}
+            serializer = DialysisDischargeSummarySerializer(existing_today, data=edit_payload, partial=True)
+            if serializer.is_valid():
+                serializer.save(
+                    lastmodified_by=employee_id,
+                    lastmodified_date=timezone.now(),
+                )
+                return Response(
+                    {
+                        "success": True,
+                        "status_code": 200,
+                        "message": f"Dialysis discharge summary for {existing_today.name} updated successfully.",
+                        "data": serializer.data
+                    },
+                    status=status.HTTP_200_OK
+                )
+            first_field, first_msgs = next(iter(serializer.errors.items()))
+            first_msg = first_msgs[0] if isinstance(first_msgs, list) else str(first_msgs)
+            return Response(
+                {
+                    "success": False,
+                    "status_code": 400,
+                    "message": f"Validation failed — {first_field}: {first_msg}",
+                    "errors": serializer.errors,
+                    "data": None
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         if existing_today:
             return Response(

@@ -317,7 +317,8 @@ urlpatterns = [
     path("discharge-billing/send-visit-reminders/", discharge.send_discharge_visit_reminders_api, name="discharge-billing-send-visit-reminders"),
     path("send-discharge-visit-reminder/", discharge.send_single_discharge_visit_reminder_api, name="send-single-discharge-visit-reminder"),
     path("patient-next-visit-logs/", discharge.patient_next_visit_logs_api, name="patient-next-visit-logs"),
-    path("dialysis-discharge-summary/", discharge.create_dialysis_discharge_summary, name="dialysis-discharge-summary"),
+    
+    # Dialysis Discharge Summary url's
     path("create_dialysis_discharge_summary/", discharge.create_dialysis_discharge_summary, name="create_dialysis_discharge_summary"),
     path("Print_dialysis_dischargesummary/", discharge.Print_dialysis_dischargesummary, name="Print_dialysis_dischargesummary"),
     path('dialysis_patient_details/', discharge.dialysis_patient_details, name='dialysis_patient_details'),
@@ -679,8 +680,8 @@ urlpatterns = [
     path('stores-indent-returns/approve/<str:pk>/', stores.stores_indent_return_approve, name='stores_indent_return_approve'),
     path('stores-indent-returns/reject/<str:pk>/', stores.stores_indent_return_reject, name='stores_indent_return_reject'),
     path('stores-indent-returns/delete/<str:pk>/', stores.stores_indent_return_delete, name='stores_indent_return_delete'),
-    path('stores-get_stores_lab_approved_items/', stores.get_stores_lab_approved_items, name='get_stores_lab_approved_items'),
-    path('stores-stores_daily_usage_items/', stores.stores_daily_usage_items, name='stores_daily_usage_items'),
+    path('stores_get_lab_items/', stores.stores_get_lab_items, name='stores_get_lab_items'),
+    path('stores_used_items/', stores.stores_used_items, name='stores_used_items'),
     path('stores-stores_daily_usage_report/', stores.stores_lab_used_qty_report, name='stores_lab_used_qty_report'),
     path('vending-machine-sales/', stores.vending_machine_sales_list_create, name='vending_machine_sales_list_create'),
     path('vending-machine-sales/import-excel/', stores.vending_machine_sales_import_excel, name='vending_machine_sales_import_excel'),
@@ -947,6 +948,8 @@ urlpatterns = [
     path('mhc_save_details/', MHC.mhc_save_details, name='mhc_save_details'),
     path('mhc_report/', MHC.mhc_report, name='mhc_report'),
     path('mhc_dashboard/', MHC.mhc_dashboard, name='mhc_dashboard'),
+    path('getbilltype_mhc/', MHC.getbilltype_mhc, name='getbilltype_mhc'),
+    path('MHCBillAnalysis/', MHC.mhc_bill_analysis, name='MHCBillAnalysis'),
     path('mhc_source/', MHC.mhc_source, name='mhc_source'),
 
     # MRD (Medical Records Department)
