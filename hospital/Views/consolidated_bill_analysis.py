@@ -528,15 +528,15 @@ def consolidated_bill_analysis_view(request):
                 if d.get(k) and str(d[k]).strip().upper() != "SELF":
                     emp_ids.add(str(d[k]).strip())
         for d in pharm_docs:
-            for k in ("doctor_id", "created_by", "pharmacist_id", "cashier_id"):
-                if d.get(k):
+            for k in ("doctor_id", "doctor", "doctor_name", "doctorName", "created_by", "pharmacist_id", "cashier_id"):
+                if d.get(k) and str(d[k]).strip().upper() != "SELF":
                     emp_ids.add(str(d[k]).strip())
         for d in invest_docs:
-            for k in ("doctor", "referredBy", "created_by", "approved_by", "CashierID"):
+            for k in ("doctor", "doctor_id", "referredBy", "referred_by", "doctorName", "created_by", "approved_by", "CashierID"):
                 if d.get(k) and str(d[k]).strip().upper() != "SELF":
                     emp_ids.add(str(d[k]).strip())
         for d in disch_docs:
-            for k in ("doctor", "created_by", "cancelled_by"):
+            for k in ("doctor", "doctor_id", "admitting_doctor", "created_by", "cancelled_by"):
                 if d.get(k) and str(d[k]).strip().upper() != "SELF":
                     emp_ids.add(str(d[k]).strip())
 
@@ -718,7 +718,11 @@ def consolidated_bill_analysis_view(request):
             pm_raw = str(pd.get("method") or ap.get("payment_mode") or cc_doc.get("payment_mode") or "").strip()
 
             is_refunded = bool(ap.get("is_refund")) or raw_stat.lower() == "refunded"
-            is_cancelled = (raw_stat.lower() == "cancelled") or (ap.get("is_advanceActive") is False and not is_refunded)
+            is_cancelled = (
+                (raw_stat.lower() in ("cancelled", "deleted"))
+                or bool(ap.get("is_cancelled") is True)
+                or (ap.get("is_advanceActive") is False and not is_refunded)
+            )
             is_pending = (raw_stat.lower() == "pending") and not is_cancelled and not is_refunded
 
             if is_cancelled:
@@ -821,6 +825,7 @@ def consolidated_bill_analysis_view(request):
                 "outlet_code": str(ap.get("outlet_code") or (admission_doc or {}).get("outlet_code") or "—"),
                 "shift_no": str(ap.get("shiftno") or cc_doc.get("shift_no") or "—"),
                 "created_by": ap.get("created_by_name") or _resolve_emp(ap.get("created_by") or ""),
+                "doctor": _resolve_emp(ap.get("doctor") or ap.get("doctor_id") or "") or patient_info.get("doctor") or "",
                 "remarks": str(ap.get("remarks") or "").strip(),
                 "items": [
                     {"name": "IP Advance Deposit", "qty": 1, "rate": round(ip_adv_part, 2), "discount": 0.0, "amount": round(ip_adv_part, 2), "status": derived_status},
@@ -1032,7 +1037,12 @@ def consolidated_bill_analysis_view(request):
             bno = str(pb.get("bill_no") or "").strip()
             b_status_raw = str(pb.get("billing_status") or "Billed").strip()
             b_status_l = b_status_raw.lower()
-            is_cancelled = bool(pb.get("is_deleted") is True or b_status_l in ("cancelled", "deleted"))
+            is_cancelled = bool(
+                pb.get("is_deleted") is True
+                or pb.get("is_cancelled") is True
+                or pb.get("is_active") is False
+                or b_status_l in ("cancelled", "deleted")
+            )
 
             p_mode_raw = str(pb.get("payment_mode") or "").strip()
             b_mode_raw = str(pb.get("billing_mode") or "DIRECT").strip()
@@ -1241,7 +1251,9 @@ def consolidated_bill_analysis_view(request):
                 "outlet_code": str(pb.get("outlet_code") or "—"),
                 "shift_no": str(pb.get("shiftno") or "—"),
                 "created_by": _resolve_emp(pb.get("created_by") or pb.get("pharmacist_id") or ""),
-                "doctor": _resolve_emp(pb.get("doctor_id") or ""),
+                "doctor": _resolve_emp(
+                    pb.get("doctor_id") or pb.get("doctor") or pb.get("doctor_name") or pb.get("doctorName") or ""
+                ) or patient_info.get("doctor") or "",
                 "remarks": str(pb.get("delete_reason") or pb.get("edit_reason") or "").strip(),
                 "items": items_clean,
                 "refunds_returns": returns_list,
@@ -1263,7 +1275,13 @@ def consolidated_bill_analysis_view(request):
             if not bno:
                 continue
 
-            is_deleted = (inv.get("is_active") is False) or (bool(inv.get("is_delete_requested")) and bool(inv.get("is_approved")))
+            p_stat_chk = str(inv.get("paymentStatus") or inv.get("payment_status") or "").strip().lower()
+            is_deleted = (
+                (inv.get("is_active") is False)
+                or bool(inv.get("is_cancelled") is True)
+                or (bool(inv.get("is_delete_requested")) and bool(inv.get("is_approved")))
+                or (p_stat_chk in ("cancelled", "deleted"))
+            )
             is_del_pending = bool(inv.get("is_delete_requested")) and not is_deleted and not bool(inv.get("is_approved"))
 
             pm_raw = str(inv.get("paymentMethod") or inv.get("payment_mode") or "Cash").strip()
@@ -1419,7 +1437,9 @@ def consolidated_bill_analysis_view(request):
                 "outlet_code": str(inv.get("outlet_code") or "—"),
                 "shift_no": str(inv.get("shiftno") or "—"),
                 "created_by": _resolve_emp(inv.get("created_by") or ""),
-                "doctor": _resolve_emp(inv.get("doctor") or inv.get("referredBy") or ""),
+                "doctor": _resolve_emp(
+                    inv.get("doctor") or inv.get("doctor_id") or inv.get("referredBy") or inv.get("referred_by") or inv.get("doctorName") or ""
+                ) or patient_info.get("doctor") or "",
                 "remarks": str(inv.get("deleteRemarks") or inv.get("editRemarks") or "").strip(),
                 "items": items_clean,
                 "refunds_returns": refund_list,
@@ -1435,7 +1455,7 @@ def consolidated_bill_analysis_view(request):
 
             st_raw = str(dis.get("status") or "Billed").strip()
             st_l = st_raw.lower()
-            is_cancelled = bool(dis.get("is_cancelled") is True or st_l == "cancelled")
+            is_cancelled = bool(dis.get("is_cancelled") is True or dis.get("is_active") is False or st_l in ("cancelled", "deleted"))
 
             pm_raw = str(dis.get("payment_method") or dis.get("payment_mode") or "Cash").strip()
             pd = dis.get("payment_details") if isinstance(dis.get("payment_details"), dict) else {}
@@ -1554,7 +1574,9 @@ def consolidated_bill_analysis_view(request):
                 "outlet_code": str(dis.get("outlet_code") or "—"),
                 "shift_no": str(dis.get("shiftno") or "—"),
                 "created_by": _resolve_emp(dis.get("created_by") or ""),
-                "doctor": _resolve_emp(dis.get("doctor") or ""),
+                "doctor": _resolve_emp(
+                    dis.get("doctor") or dis.get("doctor_id") or dis.get("admitting_doctor") or ""
+                ) or patient_info.get("doctor") or "",
                 "remarks": str(dis.get("cancelled_reason") or dis.get("remarks") or "").strip(),
                 "items": items_clean,
                 "refunds_returns": [],
@@ -1563,6 +1585,8 @@ def consolidated_bill_analysis_view(request):
 
         # ── 8. Apply OP Cash-Only & Date Range Filters and Combine ─────────────
         def _keep_bill(row):
+            if row.get("is_cancelled"):
+                return False
             if cash_only:
                 if row.get("bill_category") != "Cash":
                     return False

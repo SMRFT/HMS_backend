@@ -2301,6 +2301,7 @@ class DialysisDischargeSummary(AuditModel):
     gender = models.CharField(max_length=100)
 
     uhid = models.CharField(max_length=100)
+    ip_number = models.CharField(max_length=100, null=True, blank=True)
     consultant = models.CharField(max_length=255,null=True, blank=True)
     icd = models.CharField(max_length=100, null=True, blank=True)
     id_no = models.CharField(max_length=100,null=True, blank=True)
@@ -2370,6 +2371,7 @@ class DialysisDischargeSummary(AuditModel):
                 update_query,
                 {
                     "$set": {
+                        "ip_number": self.ip_number,
                         "icd": self.icd or self.id_no,
                         "id_no": self.id_no or self.icd,
                         "blood_investigations": self._parse_json_field(self.blood_investigations),
@@ -2386,6 +2388,8 @@ class DialysisDischargeSummary(AuditModel):
                             self.date_of_last_dialysis.isoformat()
                             if self.date_of_last_dialysis else None
                         ),
+                        "lastmodified_by": self.lastmodified_by,
+                        "lastmodified_date": self.lastmodified_date or timezone.now(),
                     }
                 },
             )

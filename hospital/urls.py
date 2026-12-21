@@ -68,7 +68,7 @@ from .Views import (
     patient_master,
     consolidated_bill_analysis,
 )
-from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr, abdm_audit
+from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr, abdm_audit, abdm_extras
 from .Views.chairman_dashboard import (
     common as chairman_common,
     home_snapshot as chairman_home,
@@ -317,7 +317,8 @@ urlpatterns = [
     path("discharge-billing/send-visit-reminders/", discharge.send_discharge_visit_reminders_api, name="discharge-billing-send-visit-reminders"),
     path("send-discharge-visit-reminder/", discharge.send_single_discharge_visit_reminder_api, name="send-single-discharge-visit-reminder"),
     path("patient-next-visit-logs/", discharge.patient_next_visit_logs_api, name="patient-next-visit-logs"),
-    path("dialysis-discharge-summary/", discharge.create_dialysis_discharge_summary, name="dialysis-discharge-summary"),
+    
+    # Dialysis Discharge Summary url's
     path("create_dialysis_discharge_summary/", discharge.create_dialysis_discharge_summary, name="create_dialysis_discharge_summary"),
     path("Print_dialysis_dischargesummary/", discharge.Print_dialysis_dischargesummary, name="Print_dialysis_dischargesummary"),
     path('dialysis_patient_details/', discharge.dialysis_patient_details, name='dialysis_patient_details'),
@@ -679,8 +680,8 @@ urlpatterns = [
     path('stores-indent-returns/approve/<str:pk>/', stores.stores_indent_return_approve, name='stores_indent_return_approve'),
     path('stores-indent-returns/reject/<str:pk>/', stores.stores_indent_return_reject, name='stores_indent_return_reject'),
     path('stores-indent-returns/delete/<str:pk>/', stores.stores_indent_return_delete, name='stores_indent_return_delete'),
-    path('stores-get_stores_lab_approved_items/', stores.get_stores_lab_approved_items, name='get_stores_lab_approved_items'),
-    path('stores-stores_daily_usage_items/', stores.stores_daily_usage_items, name='stores_daily_usage_items'),
+    path('stores_get_lab_items/', stores.stores_get_lab_items, name='stores_get_lab_items'),
+    path('stores_used_items/', stores.stores_used_items, name='stores_used_items'),
     path('stores-stores_daily_usage_report/', stores.stores_lab_used_qty_report, name='stores_lab_used_qty_report'),
     path('vending-machine-sales/', stores.vending_machine_sales_list_create, name='vending_machine_sales_list_create'),
     path('vending-machine-sales/import-excel/', stores.vending_machine_sales_import_excel, name='vending_machine_sales_import_excel'),
@@ -743,7 +744,10 @@ urlpatterns = [
     path("update_surgery_schedule/", surgeryschedule.update_surgery_schedule, name='update_surgery_schedule'),
     path("cancel_surgery_schedule/", surgeryschedule.cancel_surgery_schedule, name='cancel_surgery_schedule'),
     path("update_schedule_status/", surgeryschedule.update_schedule_status, name='update_schedule_status'),
-    path("list_diagnosis/", surgeryschedule.list_diagnosis, name='list_diagnosis'),    
+    path("list_diagnosis/", surgeryschedule.list_diagnosis, name='list_diagnosis'),
+    path("create_diagnosis/", surgeryschedule.create_diagnosis, name='create_diagnosis'),
+    path("update_diagnosis/<int:diagnostics_id>/", surgeryschedule.update_diagnosis, name='update_diagnosis'),
+    path("delete_diagnosis/<int:diagnostics_id>/", surgeryschedule.delete_diagnosis, name='delete_diagnosis'),    
     path("get_ot_medicine_ward_requests/", surgeryschedule.get_ot_medicine_ward_requests, name="get_ot_medicine_ward_requests"),
     path('get_pharmacy_items/', surgeryschedule.get_pharmacy_items, name='get_pharmacy_items'),
     path('get_medicine_packages/', surgeryschedule.get_medicine_packages, name='get_medicine_packages'),
@@ -877,6 +881,7 @@ urlpatterns = [
     path('abdm/m1/verify-otp/', abdm_m1.verify_otp_api, name='abdm_m1_verify_otp'),
     path('abdm/m1/login-otp/', abdm_m1.login_generate_otp_api, name='abdm_m1_login_otp'),
     path('abdm/m1/login-verify/', abdm_m1.login_verify_otp_api, name='abdm_m1_login_verify'),
+    path('abdm/m1/check-local/', abdm_m1.check_local_abha_api, name='abdm_m1_check_local'),
     path('abdm/m1/abha-card/', abdm_m1.abha_card_download_api, name='abdm_m1_abha_card'),
     path('abdm/m1/link-patient/', abdm_m1.link_abha_to_patient_api, name='abdm_m1_link_patient'),
     path('v0.5/patients/profile/share', abdm_m1.scan_and_share_profile, name='abdm_m1_scan_share'),
@@ -894,6 +899,11 @@ urlpatterns = [
     path('abdm/m2/consents/', abdm_m2_hip.list_consents_api, name='abdm_m2_consents'),
     path('abdm/m2/links/', abdm_m2_hip.list_link_requests_api, name='abdm_m2_links'),
     path('abdm/m2/patient-contexts/', abdm_m2_hip.patient_care_contexts_api, name='abdm_m2_patient_contexts'),
+    path('abdm/m2/auth-init/', abdm_m2_hip.hip_auth_init_api, name='abdm_m2_auth_init'),
+    path('abdm/m2/auth-confirm/', abdm_m2_hip.hip_auth_confirm_api, name='abdm_m2_auth_confirm'),
+    path('abdm/m2/auth-status/', abdm_m2_hip.hip_auth_status_api, name='abdm_m2_auth_status'),
+    path('v0.5/users/auth/on-init', abdm_m2_hip.hip_auth_on_init, name='abdm_m2_auth_on_init'),
+    path('v0.5/users/auth/on-confirm', abdm_m2_hip.hip_auth_on_confirm, name='abdm_m2_auth_on_confirm'),
 
     # ABDM Milestone 3 (HIU)
     path('abdm/m3/consent-request/', abdm_m3_hiu.create_consent_request_api, name='abdm_m3_consent_request'),
@@ -910,6 +920,18 @@ urlpatterns = [
     path('abdm/m4/hfr/search/', abdm_m4_hpr_hfr.hfr_search_api, name='abdm_m4_hfr_search'),
     path('abdm/m4/hfr/save/', abdm_m4_hpr_hfr.hfr_save_api, name='abdm_m4_hfr_save'),
     path('abdm/m4/hfr/list/', abdm_m4_hpr_hfr.hfr_list_api, name='abdm_m4_hfr_list'),
+    path('abdm/m4/link-bridge/', abdm_m4_hpr_hfr.link_bridge_facility_api, name='abdm_m4_link_bridge'),
+
+    # ABDM Scan & Pay + Patient Record Share
+    path('v3/patient/share/open-order', abdm_extras.scan_pay_open_order_cb, name='abdm_scan_pay_open_order'),
+    path('v3/patient/selection', abdm_extras.scan_pay_selection_cb, name='abdm_scan_pay_selection'),
+    path('v3/patient/scan-pay/notify', abdm_extras.scan_pay_notify_cb, name='abdm_scan_pay_notify'),
+    path('abdm/scan-pay/orders/', abdm_extras.list_scan_pay_orders_api, name='abdm_scan_pay_orders'),
+    path('abdm/scan-pay/create-order/', abdm_extras.create_scan_pay_order_api, name='abdm_scan_pay_create_order'),
+    path('api/v3/patient-record/share', abdm_extras.record_share_request_cb, name='abdm_record_share_req'),
+    path('api/v3/patient-record/on-notify', abdm_extras.record_share_on_notify_cb, name='abdm_record_share_on_notify'),
+    path('health-information/transfer', abdm_extras.record_share_transfer_cb, name='abdm_record_share_transfer'),
+    path('abdm/record-share/list/', abdm_extras.list_record_share_api, name='abdm_record_share_list'),
     path('abdm/m4/hpr/verify/', abdm_m4_hpr_hfr.hpr_verify_and_link_api, name='abdm_m4_hpr_verify'),
     path('abdm/m4/hpr/list/', abdm_m4_hpr_hfr.hpr_list_api, name='abdm_m4_hpr_list'),
 
@@ -947,6 +969,8 @@ urlpatterns = [
     path('mhc_save_details/', MHC.mhc_save_details, name='mhc_save_details'),
     path('mhc_report/', MHC.mhc_report, name='mhc_report'),
     path('mhc_dashboard/', MHC.mhc_dashboard, name='mhc_dashboard'),
+    path('getbilltype_mhc/', MHC.getbilltype_mhc, name='getbilltype_mhc'),
+    path('MHCBillAnalysis/', MHC.mhc_bill_analysis, name='MHCBillAnalysis'),
     path('mhc_source/', MHC.mhc_source, name='mhc_source'),
 
     # MRD (Medical Records Department)

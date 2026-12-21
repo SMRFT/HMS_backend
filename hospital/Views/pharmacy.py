@@ -207,6 +207,8 @@ def get_pharmacy_stock(request):
         # Filter to active batches with total_stock > 0 only when no search query is provided and zero stock is not requested
         include_zero_stock = request.GET.get("include_zero_stock") or data.get("include_zero_stock")
         is_include_zero = include_zero_stock and str(include_zero_stock).lower() in ("true", "1")
+        include_expired = request.GET.get("include_expired") or data.get("include_expired")
+        is_include_expired = bool(include_expired and str(include_expired).lower() in ("true", "1"))
         if not is_include_zero and not search_query:
             match_stage["total_stock"] = {"$gt": 0}
 
@@ -568,8 +570,8 @@ def get_pharmacy_stock(request):
                 elif days_left <= 10:
                     is_soon = True
 
-            # Skip expired batches (full year/month/day < today in IST) so they cannot be billed
-            if is_exp:
+            # Skip expired batches (full year/month/day < today in IST) unless explicitly requested
+            if is_exp and not is_include_expired:
                 continue
 
             batch_avail = float(row.get("available_stock") or 0)

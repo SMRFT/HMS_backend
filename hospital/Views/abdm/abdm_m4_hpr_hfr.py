@@ -7,10 +7,12 @@ from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from .abdm_auth import IsHMSAuthenticated
+from .abdm_audit import log_abdm_event
 from rest_framework.response import Response
 
 from ...models import ABDMFacilityProfile, ABDMProfessionalLink
 from .abdm_integration import (
+    BASE_URL,
     DEFAULT_CLIENT_ID,
     DEFAULT_CLIENT_SECRET,
     DEFAULT_SERVICE_ID,
@@ -28,6 +30,15 @@ def _abdm_headers(token):
         "REQUEST-ID": str(uuid.uuid4()),
         "TIMESTAMP": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
     }
+
+
+def _safe_json(resp):
+    if not resp.text:
+        return "No response body"
+    try:
+        return resp.json()
+    except ValueError:
+        return resp.text[:500]
 
 
 @api_view(["POST"])
@@ -64,13 +75,14 @@ def hfr_search_api(request):
             headers=_abdm_headers(token),
             timeout=20,
         )
+        log_abdm_event("M4", "hfr_search", f"{HFR_BASE_URL}/facility/search", "OUTBOUND", status_code=resp.status_code)
         if resp.status_code == 200:
-            return Response(resp.json(), status=status.HTTP_200_OK)
+            return Response(_safe_json(resp), status=status.HTTP_200_OK)
         return Response(
             {
                 "error": "HFR search returned non-200",
                 "statusCode": resp.status_code,
-                "details": resp.json() if resp.text else "No response body",
+                "details": _safe_json(resp),
             },
             status=resp.status_code,
         )
@@ -140,6 +152,44 @@ def hfr_list_api(request):
 
 @api_view(["POST"])
 @permission_classes([IsHMSAuthenticated])
+def link_bridge_facility_api(request):
+    """Link an HFR Facility ID to the ABDM Bridge via POST /v1/bridges/MutipleHRPAddUpdateServices."""
+    try:
+        data = request.data or {}
+        facility_id = (data.get("facilityId") or data.get("bridgeId") or DEFAULT_SERVICE_ID or "").strip()
+        facility_name = (data.get("facilityName") or data.get("hipName") or os.getenv("ABDM_HOSPITAL_NAME", "Shanmuga Hospital")).strip()
+        service_types = data.get("types") or ["HIP", "HIU"]
+        active = bool(data.get("active", True))
+
+        if not facility_id:
+            return Response({"error": "facilityId (HFR ID) is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        success, token, err = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
+        if not success:
+            return Response({"error": "Failed to get session token", "details": err}, status=status.HTTP_401_UNAUTHORIZED)
+
+        url = f"{BASE_URL}/v1/bridges/MutipleHRPAddUpdateServices"
+        payload = [
+            {
+                "bridgeId": facility_id,
+                "hipName": facility_name,
+                "type": t,
+                "active": active,
+            }
+            for t in service_types
+        ]
+        resp = requests.post(url, json=payload, headers=_abdm_headers(token), timeout=20)
+        log_abdm_event("M4", "link_bridge_facility", url, "OUTBOUND", status_code=resp.status_code, meta={"facilityId": facility_id, "types": service_types})
+        return Response(
+            {"statusCode": resp.status_code, "details": _safe_json(resp)},
+            status=status.HTTP_200_OK if resp.status_code < 400 else resp.status_code,
+        )
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["POST"])
+@permission_classes([IsHMSAuthenticated])
 def hpr_verify_and_link_api(request):
     """Verify Doctor HPID via ABDM HPR (if reachable) and save/link in HMS."""
     try:
@@ -162,9 +212,11 @@ def hpr_verify_and_link_api(request):
                     timeout=15,
                 )
                 if resp.status_code == 200:
-                    hpr_remote_data = resp.json()
-                    verification_status = "VERIFIED"
-                    doctor_name = doctor_name or hpr_remote_data.get("name", hpr_id)
+                    hpr_remote_data = _safe_json(resp)
+                    if isinstance(hpr_remote_data, dict):
+                        verification_status = "VERIFIED"
+                        doctor_name = doctor_name or hpr_remote_data.get("name", hpr_id)
+                log_abdm_event("M4", "hpr_verify", f"{HPR_BASE_URL}/search/hprId", "OUTBOUND", status_code=resp.status_code, meta={"hprId": hpr_id})
             except Exception:
                 pass
 
@@ -211,5 +263,43 @@ def hpr_list_api(request):
             for p in items
         ]
         return Response(data, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["POST"])
+@permission_classes([IsHMSAuthenticated])
+def link_bridge_facility_api(request):
+    """Link an HFR Facility ID to the ABDM Bridge via POST /v1/bridges/MutipleHRPAddUpdateServices."""
+    try:
+        data = request.data or {}
+        facility_id = (data.get("facilityId") or data.get("bridgeId") or DEFAULT_SERVICE_ID or "").strip()
+        facility_name = (data.get("facilityName") or data.get("hipName") or os.getenv("ABDM_HOSPITAL_NAME", "Shanmuga Hospital")).strip()
+        service_types = data.get("types") or ["HIP", "HIU"]
+        active = bool(data.get("active", True))
+
+        if not facility_id:
+            return Response({"error": "facilityId (HFR ID) is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        success, token, err = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
+        if not success:
+            return Response({"error": "Failed to get session token", "details": err}, status=status.HTTP_401_UNAUTHORIZED)
+
+        url = f"{BASE_URL}/v1/bridges/MutipleHRPAddUpdateServices"
+        payload = [
+            {
+                "bridgeId": facility_id,
+                "hipName": facility_name,
+                "type": t,
+                "active": active,
+            }
+            for t in service_types
+        ]
+        resp = requests.post(url, json=payload, headers=_abdm_headers(token), timeout=20)
+        log_abdm_event("M4", "link_bridge_facility", url, "OUTBOUND", status_code=resp.status_code, meta={"facilityId": facility_id, "types": service_types})
+        return Response(
+            {"statusCode": resp.status_code, "details": _safe_json(resp)},
+            status=status.HTTP_200_OK if resp.status_code < 400 else resp.status_code,
+        )
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

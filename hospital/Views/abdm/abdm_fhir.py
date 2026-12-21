@@ -31,7 +31,11 @@ def build_fhir_bundle(patient, care_context_ref: str, record_obj=None) -> dict:
     composition_id = f"comp-{care_context_ref}"
 
     full_name = f"{patient.firstName or ''} {patient.lastName or ''}".strip() or patient.uhid
-    dob_str = patient.dob.strftime("%Y-%m-%d") if getattr(patient, "dob", None) else None
+    raw_dob = getattr(patient, "dob", None)
+    if raw_dob:
+        dob_str = raw_dob.strftime("%Y-%m-%d") if hasattr(raw_dob, "strftime") else str(raw_dob)[:10]
+    else:
+        dob_str = None
 
     patient_resource = {
         "resourceType": "Patient",
@@ -90,28 +94,35 @@ def build_fhir_bundle(patient, care_context_ref: str, record_obj=None) -> dict:
     }
     extra_resources.append(practitioner_resource)
 
-    if care_context_ref.startswith("IP_ADM_") and record_obj is not None:
+    if care_context_ref.startswith("IP_ADM_"):
         encounter_class = {"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "IMP", "display": "inpatient encounter"}
-        encounter_title = f"IP Admission ({record_obj.ipNumber})"
+        ip_label = getattr(record_obj, "ipNumber", None) if record_obj is not None else None
+        encounter_title = f"IP Admission ({ip_label or care_context_ref})"
         hi_type_coding = {"system": "https://projecteka.in/sct", "code": "373942005", "display": "Discharge summary"}
         comp_profile = "https://nrces.in/ndhm/fhir/r4/StructureDefinition/DischargeSummaryRecord"
         section_title = "Admission / Clinical Summary"
-        if getattr(record_obj, "admissionDateTime", None):
-            encounter_date = record_obj.admissionDateTime.isoformat()
-        if getattr(record_obj, "reasonForAdmission", None):
-            cond_id = f"cond-{care_context_ref}"
-            extra_resources.append({
-                "resourceType": "Condition",
-                "id": cond_id,
-                "meta": {"profile": ["https://nrces.in/ndhm/fhir/r4/StructureDefinition/Condition"]},
-                "subject": {"reference": f"Patient/{patient_res_id}"},
-                "code": {"text": record_obj.reasonForAdmission},
-            })
-            section_entries.append({"reference": f"Condition/{cond_id}"})
+        if record_obj is not None:
+            if getattr(record_obj, "admissionDateTime", None):
+                encounter_date = record_obj.admissionDateTime.isoformat()
+            if getattr(record_obj, "reasonForAdmission", None):
+                cond_id = f"cond-{care_context_ref}"
+                extra_resources.append({
+                    "resourceType": "Condition",
+                    "id": cond_id,
+                    "meta": {"profile": ["https://nrces.in/ndhm/fhir/r4/StructureDefinition/Condition"]},
+                    "subject": {"reference": f"Patient/{patient_res_id}"},
+                    "code": {"text": record_obj.reasonForAdmission},
+                })
+                section_entries.append({"reference": f"Condition/{cond_id}"})
 
-    elif care_context_ref.startswith("SUMMARY_") and record_obj is not None:
+    elif care_context_ref.startswith(("SUMMARY_", "DISCHARGE_")):
         encounter_class = {"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "IMP", "display": "inpatient encounter"}
-        encounter_title = f"Discharge Summary ({getattr(record_obj, 'summaryNo', None) or getattr(record_obj, 'ipNo', None) or record_obj.pk})"
+        sum_label = (
+            (getattr(record_obj, "summaryNo", None) or getattr(record_obj, "ipNo", None) or record_obj.pk)
+            if record_obj is not None
+            else care_context_ref
+        )
+        encounter_title = f"Discharge Summary ({sum_label})"
         hi_type_coding = {"system": "https://projecteka.in/sct", "code": "373942005", "display": "Discharge summary"}
         comp_profile = "https://nrces.in/ndhm/fhir/r4/StructureDefinition/DischargeSummaryRecord"
         section_title = "Discharge Summary"
@@ -175,6 +186,59 @@ def build_fhir_bundle(patient, care_context_ref: str, record_obj=None) -> dict:
             "requester": {"reference": f"Practitioner/{practitioner_id}"},
         })
         section_entries.append({"reference": f"MedicationRequest/{med_req_id}"})
+
+    elif care_context_ref.startswith(("IMM_", "IMMUNIZATION_")):
+        encounter_title = f"Immunization Record ({care_context_ref})"
+        hi_type_coding = {"system": "https://projecteka.in/sct", "code": "41000179103", "display": "Immunization record"}
+        comp_profile = "https://nrces.in/ndhm/fhir/r4/StructureDefinition/ImmunizationRecord"
+        section_title = "Immunization"
+        imm_id = f"imm-{care_context_ref}"
+        vaccine_label = str(getattr(record_obj, "vaccine_name", None) or getattr(record_obj, "item_name", None) or f"Routine Immunization ({care_context_ref})")
+        extra_resources.append({
+            "resourceType": "Immunization",
+            "id": imm_id,
+            "meta": {"profile": ["https://nrces.in/ndhm/fhir/r4/StructureDefinition/Immunization"]},
+            "status": "completed",
+            "vaccineCode": {"text": vaccine_label},
+            "patient": {"reference": f"Patient/{patient_res_id}"},
+            "occurrenceDateTime": encounter_date,
+        })
+        section_entries.append({"reference": f"Immunization/{imm_id}"})
+
+    elif care_context_ref.startswith(("DOC_", "HEALTHDOC_")):
+        encounter_title = f"Health Document Record ({care_context_ref})"
+        hi_type_coding = {"system": "https://projecteka.in/sct", "code": "419891008", "display": "Record artifact"}
+        comp_profile = "https://nrces.in/ndhm/fhir/r4/StructureDefinition/HealthDocumentRecord"
+        section_title = "Health Document"
+        doc_id = f"docref-{care_context_ref}"
+        doc_title = str(getattr(record_obj, "title", None) or f"Clinical Document ({care_context_ref})")
+        extra_resources.append({
+            "resourceType": "DocumentReference",
+            "id": doc_id,
+            "meta": {"profile": ["https://nrces.in/ndhm/fhir/r4/StructureDefinition/DocumentReference"]},
+            "status": "current",
+            "type": {"text": doc_title},
+            "subject": {"reference": f"Patient/{patient_res_id}"},
+            "content": [{"attachment": {"contentType": "application/pdf", "title": doc_title}}],
+        })
+        section_entries.append({"reference": f"DocumentReference/{doc_id}"})
+
+    elif care_context_ref.startswith("WELLNESS_"):
+        encounter_title = f"Wellness Record ({care_context_ref})"
+        hi_type_coding = {"system": "https://projecteka.in/sct", "code": "371530004", "display": "Clinical consultation report"}
+        comp_profile = "https://nrces.in/ndhm/fhir/r4/StructureDefinition/WellnessRecord"
+        section_title = "Vital Signs"
+        obs_id = f"vital-{care_context_ref}"
+        extra_resources.append({
+            "resourceType": "Observation",
+            "id": obs_id,
+            "meta": {"profile": ["https://nrces.in/ndhm/fhir/r4/StructureDefinition/ObservationVitalSigns"]},
+            "status": "final",
+            "code": {"text": "Vital Signs Panel"},
+            "subject": {"reference": f"Patient/{patient_res_id}"},
+            "valueString": str(getattr(record_obj, "summary", None) or "Normal vitals recorded"),
+        })
+        section_entries.append({"reference": f"Observation/{obs_id}"})
 
     elif care_context_ref.startswith("OP_BILL_") and record_obj is not None:
         encounter_title = f"OP Visit ({record_obj.bill_number})"

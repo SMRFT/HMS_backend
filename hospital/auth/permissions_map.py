@@ -308,8 +308,8 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-indent-department-report/?(\?.*)?$': 'HMS-API-IT',
 
     # Stores Lab Usage
-    r'^(/_b_a_c_k_e_n_d/HMS)?/stores-get_stores_lab_approved_items/?(\?.*)?$': 'HMS-API-IT',
-    r'^(/_b_a_c_k_e_n_d/HMS)?/stores-stores_daily_usage_items/?(\?.*)?$': 'HMS-API-IT',
+    r'^(/_b_a_c_k_e_n_d/HMS)?/stores_get_lab_items/?(\?.*)?$': 'HMS-API-IT',
+    r'^(/_b_a_c_k_e_n_d/HMS)?/stores_used_items/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-stores_daily_usage_report/?(\?.*)?$': 'HMS-API-IT',
 
     # Vending Machine
@@ -489,7 +489,6 @@ PAGE_MAPPING = DynamicPageMapping({
     #dialysis discharge summary:
     r'^/_b_a_c_k_e_n_d/HMS/dialysis_patient_details/?(\?.*)?$': 'HMS-P-CDDS',
     r'^/_b_a_c_k_e_n_d/HMS/create_dialysis_discharge_summary/?(\?.*)?$': 'HMS-P-CDDS',
-    r'^/_b_a_c_k_e_n_d/HMS/dialysis-discharge-summary/?(\?.*)?$': 'HMS-P-CDDS',
     r'^/_b_a_c_k_e_n_d/HMS/Print_dialysis_dischargesummary/?(\?.*)?$': 'HMS-P-PDDS',
 
     #HR: 
@@ -616,6 +615,9 @@ PAGE_MAPPING = DynamicPageMapping({
     '/_b_a_c_k_e_n_d/HMS/cancel_surgery_schedule/': 'HMS-P-OTSSD',                
     '/_b_a_c_k_e_n_d/HMS/update_schedule_status/': 'HMS-P-OTSSA',                
     '/_b_a_c_k_e_n_d/HMS/list_diagnosis/': 'HMS-P-OTSS',
+    '/_b_a_c_k_e_n_d/HMS/create_diagnosis/': 'HMS-P-OTSS',
+    r'^/_b_a_c_k_e_n_d/HMS/update_diagnosis/\d+/?$': 'HMS-P-OTSS',
+    r'^/_b_a_c_k_e_n_d/HMS/delete_diagnosis/\d+/?$': 'HMS-P-OTSS',
     r'^/_b_a_c_k_e_n_d/HMS/ot_staffs/?(\?.*)?$': 'HMS-P-OTSS',
 
     r'^/_b_a_c_k_e_n_d/HMS/get_medicine_packages/?(\?.*)?$': 'HMS-P-IPKG',  
@@ -674,8 +676,6 @@ PAGE_MAPPING = DynamicPageMapping({
     '/_b_a_c_k_e_n_d/HMS/stores-intent/create/': 'HMS-API-SINTENT',
     '/_b_a_c_k_e_n_d/HMS/stores-intent/update/.*/': 'HMS-API-SINTENT',
     '/_b_a_c_k_e_n_d/HMS/stores-intent/delete/.*/': 'HMS-API-SINTENTA',
-    '/_b_a_c_k_e_n_d/HMS/stores-get_stores_lab_approved_items/': 'HMS-P-SGLA',
-    '/_b_a_c_k_e_n_d/HMS/stores-stores_daily_usage_items/?(\?.*)?$': 'HMS-P-SDUI',
     '/_b_a_c_k_e_n_d/HMS/stores-stores_daily_usage_report/?(\?.*)?$': 'HMS-P-SDUI',
 
     # Vending Machine & Stores Reports:
@@ -845,6 +845,8 @@ PAGE_MAPPING = DynamicPageMapping({
             r'/_b_a_c_k_e_n_d/HMS/mhc_save_details/?(\\?.*)?$': 'HMS-P-MHPSD',
             r'/_b_a_c_k_e_n_d/HMS/mhc_report/?(\\?.*)?$': 'HMS-P-MHCR',
             r'/_b_a_c_k_e_n_d/HMS/mhc_dashboard/?(\\?.*)?$': 'HMS-P-MHCD',
+             r'/_b_a_c_k_e_n_d/HMS/getbilltype_mhc/?(\\?.*)?$': 'HMS-P-MHCD',
+           r'/_b_a_c_k_e_n_d/HMS/MHCBillAnalysis/?(\\?.*)?$': 'HMS-P-MHCD',
             '/_b_a_c_k_e_n_d/HMS/mhc_source/': 'HMS-P-MHCS',
 
         # MRD (Medical Records Department)

@@ -31,10 +31,13 @@ def _iso_now():
 
 def call_gateway(endpoint, payload, token):
     url = f"{BASE_URL}/{endpoint}"
+    req_id = (payload or {}).get("requestId") or str(uuid.uuid4())
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
         "X-CM-ID": ABDM_CM_ID,
+        "REQUEST-ID": req_id,
+        "TIMESTAMP": (payload or {}).get("timestamp") or _iso_now(),
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=30)
     log_abdm_event(
@@ -122,6 +125,7 @@ def consent_request_on_init(request):
         data = request.data
         resp_req_id = data.get("resp", {}).get("requestId")
         consent_req_id = data.get("consentRequest", {}).get("id")
+        log_abdm_event("M3_HIU", "v0.5/consent-requests/on-init", "INBOUND", "INBOUND", request_id=data.get("requestId"), meta={"respRequestId": resp_req_id, "consentRequestId": consent_req_id})
         if resp_req_id and consent_req_id:
             obj = ABDMHIUConsentRequest.objects.filter(request_id=resp_req_id).first()
             if obj:
@@ -142,6 +146,7 @@ def consent_hiu_notify(request):
         notification = data.get("notification", {})
         consent_req_id = notification.get("consentRequestId")
         consent_status = notification.get("status", "GRANTED")
+        log_abdm_event("M3_HIU", "v0.5/consents/hiu/notify", "INBOUND", "INBOUND", request_id=req_id, meta={"consentRequestId": consent_req_id, "status": consent_status})
         artefacts = notification.get("consentArtefacts", [])
         artefact_ids = [a.get("id") for a in artefacts if a.get("id")]
 
@@ -185,13 +190,19 @@ def consent_on_fetch(request):
         consent = data.get("consent", {})
         detail = consent.get("consentDetail", {})
         consent_id = detail.get("consentId")
+        log_abdm_event("M3_HIU", "v0.5/consents/on-fetch", "INBOUND", "INBOUND", request_id=data.get("requestId"), meta={"consentId": consent_id})
         if consent_id:
             for obj in ABDMHIUConsentRequest.objects.all():
                 if consent_id in (obj.consent_artefact_ids or []):
                     existing = obj.consent_artefacts or []
-                    existing.append(consent)
-                    obj.consent_artefacts = existing
-                    obj.save()
+                    already = any(
+                        (a.get("consentDetail") or {}).get("consentId") == consent_id
+                        for a in existing if isinstance(a, dict)
+                    )
+                    if not already:
+                        existing.append(consent)
+                        obj.consent_artefacts = existing
+                        obj.save()
                     break
         return Response(status=status.HTTP_202_ACCEPTED)
     except Exception as e:
@@ -223,8 +234,10 @@ def fetch_health_records_api(request):
             status="REQUESTED",
         )
 
-        bridge = (DEFAULT_BRIDGE_URL or "").rstrip("/")
-        data_push_url = data.get("dataPushUrl") or f"{bridge}/abdm/m3/data-push/"
+        bridge = (os.getenv("ABDM_BRIDGE_URL") or DEFAULT_BRIDGE_URL or "").strip().rstrip("/")
+        data_push_url = (data.get("dataPushUrl") or "").strip() or (f"{bridge}/abdm/m3/data-push/" if bridge else "")
+        if not data_push_url:
+            return Response({"error": "ABDM_BRIDGE_URL is not configured for dataPushUrl"}, status=status.HTTP_400_BAD_REQUEST)
 
         date_from = data.get("dateFrom") or (datetime.now(timezone.utc) - timedelta(days=365)).strftime("%Y-%m-%dT00:00:00.000Z")
         date_to = data.get("dateTo") or _iso_now()
@@ -258,6 +271,7 @@ def health_information_cm_on_request(request):
         hi_req = data.get("hiRequest", {})
         txn_id = hi_req.get("transactionId")
         session_status = hi_req.get("sessionStatus", "ACKNOWLEDGED")
+        log_abdm_event("M3_HIU", "v0.5/health-information/cm/on-request", "INBOUND", "INBOUND", request_id=data.get("requestId"), txn_id=txn_id, meta={"sessionStatus": session_status})
 
         if resp_req_id and txn_id:
             sess = ABDMHIUKeySession.objects.filter(transaction_id=resp_req_id).first()
@@ -279,6 +293,7 @@ def hiu_data_push(request):
         txn_id = data.get("transactionId")
         entries = data.get("entries", [])
         sender_key_material = data.get("keyMaterial")
+        log_abdm_event("M3_HIU", "abdm/m3/data-push/", "INBOUND", "INBOUND", txn_id=txn_id, meta={"entries": len(entries)})
 
         sess = ABDMHIUKeySession.objects.filter(transaction_id=txn_id).first()
         if not sess:
