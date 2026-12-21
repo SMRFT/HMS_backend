@@ -7276,3 +7276,181 @@ def get_discharge_requests(request):
         r.pop("_sort_ts", None)
 
     return Response({"success": True, "count": len(results), "data": results}, status=status.HTTP_200_OK)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DISCHARGE RECEIPT
+# GET  /discharge-receipt/?discharge_id=... -> fetch existing receipt or next preview
+# POST /discharge-receipt/ -> save receipt in hospital_dischargereceipt (seq 00001+)
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(["GET", "POST"])
+@permission_classes([HasRoleAndDataPermission])
+@csrf_exempt
+def discharge_receipt_view(request):
+    client, db = get_hms_db()
+    user_id = (
+        getattr(request, "user_id", None)
+        or request.data.get("auth-user-id")
+        or request.headers.get("auth-user-id")
+        or "system"
+    )
+    hospital_code = (
+        request.data.get("auth-hospital-code")
+        or request.headers.get("auth-hospital-code")
+        or "SH001"
+    )
+    branch_code = (
+        request.data.get("auth-branch-code")
+        or request.headers.get("Branch-Code")
+        or "SHB001"
+    )
+
+    def _ser_rcpt(doc):
+        if not doc:
+            return None
+        out = dict(doc)
+        if "_id" in out:
+            out["_id"] = str(out["_id"])
+        for dt_k in ("receipt_date", "created_date", "lastmodified_date"):
+            if hasattr(out.get(dt_k), "isoformat"):
+                out[dt_k] = _safe_isoformat(out[dt_k])
+        if "amount" in out:
+            out["amount"] = _to_float(out["amount"])
+        return out
+
+    def _resolve_room_for_ip(ip_val):
+        if not ip_val:
+            return ""
+        adm = db["hospital_admission"].find_one(
+            {"ipNumber": ip_val},
+            {"room_details": 1, "roomShitingDetails": 1, "_id": 0},
+        )
+        if not adm:
+            return ""
+        sd = parse_json_field(adm.get("roomShitingDetails") or [])
+        rd = parse_json_field(adm.get("room_details") or [])
+        active_s = next((s for s in reversed(sd) if isinstance(s, dict) and s.get("is_roomActive")), None)
+        if active_s:
+            rn = str(active_s.get("newRoomNo") or active_s.get("roomNo") or "").strip()
+            bn = str(active_s.get("newBedNo") or active_s.get("bedNo") or "").strip()
+            return f"{rn} ({bn})" if rn and bn else rn
+        active_r = next((r for r in reversed(rd) if isinstance(r, dict) and r.get("is_roomActive")), None)
+        if not active_r and sd and isinstance(sd[-1], dict):
+            s = sd[-1]
+            rn = str(s.get("newRoomNo") or s.get("roomNo") or "").strip()
+            bn = str(s.get("newBedNo") or s.get("bedNo") or "").strip()
+            return f"{rn} ({bn})" if rn and bn else rn
+        if not active_r and rd and isinstance(rd[-1], dict):
+            active_r = rd[-1]
+        if active_r:
+            rn = str(active_r.get("roomNo") or active_r.get("roomNumber") or "").strip()
+            bn = str(active_r.get("bedNo") or active_r.get("bedNumber") or "").strip()
+            return f"{rn} ({bn})" if rn and bn else rn
+        return ""
+
+    try:
+        col = db["hospital_dischargereceipt"]
+
+        if request.method == "GET":
+            discharge_id = str(request.GET.get("discharge_id") or "").strip()
+            ip_no = str(request.GET.get("ip_number") or "").strip()
+            bill_no = str(request.GET.get("bill_no") or "").strip()
+
+            q_or = []
+            if discharge_id:
+                q_or.append({"discharge_id": int(discharge_id) if discharge_id.isdigit() else discharge_id})
+                q_or.append({"discharge_id": discharge_id})
+            if bill_no:
+                q_or.append({"bill_no": bill_no})
+            if ip_no and not q_or:
+                q_or.append({"ip_number": ip_no})
+
+            existing = None
+            if q_or:
+                existing = col.find_one({"$or": q_or, "is_active": {"$ne": False}}, sort=[("created_date", -1)])
+
+            ctr_doc = db["counters"].find_one({"_id": "discharge_receipt"})
+            next_seq = int((ctr_doc or {}).get("seq") or 0) + 1
+            next_receipt_no = f"{next_seq:05d}"
+
+            room_no = _resolve_room_for_ip(ip_no)
+            return Response({
+                "success": True,
+                "data": _ser_rcpt(existing),
+                "next_receipt_no": next_receipt_no,
+                "room_no": room_no,
+            }, status=status.HTTP_200_OK)
+
+        if request.method == "POST":
+            data = request.data if isinstance(request.data, dict) else {}
+            discharge_id_raw = str(data.get("discharge_id") or "").strip()
+            ip_no = str(data.get("ip_number") or "").strip()
+            bill_no = str(data.get("bill_no") or "").strip()
+
+            try:
+                amt = float(data.get("amount") or 0)
+            except (ValueError, TypeError):
+                amt = 0.0
+            if amt <= 0:
+                return Response({"success": False, "error": "Valid amount greater than 0 is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+            q_or = []
+            if discharge_id_raw:
+                q_or.append({"discharge_id": int(discharge_id_raw) if discharge_id_raw.isdigit() else discharge_id_raw})
+                q_or.append({"discharge_id": discharge_id_raw})
+            if bill_no:
+                q_or.append({"bill_no": bill_no})
+            if q_or:
+                existing = col.find_one({"$or": q_or, "is_active": {"$ne": False}})
+                if existing:
+                    return Response({"success": True, "data": _ser_rcpt(existing)}, status=status.HTTP_200_OK)
+
+            ctr = db["counters"].find_one_and_update(
+                {"_id": "discharge_receipt"},
+                {"$inc": {"seq": 1}},
+                upsert=True,
+                return_document=True,
+            )
+            seq_num = int((ctr or {}).get("seq") or 1)
+            receipt_no = f"{seq_num:05d}"
+
+            now_dt = _now_ist()
+            created_by_name = str(data.get("created_by_name") or "").strip()
+            if (not created_by_name or created_by_name == str(user_id).strip()) and user_id and str(user_id) != "system":
+                try:
+                    g_db = client["Global"]
+                    emp = g_db["backend_diagnostics_profile"].find_one(
+                        {"employeeId": str(user_id).strip()},
+                        {"employeeName": 1, "firstName": 1, "lastName": 1, "_id": 0},
+                    )
+                    if emp:
+                        created_by_name = (emp.get("employeeName") or f"{emp.get('firstName', '')} {emp.get('lastName', '')}".strip()).strip()
+                except Exception:
+                    pass
+
+            room_no = str(data.get("room_no") or "").strip() or _resolve_room_for_ip(ip_no)
+            doc = {
+                "receipt_no": receipt_no,
+                "hospital_code": hospital_code,
+                "branch_code": branch_code,
+                "discharge_id": int(discharge_id_raw) if discharge_id_raw.isdigit() else discharge_id_raw,
+                "bill_no": bill_no,
+                "uhid": str(data.get("uhid") or "").strip(),
+                "ip_number": ip_no,
+                "patient_name": str(data.get("patient_name") or "").strip(),
+                "room_no": room_no,
+                "receipt_date": now_dt,
+                "amount": round(amt, 2),
+                "amount_in_words": str(data.get("amount_in_words") or "").strip(),
+                "remarks": str(data.get("remarks") or "").strip(),
+                "created_by": str(user_id),
+                "created_by_name": created_by_name or str(user_id),
+                "created_date": now_dt,
+                "is_active": True,
+            }
+            col.insert_one(doc)
+            return Response({"success": True, "data": _ser_rcpt(doc)}, status=status.HTTP_201_CREATED)
+
+    except Exception as e:
+        traceback.print_exc()
+        return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
