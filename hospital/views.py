@@ -302,6 +302,7 @@ def patientCreateView(request):
                 cutoff = timezone.now() - timedelta(seconds=60)
                 recent_dup = Billing.objects.filter(
                     uhid=patient.uhid,
+                    outlet_code=outlet_code,
                     doctor_id=doctor_id,
                     total_fees=total_fees,
                     created_date__gte=cutoff,
