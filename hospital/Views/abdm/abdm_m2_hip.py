@@ -1,7 +1,7 @@
 import json
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 from rest_framework import status
@@ -32,16 +32,20 @@ from .abdm_integration import (
 ABDM_CM_ID = os.getenv("ABDM_CM_ID", "sbx")
 
 
-def _iso_now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+def _iso_now(minutes_offset: int = 0):
+    dt = datetime.now(timezone.utc) + timedelta(minutes=minutes_offset)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 def call_gateway(endpoint, payload, token):
     url = f"{BASE_URL}/{endpoint}"
+    req_id = (payload or {}).get("requestId") or str(uuid.uuid4())
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
         "X-CM-ID": ABDM_CM_ID,
+        "REQUEST-ID": req_id,
+        "TIMESTAMP": (payload or {}).get("timestamp") or _iso_now(),
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=30)
     log_abdm_event(
@@ -122,8 +126,9 @@ def _get_patient_care_contexts(patient):
         if not getattr(summ, "is_active", True):
             continue
         label = summ.summaryNo or summ.ipNo or str(summ.pk)
+        summ_ref_id = summ.pk if summ.pk is not None else (summ.summaryNo or summ.ipNo)
         contexts.append({
-            "referenceNumber": f"SUMMARY_{summ.pk}",
+            "referenceNumber": f"SUMMARY_{summ_ref_id}",
             "display": f"Discharge Summary ({label})",
         })
         summ_count += 1
@@ -141,8 +146,12 @@ def _resolve_record_for_context(uhid, care_context_ref):
         ip_no = care_context_ref[len("IP_ADM_"):]
         return Admission.objects.filter(uhid=uhid, ipNumber=ip_no).first()
     if care_context_ref.startswith("SUMMARY_"):
-        pk = care_context_ref[len("SUMMARY_"):]
-        return Summary.objects.filter(uhid=uhid, pk=pk).first()
+        key = care_context_ref[len("SUMMARY_"):]
+        if key.isdigit():
+            rec = Summary.objects.filter(uhid=uhid, pk=int(key)).first()
+            if rec:
+                return rec
+        return Summary.objects.filter(uhid=uhid, summaryNo=key).first() or Summary.objects.filter(uhid=uhid, ipNo=key).first()
     return None
 
 
@@ -154,6 +163,7 @@ def discover_care_contexts(request):
         req_id = data.get("requestId")
         transaction_id = data.get("transactionId")
         patient_data = data.get("patient", {})
+        log_abdm_event("M2_HIP", "v0.5/care-contexts/discover", "INBOUND", "INBOUND", request_id=req_id, txn_id=transaction_id, meta={"patientId": patient_data.get("id")})
 
         success, token, err = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
         if not success:
@@ -201,6 +211,7 @@ def link_init(request):
         req_id = data.get("requestId")
         transaction_id = data.get("transactionId")
         patient_info = data.get("patient", {})
+        log_abdm_event("M2_HIP", "v0.5/links/link/init", "INBOUND", "INBOUND", request_id=req_id, txn_id=transaction_id, meta={"uhid": patient_info.get("referenceNumber")})
         uhid = patient_info.get("referenceNumber", "")
         abha_address = patient_info.get("id", "")
         care_contexts = patient_info.get("careContexts", [])
@@ -231,7 +242,7 @@ def link_init(request):
                 "meta": {
                     "communicationMedium": "MOBILE",
                     "communicationHint": "OTP",
-                    "communicationExpiry": _iso_now(),
+                    "communicationExpiry": _iso_now(15),
                 },
             },
             "resp": {"requestId": req_id},
@@ -250,6 +261,7 @@ def link_confirm(request):
         req_id = data.get("requestId")
         confirmation = data.get("confirmation", {})
         link_ref = confirmation.get("linkRefNumber", "")
+        log_abdm_event("M2_HIP", "v0.5/links/link/confirm", "INBOUND", "INBOUND", request_id=req_id, meta={"linkRefNumber": link_ref})
 
         success, token, err = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
         if not success:
@@ -344,6 +356,7 @@ def consent_hip_notify(request):
         req_id = data.get("requestId")
         notification = data.get("notification", {})
         consent_id = notification.get("consentId")
+        log_abdm_event("M2_HIP", "v0.5/consents/hip/notify", "INBOUND", "INBOUND", request_id=req_id, meta={"consentId": consent_id, "status": notification.get("status")})
         consent_status = notification.get("status", "GRANTED")
         detail = notification.get("consentDetail", {})
 
@@ -387,6 +400,7 @@ def health_information_hip_request(request):
         req_id = data.get("requestId")
         transaction_id = data.get("transactionId")
         hi_request = data.get("hiRequest", {})
+        log_abdm_event("M2_HIP", "v0.5/health-information/hip/request", "INBOUND", "INBOUND", request_id=req_id, txn_id=transaction_id, meta={"consentId": hi_request.get("consent", {}).get("id")})
         consent_id = hi_request.get("consent", {}).get("id")
         data_push_url = hi_request.get("dataPushUrl")
         key_material = hi_request.get("keyMaterial")
@@ -544,5 +558,151 @@ def patient_care_contexts_api(request):
             },
             status=status.HTTP_200_OK,
         )
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HIP Patient Auth (v0.5/users/auth/*) to obtain linkToken (accessToken)
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(["POST"])
+@permission_classes([IsHMSAuthenticated])
+def hip_auth_init_api(request):
+    """Initiate ABDM user auth (MOBILE_OTP / AADHAAR_OTP / DEMOGRAPHICS) to get linkToken."""
+    try:
+        from pymongo import MongoClient
+        data = request.data or {}
+        abha_address = (data.get("abhaAddress") or data.get("id") or "").strip()
+        auth_mode = (data.get("authMode") or "MOBILE_OTP").strip()
+        purpose = (data.get("purpose") or "LINK").strip()
+        if not abha_address:
+            return Response({"error": "abhaAddress is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        success, token, err = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
+        if not success:
+            return Response({"error": "Failed to get session token", "details": err}, status=status.HTTP_401_UNAUTHORIZED)
+
+        req_id = str(uuid.uuid4())
+        payload = {
+            "requestId": req_id,
+            "timestamp": _iso_now(),
+            "query": {
+                "id": abha_address,
+                "purpose": purpose,
+                "authMode": auth_mode,
+                "requester": {
+                    "type": "HIP",
+                    "id": os.getenv("ABDM_SERVICE_ID", DEFAULT_CLIENT_ID),
+                },
+            },
+        }
+        resp = call_gateway("v0.5/users/auth/init", payload, token)
+        c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+        c["HMS"]["abdm_auth_sessions"].update_one(
+            {"requestId": req_id},
+            {"$set": {"requestId": req_id, "abhaAddress": abha_address, "authMode": auth_mode, "status": "INIT_SENT", "updatedAt": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        c.close()
+        return Response({"requestId": req_id, "status": resp.status_code, "message": "Auth init sent; awaiting on-init callback"}, status=status.HTTP_200_OK if resp.status_code < 400 else resp.status_code)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["POST"])
+@permission_classes([IsABDMGatewayCallback])
+def hip_auth_on_init(request):
+    try:
+        from pymongo import MongoClient
+        data = request.data or {}
+        req_id = (data.get("resp") or {}).get("requestId") or data.get("requestId")
+        auth_obj = data.get("auth") or {}
+        txn_id = auth_obj.get("transactionId") or ""
+        log_abdm_event("M2_HIP", "v0.5/users/auth/on-init", "INBOUND", "INBOUND", request_id=data.get("requestId"), txn_id=txn_id)
+        c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+        c["HMS"]["abdm_auth_sessions"].update_one(
+            {"requestId": req_id},
+            {"$set": {"transactionId": txn_id, "status": "ON_INIT_RECEIVED", "error": data.get("error"), "updatedAt": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        c.close()
+        return Response(status=status.HTTP_202_ACCEPTED)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["POST"])
+@permission_classes([IsHMSAuthenticated])
+def hip_auth_confirm_api(request):
+    try:
+        data = request.data or {}
+        txn_id = (data.get("transactionId") or "").strip()
+        otp = (data.get("authCode") or data.get("otp") or "").strip()
+        if not txn_id or not otp:
+            return Response({"error": "transactionId and authCode/otp are required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        success, token, err = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
+        if not success:
+            return Response({"error": "Failed to get session token", "details": err}, status=status.HTTP_401_UNAUTHORIZED)
+
+        req_id = str(uuid.uuid4())
+        payload = {
+            "requestId": req_id,
+            "timestamp": _iso_now(),
+            "transactionId": txn_id,
+            "credential": {"authCode": otp},
+        }
+        resp = call_gateway("v0.5/users/auth/confirm", payload, token)
+        return Response({"requestId": req_id, "transactionId": txn_id, "status": resp.status_code, "message": "Auth confirm sent; awaiting on-confirm linkToken"}, status=status.HTTP_200_OK if resp.status_code < 400 else resp.status_code)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["POST"])
+@permission_classes([IsABDMGatewayCallback])
+def hip_auth_on_confirm(request):
+    try:
+        from pymongo import MongoClient
+        data = request.data or {}
+        auth_obj = data.get("auth") or {}
+        access_token = auth_obj.get("accessToken") or ""
+        txn_id = auth_obj.get("transactionId") or ""
+        patient_obj = auth_obj.get("patient") or {}
+        log_abdm_event("M2_HIP", "v0.5/users/auth/on-confirm", "INBOUND", "INBOUND", request_id=data.get("requestId"), txn_id=txn_id)
+        c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+        c["HMS"]["abdm_auth_sessions"].update_one(
+            {"$or": [{"transactionId": txn_id}, {"requestId": (data.get("resp") or {}).get("requestId")}]},
+            {"$set": {
+                "transactionId": txn_id,
+                "accessToken": access_token,
+                "patient": patient_obj,
+                "status": "CONFIRMED" if access_token else "ERRORED",
+                "error": data.get("error"),
+                "updatedAt": datetime.now(timezone.utc),
+            }},
+            upsert=True,
+        )
+        c.close()
+        return Response(status=status.HTTP_202_ACCEPTED)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["GET"])
+@permission_classes([IsHMSAuthenticated])
+def hip_auth_status_api(request):
+    try:
+        from pymongo import MongoClient
+        req_id = (request.GET.get("requestId") or "").strip()
+        txn_id = (request.GET.get("transactionId") or "").strip()
+        q = {"transactionId": txn_id} if txn_id else {"requestId": req_id}
+        c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+        doc = c["HMS"]["abdm_auth_sessions"].find_one(q, {"_id": 0})
+        c.close()
+        if not doc:
+            return Response({"status": "PENDING"}, status=status.HTTP_200_OK)
+        if isinstance(doc.get("updatedAt"), datetime):
+            doc["updatedAt"] = doc["updatedAt"].isoformat()
+        return Response(doc, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

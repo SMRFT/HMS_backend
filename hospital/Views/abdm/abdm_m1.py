@@ -163,10 +163,7 @@ def verify_otp_api(request):
                 ABHAProfile.objects.update_or_create(abha_number=abha_number, defaults=defaults)
                 uhid_val = (data.get("uhid") or "").strip()
                 if uhid_val:
-                    Patient.objects.filter(uhid=uhid_val).update(
-                        abha_number=abha_number,
-                        abha_address=defaults.get("abha_address") or "",
-                    )
+                    _sync_abha_to_patient(uhid_val, abha_number, defaults.get("abha_address") or "")
             log_abdm_event("M1", "verify_otp_enrol", url, "OUTBOUND", txn_id=txn_id, status_code=response.status_code)
             return Response(resp_data, status=status.HTTP_200_OK)
         else:
@@ -182,7 +179,117 @@ def abha_profile_list_api(request):
     try:
         profiles = ABHAProfile.objects.all().order_by('-id')
         serializer = ABHAProfileSerializer(profiles, many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        # Deduplicate by abha_number, preferring records with mobile & address populated
+        dedup = {}
+        ordered = []
+        for item in serializer.data:
+            key = (item.get("abha_number") or "").strip()
+            if not key:
+                ordered.append(item)
+                continue
+            if key not in dedup:
+                dedup[key] = dict(item)
+                ordered.append(dedup[key])
+            else:
+                existing = dedup[key]
+                for fld, val in item.items():
+                    if val not in (None, "", []) and existing.get(fld) in (None, "", []):
+                        existing[fld] = val
+        return Response(ordered, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['GET'])
+@permission_classes([IsHMSAuthenticated])
+def check_local_abha_api(request):
+    """Check if an ABHA Number / Mobile / UHID / Name already exists in local ABHAProfile or hospital_patient."""
+    try:
+        q = (request.GET.get("query") or request.GET.get("loginId") or "").strip()
+        if not q:
+            return Response({"found": False, "matches": []}, status=status.HTTP_200_OK)
+
+        import re
+        from pymongo import MongoClient
+
+        escaped = re.escape(q)
+        digits_only = re.sub(r"\D", "", q)
+        c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+        db = c["HMS"]
+
+        matches = []
+        seen_abha = set()
+
+        # 1. Search hospital_abhaprofile
+        abha_or = [
+            {"abha_number": {"$regex": escaped, "$options": "i"}},
+            {"abha_address": {"$regex": escaped, "$options": "i"}},
+            {"abha_mobile": {"$regex": escaped, "$options": "i"}},
+            {"first_name": {"$regex": escaped, "$options": "i"}},
+        ]
+        if len(digits_only) == 14:
+            formatted = f"{digits_only[:2]}-{digits_only[2:6]}-{digits_only[6:10]}-{digits_only[10:]}"
+            abha_or.append({"abha_number": formatted})
+        elif len(digits_only) == 10:
+            abha_or.append({"abha_mobile": digits_only})
+
+        for doc in db["hospital_abhaprofile"].find({"$or": abha_or}, {"_id": 0}).limit(10):
+            anum = (doc.get("abha_number") or "").strip()
+            if anum and anum in seen_abha:
+                # Merge missing fields into existing match
+                prev = next((m for m in matches if m.get("abha_number") == anum), None)
+                if prev:
+                    for k, v in doc.items():
+                        if v not in (None, "", []) and prev.get(k) in (None, "", []):
+                            prev[k] = v
+                continue
+            if anum:
+                seen_abha.add(anum)
+            doc["source"] = "hospital_abhaprofile"
+            matches.append(doc)
+
+        # 2. Search hospital_patient
+        pat_or = [
+            {"abha_number": {"$regex": escaped, "$options": "i"}},
+            {"abha_address": {"$regex": escaped, "$options": "i"}},
+            {"mobilePhone": {"$regex": escaped, "$options": "i"}},
+            {"uhid": {"$regex": escaped, "$options": "i"}},
+        ]
+        if len(digits_only) == 14:
+            formatted = f"{digits_only[:2]}-{digits_only[2:6]}-{digits_only[6:10]}-{digits_only[10:]}"
+            pat_or.append({"abha_number": formatted})
+        elif len(digits_only) == 10:
+            pat_or.append({"mobilePhone": digits_only})
+
+        for p in db["hospital_patient"].find(
+            {"$or": pat_or},
+            {"_id": 0, "uhid": 1, "firstName": 1, "lastName": 1, "dob": 1, "gender": 1,
+             "mobilePhone": 1, "abha_number": 1, "abha_address": 1, "area": 1, "city": 1, "state": 1, "pincode": 1}
+        ).limit(10):
+            anum = (p.get("abha_number") or "").strip()
+            if anum and anum in seen_abha:
+                prev = next((m for m in matches if m.get("abha_number") == anum), None)
+                if prev and not prev.get("uhid"):
+                    prev["uhid"] = p.get("uhid")
+                continue
+            matches.append({
+                "source": "hospital_patient",
+                "uhid": p.get("uhid") or "",
+                "abha_number": anum,
+                "abha_address": p.get("abha_address") or "",
+                "first_name": p.get("firstName") or "",
+                "last_name": p.get("lastName") or "",
+                "dob": str(p.get("dob") or "")[:10],
+                "gender": p.get("gender") or "",
+                "abha_mobile": p.get("mobilePhone") or "",
+                "abha_full_address": ", ".join(x for x in [p.get("area"), p.get("city"), p.get("state")] if x),
+                "abha_pincode": p.get("pincode") or "",
+                "abha_state_name": p.get("state") or "",
+                "abha_district_name": p.get("city") or "",
+            })
+
+        c.close()
+        return Response({"found": len(matches) > 0, "matches": matches}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -190,20 +297,26 @@ def abha_profile_list_api(request):
 def _sync_abha_to_patient(uhid_val: str, abha_number: str, abha_address: str = ""):
     if not uhid_val or not abha_number:
         return
-    Patient.objects.filter(uhid=uhid_val).update(
-        abha_number=abha_number,
-        abha_address=abha_address or "",
-    )
     try:
         from pymongo import MongoClient
         c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+        conflict = c["HMS"]["hospital_patient"].find_one(
+            {"abha_number": abha_number, "uhid": {"$ne": uhid_val}},
+            {"uhid": 1, "firstName": 1},
+        )
+        if conflict:
+            c.close()
+            raise ValueError(f"ABHA {abha_number} is already linked to another patient (UHID: {conflict.get('uhid')})")
         c["HMS"]["hospital_patient"].update_one(
             {"uhid": uhid_val},
             {"$set": {"abha_number": abha_number, "abha_address": abha_address or ""}},
         )
         c.close()
+    except ValueError:
+        raise
     except Exception:
         pass
+    Patient.objects.filter(uhid=uhid_val).update(abha_number=abha_number)
 
 
 @api_view(['POST'])
@@ -291,23 +404,75 @@ def login_verify_otp_api(request):
         if resp.status_code == 200:
             resp_data = resp.json()
             accounts = resp_data.get("accounts") or ([resp_data.get("ABHAProfile")] if resp_data.get("ABHAProfile") else [])
-            if accounts and isinstance(accounts[0], dict):
-                prof = accounts[0]
-                abha_num = prof.get("ABHANumber")
-                abha_addr = prof.get("preferredAbhaAddress") or prof.get("preferredAddress") or ""
-                if abha_num:
-                    ABHAProfile.objects.update_or_create(
-                        abha_number=abha_num,
-                        defaults={
-                            "first_name": prof.get("firstName") or prof.get("name"),
-                            "last_name": prof.get("lastName") or "",
-                            "dob": prof.get("dob"),
-                            "gender": prof.get("gender"),
-                            "abha_address": abha_addr,
-                            "abha_mobile": prof.get("mobile"),
-                            "abha_status": prof.get("status") or prof.get("abhaStatus"),
+            raw_prof = dict(accounts[0]) if accounts and isinstance(accounts[0], dict) else {}
+
+            # Fetch full profile from /profile/account using returned X-Token so address, dob, mobile, photo are populated
+            x_token = (resp_data.get("tokens") or {}).get("token") or resp_data.get("token") or ""
+            if x_token:
+                try:
+                    prof_resp = requests.get(
+                        f"{ABHA_BASE_URL}/profile/account",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "X-Token": f"Bearer {x_token}" if not x_token.lower().startswith("bearer ") else x_token,
+                            "REQUEST-ID": str(uuid.uuid4()),
+                            "TIMESTAMP": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z'),
                         },
+                        timeout=20,
                     )
+                    if prof_resp.status_code == 200 and isinstance(prof_resp.json(), dict):
+                        full_prof = prof_resp.json()
+                        for k, v in full_prof.items():
+                            if v not in (None, "", []):
+                                raw_prof[k] = v
+                        resp_data["fullProfile"] = full_prof
+                except Exception:
+                    pass
+
+            # Normalize name, dob, photo, address, pincode
+            if raw_prof:
+                if not raw_prof.get("firstName") and raw_prof.get("name"):
+                    parts = str(raw_prof.get("name")).strip().split(" ", 1)
+                    raw_prof["firstName"] = parts[0]
+                    raw_prof["lastName"] = parts[1] if len(parts) > 1 else raw_prof.get("lastName", "")
+                if not raw_prof.get("dob") and raw_prof.get("yearOfBirth"):
+                    d_part = str(raw_prof.get("dayOfBirth") or "01").zfill(2)
+                    m_part = str(raw_prof.get("monthOfBirth") or "01").zfill(2)
+                    raw_prof["dob"] = f"{d_part}-{m_part}-{raw_prof.get('yearOfBirth')}"
+                if not raw_prof.get("photo") and raw_prof.get("profilePhoto"):
+                    raw_prof["photo"] = raw_prof.get("profilePhoto")
+                if not raw_prof.get("pinCode") and raw_prof.get("pincode"):
+                    raw_prof["pinCode"] = raw_prof.get("pincode")
+                resp_data["ABHAProfile"] = raw_prof
+
+                abha_num = raw_prof.get("ABHANumber") or raw_prof.get("abhaNumber")
+                abha_addr = raw_prof.get("preferredAbhaAddress") or raw_prof.get("preferredAddress") or (raw_prof.get("phrAddress") or [""])[0] or ""
+                if abha_num:
+                    from pymongo import MongoClient
+                    c = MongoClient(os.getenv("GLOBAL_DB_HOST"), serverSelectionTimeoutMS=3000)
+                    existing_doc = c["HMS"]["hospital_abhaprofile"].find_one({"abha_number": abha_num}) or {}
+                    update_fields = {
+                        "abha_number": abha_num,
+                        "first_name": raw_prof.get("firstName") or existing_doc.get("first_name") or "",
+                        "last_name": raw_prof.get("lastName") or existing_doc.get("last_name") or "",
+                        "dob": raw_prof.get("dob") or existing_doc.get("dob") or "",
+                        "gender": raw_prof.get("gender") or existing_doc.get("gender") or "",
+                        "abha_address": abha_addr or existing_doc.get("abha_address") or "",
+                        "abha_mobile": raw_prof.get("mobile") or existing_doc.get("abha_mobile") or "",
+                        "abha_photo": raw_prof.get("photo") or existing_doc.get("abha_photo") or "",
+                        "abha_status": raw_prof.get("status") or raw_prof.get("abhaStatus") or existing_doc.get("abha_status") or "",
+                        "abha_type": raw_prof.get("abhaType") or existing_doc.get("abha_type") or "",
+                        "abha_district_name": raw_prof.get("districtName") or existing_doc.get("abha_district_name") or "",
+                        "abha_state_name": raw_prof.get("stateName") or existing_doc.get("abha_state_name") or "",
+                        "abha_pincode": raw_prof.get("pinCode") or raw_prof.get("pincode") or existing_doc.get("abha_pincode") or "",
+                        "abha_full_address": raw_prof.get("address") or existing_doc.get("abha_full_address") or "",
+                    }
+                    c["HMS"]["hospital_abhaprofile"].update_one(
+                        {"abha_number": abha_num},
+                        {"$set": update_fields},
+                        upsert=True,
+                    )
+                    c.close()
                     if uhid_val:
                         _sync_abha_to_patient(uhid_val, abha_num, abha_addr)
             return Response(resp_data, status=status.HTTP_200_OK)
@@ -364,6 +529,8 @@ def link_abha_to_patient_api(request):
         _sync_abha_to_patient(uhid_val, abha_num, abha_addr)
         log_abdm_event("M1", "link_abha_patient", "abdm/m1/link-patient/", "INTERNAL", meta={"uhid": uhid_val, "abha_number": abha_num})
         return Response({"success": True, "uhid": uhid_val, "abha_number": abha_num, "abha_address": abha_addr}, status=status.HTTP_200_OK)
+    except ValueError as ve:
+        return Response({"error": str(ve)}, status=status.HTTP_409_CONFLICT)
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -403,12 +570,29 @@ def scan_and_share_profile(request):
         c.close()
 
         log_abdm_event("M1", "scan_and_share_receive", "v0.5/patients/profile/share", "INBOUND", request_id=req_id, status_code=202)
-        return Response({
+        on_share_payload = {
             "requestId": str(uuid.uuid4()),
             "timestamp": datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z'),
-            "acknowledgement": {"status": "SUCCESS", "tokenNumber": str(token_num)},
+            "acknowledgement": {
+                "status": "SUCCESS",
+                "abhaAddress": token_entry["abhaAddress"],
+                "profile": {
+                    "context": counter_id,
+                    "tokenNumber": str(token_num),
+                    "expiry": "1800",
+                },
+            },
             "resp": {"requestId": req_id},
-        }, status=status.HTTP_202_ACCEPTED)
+        }
+        try:
+            from .abdm_integration import call_gateway
+            ok, gw_token, _ = get_session_token(DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)
+            if ok and gw_token:
+                gw_resp = call_gateway("v0.5/patients/profile/on-share", on_share_payload, gw_token)
+                log_abdm_event("M1", "scan_and_share_on_share", "v0.5/patients/profile/on-share", "OUTBOUND", request_id=on_share_payload["requestId"], status_code=gw_resp.status_code)
+        except Exception:
+            pass
+        return Response(on_share_payload, status=status.HTTP_202_ACCEPTED)
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 

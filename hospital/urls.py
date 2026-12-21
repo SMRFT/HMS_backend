@@ -68,7 +68,7 @@ from .Views import (
     patient_master,
     consolidated_bill_analysis,
 )
-from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr, abdm_audit
+from .Views.abdm import abdm_integration, abdm_m1, abdm_m2_hip, abdm_m3_hiu, abdm_m4_hpr_hfr, abdm_audit, abdm_extras
 from .Views.chairman_dashboard import (
     common as chairman_common,
     home_snapshot as chairman_home,
@@ -875,6 +875,7 @@ urlpatterns = [
     path('abdm/m1/verify-otp/', abdm_m1.verify_otp_api, name='abdm_m1_verify_otp'),
     path('abdm/m1/login-otp/', abdm_m1.login_generate_otp_api, name='abdm_m1_login_otp'),
     path('abdm/m1/login-verify/', abdm_m1.login_verify_otp_api, name='abdm_m1_login_verify'),
+    path('abdm/m1/check-local/', abdm_m1.check_local_abha_api, name='abdm_m1_check_local'),
     path('abdm/m1/abha-card/', abdm_m1.abha_card_download_api, name='abdm_m1_abha_card'),
     path('abdm/m1/link-patient/', abdm_m1.link_abha_to_patient_api, name='abdm_m1_link_patient'),
     path('v0.5/patients/profile/share', abdm_m1.scan_and_share_profile, name='abdm_m1_scan_share'),
@@ -892,6 +893,11 @@ urlpatterns = [
     path('abdm/m2/consents/', abdm_m2_hip.list_consents_api, name='abdm_m2_consents'),
     path('abdm/m2/links/', abdm_m2_hip.list_link_requests_api, name='abdm_m2_links'),
     path('abdm/m2/patient-contexts/', abdm_m2_hip.patient_care_contexts_api, name='abdm_m2_patient_contexts'),
+    path('abdm/m2/auth-init/', abdm_m2_hip.hip_auth_init_api, name='abdm_m2_auth_init'),
+    path('abdm/m2/auth-confirm/', abdm_m2_hip.hip_auth_confirm_api, name='abdm_m2_auth_confirm'),
+    path('abdm/m2/auth-status/', abdm_m2_hip.hip_auth_status_api, name='abdm_m2_auth_status'),
+    path('v0.5/users/auth/on-init', abdm_m2_hip.hip_auth_on_init, name='abdm_m2_auth_on_init'),
+    path('v0.5/users/auth/on-confirm', abdm_m2_hip.hip_auth_on_confirm, name='abdm_m2_auth_on_confirm'),
 
     # ABDM Milestone 3 (HIU)
     path('abdm/m3/consent-request/', abdm_m3_hiu.create_consent_request_api, name='abdm_m3_consent_request'),
@@ -908,6 +914,18 @@ urlpatterns = [
     path('abdm/m4/hfr/search/', abdm_m4_hpr_hfr.hfr_search_api, name='abdm_m4_hfr_search'),
     path('abdm/m4/hfr/save/', abdm_m4_hpr_hfr.hfr_save_api, name='abdm_m4_hfr_save'),
     path('abdm/m4/hfr/list/', abdm_m4_hpr_hfr.hfr_list_api, name='abdm_m4_hfr_list'),
+    path('abdm/m4/link-bridge/', abdm_m4_hpr_hfr.link_bridge_facility_api, name='abdm_m4_link_bridge'),
+
+    # ABDM Scan & Pay + Patient Record Share
+    path('v3/patient/share/open-order', abdm_extras.scan_pay_open_order_cb, name='abdm_scan_pay_open_order'),
+    path('v3/patient/selection', abdm_extras.scan_pay_selection_cb, name='abdm_scan_pay_selection'),
+    path('v3/patient/scan-pay/notify', abdm_extras.scan_pay_notify_cb, name='abdm_scan_pay_notify'),
+    path('abdm/scan-pay/orders/', abdm_extras.list_scan_pay_orders_api, name='abdm_scan_pay_orders'),
+    path('abdm/scan-pay/create-order/', abdm_extras.create_scan_pay_order_api, name='abdm_scan_pay_create_order'),
+    path('api/v3/patient-record/share', abdm_extras.record_share_request_cb, name='abdm_record_share_req'),
+    path('api/v3/patient-record/on-notify', abdm_extras.record_share_on_notify_cb, name='abdm_record_share_on_notify'),
+    path('health-information/transfer', abdm_extras.record_share_transfer_cb, name='abdm_record_share_transfer'),
+    path('abdm/record-share/list/', abdm_extras.list_record_share_api, name='abdm_record_share_list'),
     path('abdm/m4/hpr/verify/', abdm_m4_hpr_hfr.hpr_verify_and_link_api, name='abdm_m4_hpr_verify'),
     path('abdm/m4/hpr/list/', abdm_m4_hpr_hfr.hpr_list_api, name='abdm_m4_hpr_list'),
 
