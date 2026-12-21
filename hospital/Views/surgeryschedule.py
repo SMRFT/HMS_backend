@@ -987,18 +987,16 @@ def ot_staffs(request):
 @api_view(["GET"])
 @permission_classes([HasRoleAndDataPermission])
 def list_diagnosis(request):
-
     """
     Fetch all active diagnosis records from hospital_diagnosis collection (HMS DB).
     Returns: { success: true, data: [{ diagnostics_id, diagnostics_name }] }
     """
     try:
-        
         cursor = hms_db["hospital_diagnosis"].find(
             {"is_active": True},
             {"diagnostics_id": 1, "diagnostics_name": 1, "_id": 0},
-        ).sort("diagnostics_name", 1)   # alphabetical order
- 
+        ).sort("diagnostics_name", 1)
+
         data = [
             {
                 "diagnostics_id":   doc.get("diagnostics_id"),
@@ -1006,14 +1004,187 @@ def list_diagnosis(request):
             }
             for doc in cursor
         ]
- 
-        client.close()
- 
+
         return Response({"success": True, "data": data})
- 
+
     except Exception as e:
         return Response(
             {"success": False, "error": str(e), "traceback": traceback.format_exc()},
+            status=500,
+        )
+
+
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def create_diagnosis(request):
+    """Create a new diagnosis record in hospital_diagnosis (or reactivate an inactive match)."""
+    try:
+        raw_name = (
+            request.data.get("diagnostics_name")
+            or request.data.get("diagnosis_name")
+            or request.data.get("name")
+            or ""
+        )
+        name = str(raw_name).strip()
+        if not name:
+            return Response(
+                {"success": False, "message": "Diagnosis name is required"},
+                status=400,
+            )
+
+        col = hms_db["hospital_diagnosis"]
+        name_regex = re.compile(f"^{re.escape(name)}$", re.IGNORECASE)
+        existing = col.find_one({"diagnostics_name": name_regex})
+
+        if existing:
+            if existing.get("is_active", True):
+                return Response(
+                    {"success": False, "message": "Diagnosis with this name already exists"},
+                    status=400,
+                )
+            col.update_one(
+                {"_id": existing["_id"]},
+                {"$set": {"diagnostics_name": name, "is_active": True}},
+            )
+            return Response(
+                {
+                    "success": True,
+                    "message": "Diagnosis added successfully",
+                    "data": {
+                        "diagnostics_id": existing.get("diagnostics_id"),
+                        "diagnostics_name": name,
+                        "is_active": True,
+                    },
+                },
+                status=201,
+            )
+
+        max_id = 0
+        for doc in col.find({}, {"diagnostics_id": 1, "_id": 0}):
+            try:
+                val = int(doc.get("diagnostics_id") or 0)
+                if val > max_id:
+                    max_id = val
+            except (TypeError, ValueError):
+                pass
+
+        next_id = max_id + 1
+        new_doc = {
+            "diagnostics_id": int(next_id),
+            "diagnostics_name": name,
+            "is_active": True,
+        }
+        col.insert_one(new_doc)
+
+        return Response(
+            {
+                "success": True,
+                "message": "Diagnosis added successfully",
+                "data": {
+                    "diagnostics_id": int(next_id),
+                    "diagnostics_name": name,
+                    "is_active": True,
+                },
+            },
+            status=201,
+        )
+
+    except Exception as e:
+        return Response(
+            {"success": False, "error": str(e), "traceback": traceback.format_exc()},
+            status=500,
+        )
+
+
+@api_view(["PUT", "PATCH"])
+@permission_classes([HasRoleAndDataPermission])
+def update_diagnosis(request, diagnostics_id):
+    """Update an active diagnosis name in hospital_diagnosis."""
+    try:
+        try:
+            diag_id = int(diagnostics_id)
+        except (TypeError, ValueError):
+            return Response({"success": False, "message": "Invalid diagnostics_id"}, status=400)
+
+        raw_name = (
+            request.data.get("diagnostics_name")
+            or request.data.get("diagnosis_name")
+            or request.data.get("name")
+            or ""
+        )
+        name = str(raw_name).strip()
+        if not name:
+            return Response(
+                {"success": False, "message": "Diagnosis name is required"},
+                status=400,
+            )
+
+        col = hms_db["hospital_diagnosis"]
+        existing = col.find_one({"diagnostics_id": diag_id, "is_active": True})
+        if not existing:
+            return Response({"success": False, "message": "Diagnosis not found"}, status=404)
+
+        dup = col.find_one({
+            "diagnostics_name": re.compile(f"^{re.escape(name)}$", re.IGNORECASE),
+            "diagnostics_id": {"$ne": diag_id},
+            "is_active": True,
+        })
+        if dup:
+            return Response(
+                {"success": False, "message": "Diagnosis with this name already exists"},
+                status=400,
+            )
+
+        col.update_one(
+            {"diagnostics_id": diag_id},
+            {"$set": {"diagnostics_name": name}},
+        )
+
+        return Response(
+            {
+                "success": True,
+                "message": "Diagnosis updated successfully",
+                "data": {
+                    "diagnostics_id": diag_id,
+                    "diagnostics_name": name,
+                    "is_active": True,
+                },
+            }
+        )
+
+    except Exception as e:
+        return Response(
+            {"success": False, "error": str(e), "traceback": traceback.format_exc()},
+            status=500,
+        )
+
+
+@api_view(["DELETE"])
+@permission_classes([HasRoleAndDataPermission])
+def delete_diagnosis(request, diagnostics_id):
+    """Soft-delete a diagnosis record (set is_active=False) in hospital_diagnosis."""
+    try:
+        try:
+            diag_id = int(diagnostics_id)
+        except (TypeError, ValueError):
+            return Response({"success": False, "message": "Invalid diagnostics_id"}, status=400)
+
+        col = hms_db["hospital_diagnosis"]
+        existing = col.find_one({"diagnostics_id": diag_id, "is_active": True})
+        if not existing:
+            return Response({"success": False, "message": "Diagnosis not found"}, status=404)
+
+        col.update_one(
+            {"diagnostics_id": diag_id},
+            {"$set": {"is_active": False}},
+        )
+
+        return Response({"success": True, "message": "Diagnosis deleted successfully"})
+
+    except Exception as e:
+        return Response(
+            {"success": False, "error": str(e), "traceback": traceback.format_exc()},
+            status=500,
         )
    
   
