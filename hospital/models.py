@@ -382,38 +382,58 @@ class Billing(AuditModel):
 
             fy_prefix = f"{start_year:02d}{end_year:02d}"
 
-            # Find all existing bill numbers under this financial year (with or without '/')
-            max_num = 0
+            # Atomic counter per FY (seeded from existing max_num in hospital_billing if not yet initialized)
+            next_number = None
             try:
-                existing_bills = list(Billing.objects.filter(
-                    bill_number__startswith=fy_prefix
-                ).values_list('bill_number', flat=True))
-            except Exception:
-                try:
-                    from pymongo import MongoClient
-                    import os
-                    m_client = MongoClient(os.getenv("GLOBAL_DB_HOST", "mongodb://localhost:27017"), serverSelectionTimeoutMS=2000)
-                    m_docs = m_client["HMS"]["hospital_billing"].find(
+                from pymongo import MongoClient, ReturnDocument
+                import os
+                m_client = MongoClient(os.getenv("GLOBAL_DB_HOST", "mongodb://localhost:27017"), serverSelectionTimeoutMS=2000)
+                m_db = m_client[os.getenv("HMS_DB_NAME", "HMS")]
+                ctr_id = f"billing_{fy_prefix}"
+                if not m_db["counters"].find_one({"_id": ctr_id}):
+                    m_docs = m_db["hospital_billing"].find(
                         {"bill_number": {"$regex": f"^{fy_prefix}"}},
                         {"bill_number": 1}
                     )
-                    existing_bills = [d.get("bill_number") for d in m_docs if d.get("bill_number")]
-                    m_client.close()
+                    seed_max = 0
+                    for d in m_docs:
+                        b_str = str(d.get("bill_number") or "").strip()
+                        seq_part = b_str.split("/")[-1] if "/" in b_str else (b_str[len(fy_prefix):] if b_str.startswith(fy_prefix) else b_str)
+                        if seq_part.isdigit():
+                            seed_max = max(seed_max, int(seq_part))
+                    m_db["counters"].update_one({"_id": ctr_id}, {"$setOnInsert": {"seq": seed_max}}, upsert=True)
+                ctr_doc = m_db["counters"].find_one_and_update(
+                    {"_id": ctr_id},
+                    {"$inc": {"seq": 1}},
+                    upsert=True,
+                    return_document=ReturnDocument.AFTER,
+                )
+                next_number = int(ctr_doc["seq"])
+                m_client.close()
+            except Exception:
+                next_number = None
+
+            if next_number is None:
+                max_num = 0
+                try:
+                    existing_bills = list(Billing.objects.filter(
+                        bill_number__startswith=fy_prefix
+                    ).values_list('bill_number', flat=True))
                 except Exception:
                     existing_bills = []
 
-            for bn in existing_bills:
-                b_str = str(bn or "").strip()
-                if "/" in b_str:
-                    seq_part = b_str.split('/')[-1]
-                elif b_str.startswith(fy_prefix):
-                    seq_part = b_str[len(fy_prefix):]
-                else:
-                    seq_part = b_str
-                if seq_part.isdigit():
-                    max_num = max(max_num, int(seq_part))
+                for bn in existing_bills:
+                    b_str = str(bn or "").strip()
+                    if "/" in b_str:
+                        seq_part = b_str.split('/')[-1]
+                    elif b_str.startswith(fy_prefix):
+                        seq_part = b_str[len(fy_prefix):]
+                    else:
+                        seq_part = b_str
+                    if seq_part.isdigit():
+                        max_num = max(max_num, int(seq_part))
 
-            next_number = max_num + 1
+                next_number = max_num + 1
 
             self.bill_number = f"{fy_prefix}{next_number:06d}"
 
