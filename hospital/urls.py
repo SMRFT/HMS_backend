@@ -1045,6 +1045,7 @@ urlpatterns = [
     # Employee Master
     path('employee-master/', employee_master.employee_master_list, name='employee_master_list'),
     path('employee-master/<str:employee_id>/', employee_master.employee_master_detail, name='employee_master_detail'),
+    path('employee-designation/', views.get_employee_designation_api, name='employee_designation'),
 
     # Report Master & Dynamic Report Allocation Configuration
     path('report-master/', report_config_views.report_master_list_create, name='report_master_list_create'),
