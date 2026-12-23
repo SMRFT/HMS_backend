@@ -6350,8 +6350,6 @@ def approve_ward_return(request):
 
                 "item_id": clean_item_id,
 
-                "item_name": item_name,
-
                 "batch_number": batch_val,
 
                 "expiry_date": expiry_date,
@@ -6373,8 +6371,6 @@ def approve_ward_return(request):
                 "SGST_Amt": float(sgst_amt),
 
                 "return_amount": float(item_return_amount),
-
-                "amount": float(item_return_amount),
 
                 "reason": incoming.get("reason", "Ward Return"),
 
@@ -6486,6 +6482,87 @@ def approve_ward_return(request):
 
         pharmacist_name = get_employee_name_by_id(pharmacist_id) or str(pharmacist_id)
 
+        # Insert edit_history into linked hospital_pharmacybilling items (matching sales_return structure)
+        try:
+            pb_col = mongo_db["hospital_pharmacybilling"]
+            wr_id_val = bill_doc.get("ward_request_id") if bill_doc else None
+            edited_by_val = str(auth_emp_id or changed_by or "")
+            return_dt_iso = now_dt.isoformat()
+
+            for wr_item in ward_return_particulars:
+                ret_iid = str(wr_item.get("item_id") or "").strip()
+                ret_batch = str(wr_item.get("batch_number") or "").strip()
+                rem_to_record = float(wr_item.get("return_qty") or 0)
+                if not ret_iid or rem_to_record <= 0:
+                    continue
+
+                item_bill_nos = []
+                if is_wr_doc:
+                    m_entry = existing_map.get((ret_iid, ret_batch)) or existing_by_id.get(ret_iid)
+                    if m_entry and m_entry[1].get("pharmacy_bills"):
+                        item_bill_nos = [str(x).strip() for x in m_entry[1].get("pharmacy_bills") if x]
+
+                pb_search_q = {"hospital_code": hospital_code, "branch_code": branch_code, "is_deleted": {"$ne": True}}
+                if item_bill_nos:
+                    pb_search_q["bill_no"] = {"$in": item_bill_nos}
+                elif wr_id_val is not None:
+                    pb_search_q["ward_request_id"] = wr_id_val
+                elif bill_no:
+                    pb_search_q["bill_no"] = str(bill_no).strip()
+                else:
+                    continue
+
+                pb_docs = list(pb_col.find(pb_search_q).sort("Bill_id", 1))
+                for pb_d in pb_docs:
+                    if rem_to_record <= 0:
+                        break
+                    pb_meds = pb_d.get("medicine_particulars") or []
+                    # Prefer exact (item_id, batch_number) match first, then item_id fallback
+                    candidate_indices = [
+                        idx_m for idx_m, mp in enumerate(pb_meds)
+                        if isinstance(mp, dict)
+                        and str(mp.get("item_id") or "").strip() == ret_iid
+                        and (not ret_batch or str(mp.get("batch_number") or "").strip() == ret_batch)
+                    ]
+                    if not candidate_indices:
+                        candidate_indices = [
+                            idx_m for idx_m, mp in enumerate(pb_meds)
+                            if isinstance(mp, dict) and str(mp.get("item_id") or "").strip() == ret_iid
+                        ]
+
+                    for idx_m in candidate_indices:
+                        if rem_to_record <= 0:
+                            break
+                        mp = pb_meds[idx_m]
+                        orig_q = _to_float(mp.get("qty") if mp.get("qty") is not None else (mp.get("quantity") if mp.get("quantity") is not None else mp.get("dispatched_qty")), 0.0)
+                        prev_ret = sum(
+                            _to_float(h.get("return_qty") or h.get("return_quantity"), 0.0)
+                            for h in (mp.get("edit_history") or [])
+                            if isinstance(h, dict) and h.get("action") in ("sales_return", "ward_return")
+                        )
+                        avail_on_line = max(0.0, round(orig_q - prev_ret, 4))
+                        if avail_on_line <= 0:
+                            continue
+                        take_q = min(rem_to_record, avail_on_line)
+                        history_entry = {
+                            "action": "ward_return",
+                            "old_qty": float(avail_on_line),
+                            "return_qty": float(take_q),
+                            "return_bill_no": ward_return_bill_no,
+                            "return_date": return_dt_iso,
+                            "edited_by": edited_by_val,
+                        }
+                        pb_col.update_one(
+                            {"_id": pb_d["_id"]},
+                            {
+                                "$push": {f"medicine_particulars.{idx_m}.edit_history": history_entry},
+                                "$set": {"lastmodified_by": edited_by_val, "lastmodified_date": now_dt},
+                            },
+                        )
+                        rem_to_record = round(rem_to_record - take_q, 4)
+        except Exception as eh_err:
+            print(f"[approve_ward_return] edit_history sync error: {eh_err}")
+
         # Store using Django Model (WardReturnDetails) & Serializer
 
         ward_return_obj = WardReturnDetails.objects.create(
@@ -6499,8 +6576,6 @@ def approve_ward_return(request):
             created_by=str(auth_emp_id) if auth_emp_id else "",
 
             pharmacist_id=str(pharmacist_id) if pharmacist_id else "",
-
-            pharmacist_name=pharmacist_name,
 
             branch_code=str(branch_code) if branch_code else "",
 
@@ -6516,13 +6591,9 @@ def approve_ward_return(request):
 
             inpatient_number=str(inpatient_number),
 
-            patient_name=patient_name,
-
             room_no=str(room_no),
 
             doctor_id=str(doctor_id),
-
-            doctor_name=doctor_name,
 
             original_bill_amount=str(original_bill_total),
 
@@ -6538,6 +6609,30 @@ def approve_ward_return(request):
 
         serializer = WardReturnDetailsSerializer(ward_return_obj)
         wr_details_data = dict(serializer.data)
+        wr_details_data["patient_name"] = patient_name
+        wr_details_data["doctor_name"] = doctor_name
+        wr_details_data["pharmacist_name"] = pharmacist_name
+        item_ids_for_resp = []
+        for mp in (wr_details_data.get("medicine_particulars") or []):
+            if isinstance(mp, dict) and mp.get("item_id") is not None:
+                item_ids_for_resp.append(mp.get("item_id"))
+                if str(mp.get("item_id")).isdigit():
+                    item_ids_for_resp.append(int(str(mp.get("item_id"))))
+        resp_item_name_map = {}
+        if item_ids_for_resp:
+            for pi in mongo_db["hospital_pharmacyitem"].find(
+                {"item_id": {"$in": list(set(item_ids_for_resp))}},
+                {"item_id": 1, "item_name": 1, "_id": 0},
+            ):
+                resp_item_name_map[str(pi.get("item_id")).strip()] = pi.get("item_name") or ""
+        enriched_resp_meds = []
+        for mp in (wr_details_data.get("medicine_particulars") or []):
+            if isinstance(mp, dict):
+                mp_copy = dict(mp)
+                iid_str = str(mp_copy.get("item_id") or "").strip()
+                mp_copy["item_name"] = resp_item_name_map.get(iid_str) or mp_copy.get("item_name") or ""
+                enriched_resp_meds.append(mp_copy)
+        wr_details_data["medicine_particulars"] = enriched_resp_meds
         orig_bill_dt = (
             (linked_pb.get("bill_date") or linked_pb.get("created_date")) if linked_pb else None
         ) or (
@@ -6649,6 +6744,29 @@ def get_ward_return_details(request):
 
         serialized_records = WardReturnDetailsSerializer(qs, many=True).data
 
+        all_item_ids = []
+        for r in serialized_records:
+            rmeds = r.get("medicine_particulars") or []
+            if isinstance(rmeds, str):
+                try:
+                    import json
+                    rmeds = json.loads(rmeds)
+                except Exception:
+                    rmeds = []
+            for m in rmeds:
+                if isinstance(m, dict) and m.get("item_id") is not None:
+                    all_item_ids.append(m.get("item_id"))
+                    if str(m.get("item_id")).isdigit():
+                        all_item_ids.append(int(str(m.get("item_id"))))
+
+        pharmacy_item_name_map = {}
+        if all_item_ids:
+            for pi in mongo_db["hospital_pharmacyitem"].find(
+                {"item_id": {"$in": list(set(all_item_ids))}},
+                {"item_id": 1, "item_name": 1, "_id": 0},
+            ):
+                pharmacy_item_name_map[str(pi.get("item_id")).strip()] = pi.get("item_name") or ""
+
         data = []
 
         seen_return_nos = set()
@@ -6669,11 +6787,11 @@ def get_ward_return_details(request):
 
             ip_val = r.get("inpatient_number", "")
 
-            pat_name = r.get("patient_name") or get_patient_name_by_uhid(uhid_val, ip_val)
+            pat_name = get_patient_name_by_uhid(uhid_val, ip_val) or r.get("patient_name") or ""
 
-            doc_name = r.get("doctor_name") or get_doctor_name_by_id(r.get("doctor_id"))
+            doc_name = get_doctor_name_by_id(r.get("doctor_id")) or r.get("doctor_name") or ""
 
-            pharm_name = r.get("pharmacist_name") or get_employee_name_by_id(r.get("pharmacist_id") or r.get("created_by"))
+            pharm_name = get_employee_name_by_id(r.get("pharmacist_id") or r.get("created_by")) or r.get("pharmacist_name") or ""
 
             meds = r.get("medicine_particulars") or []
 
@@ -6688,6 +6806,15 @@ def get_ward_return_details(request):
                 except Exception:
 
                     meds = []
+
+            enriched_meds = []
+            for m in meds:
+                if isinstance(m, dict):
+                    m_copy = dict(m)
+                    iid_str = str(m_copy.get("item_id") or "").strip()
+                    m_copy["item_name"] = pharmacy_item_name_map.get(iid_str) or m_copy.get("item_name") or ""
+                    enriched_meds.append(m_copy)
+            meds = enriched_meds
 
             calc_return_amt = sum(float(m.get("return_amount") or (float(m.get("return_qty", 0)) * float(m.get("price", 0)))) for m in meds if isinstance(m, dict))
 

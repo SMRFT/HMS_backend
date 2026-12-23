@@ -562,7 +562,7 @@ def _allowed_billing_statuses_for_outlet(outlet_code):
     if oc == "OLET001":
         return ["Billed", "billed"]
     if oc == "OLET002":
-        return ["Paid", "paid"]
+        return ["Paid", "paid", "Billed", "billed"]
     return ["Paid", "paid", "Billed", "billed", "Completed", "completed"]
 
 
@@ -878,7 +878,7 @@ def get_salesreturn_billdetails(request):
             total_returned = sum(
                 float(h.get("return_qty") or h.get("return_quantity") or 0)
                 for h in item.get("edit_history", [])
-                if h.get("action") == "sales_return"
+                if h.get("action") in ("sales_return", "ward_return")
             )
 
             item_return_map[key] = {
@@ -1377,7 +1377,7 @@ def OP_salesreturn_billdetails(request):
                         total_prev_returned = sum(
                             float(h.get("return_qty") or h.get("return_quantity") or 0)
                             for h in mp.get("edit_history", [])
-                            if h.get("action") == "sales_return"
+                            if h.get("action") in ("sales_return", "ward_return")
                         )
                         break
  
