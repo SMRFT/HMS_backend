@@ -1600,11 +1600,19 @@ def get_ot_medicine_ward_requests(request):
 
         wr_query = {
             "is_ward_request": True,
-            "is_active": {"$ne": False},
-            "ward_request_status": {"$ne": "Cancelled"},
-            "$or": [
-                {"billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]}},
-                {"request_no": {"$regex": "^(OT|CATH)"}},
+            "$and": [
+                {
+                    "$or": [
+                        {"is_active": {"$ne": False}, "ward_request_status": {"$ne": "Cancelled"}},
+                        {"dispatch_status": "deleted"},
+                    ]
+                },
+                {
+                    "$or": [
+                        {"billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]}},
+                        {"request_no": {"$regex": "^(OT|CATH)"}},
+                    ]
+                },
             ],
         }
         pb_query = {
@@ -1641,7 +1649,7 @@ def get_ot_medicine_ward_requests(request):
                     {"ward_request_date": date_cond},
                     {"created_date": date_cond}
                 ]
-                wr_query["$and"] = [{"$or": wr_query.pop("$or")}, {"$or": date_or}]
+                wr_query["$and"].append({"$or": date_or})
                 pb_query["$or"] = date_or
 
         # ✅ Two DB connections
@@ -1665,30 +1673,85 @@ def get_ot_medicine_ward_requests(request):
         requests_data = sorted(wr_docs + pb_docs, key=_sort_key, reverse=True)
 
         # ✅ -------------------------------
-        # STEP 1: Collect all item_ids
+        # STEP 1: Collect all item_ids (including substitute_for), outlet codes, and ward_request_ids
         # ✅ -------------------------------
         all_item_ids = set()
+        all_outlet_codes = set()
+        all_wr_ids = set()
 
         for doc in requests_data:
+            wr_id = doc.get("ward_request_id")
+            if wr_id is not None:
+                all_wr_ids.add(wr_id)
+                all_wr_ids.add(str(wr_id))
+
             items = doc.get("medicine_particulars", [])
 
             if isinstance(items, str):
                 try:
                     items = json.loads(items)
-                except:
+                except Exception:
                     items = []
 
             for itm in items:
                 if isinstance(itm, str):
                     try:
                         itm = json.loads(itm)
-                    except:
+                    except Exception:
                         continue
 
                 if isinstance(itm, dict):
-                    item_id = itm.get("item_id")
-                    if item_id:
-                        all_item_ids.add(item_id)
+                    for key_name in ("item_id", "substitute_for"):
+                        iid = itm.get(key_name)
+                        if iid not in (None, ""):
+                            all_item_ids.add(iid)
+                            try:
+                                all_item_ids.add(int(iid))
+                            except (TypeError, ValueError):
+                                pass
+                    t_to = str(itm.get("transferred_to") or "").strip()
+                    if t_to:
+                        all_outlet_codes.add(t_to)
+
+        # Fetch transfer link documents for these ward requests
+        transfer_by_wr_item = {}
+        if all_wr_ids:
+            for tr in hms_db["hospital_wardrequest_transfer"].find(
+                {"ward_request_id": {"$in": list(all_wr_ids)}},
+                {"_id": 0},
+            ):
+                tr_wr = str(tr.get("ward_request_id") or "")
+                t_to = str(tr.get("transferred_to") or "").strip()
+                t_src = str(tr.get("source_outlet") or "").strip()
+                if t_to:
+                    all_outlet_codes.add(t_to)
+                if t_src:
+                    all_outlet_codes.add(t_src)
+                for ti in (tr.get("items") or []):
+                    if not isinstance(ti, dict):
+                        continue
+                    tk = str(ti.get("item_id") or "").strip()
+                    if tr_wr and tk:
+                        transfer_by_wr_item[(tr_wr, tk)] = {
+                            "transfer_id": tr.get("transfer_id") or "",
+                            "source_outlet": t_src,
+                            "transferred_to": t_to,
+                            "transfer_status": tr.get("status") or "Pending",
+                            "transferred_qty": float(ti.get("transferred_qty") or 0),
+                            "transfer_dispatched_qty": float(ti.get("dispatched_qty") or 0),
+                            "transfer_bills": ti.get("pharmacy_bills") or [],
+                            "transferred_date": tr.get("transferred_date"),
+                        }
+
+        outlet_map = {}
+        if all_outlet_codes:
+            for o in hms_db["hospital_outlets"].find(
+                {"outlet_code": {"$in": list(all_outlet_codes)}},
+                {"outlet_code": 1, "outlet_name": 1, "_id": 0},
+            ):
+                oc = str(o.get("outlet_code") or "").strip()
+                if oc:
+                    outlet_map[oc] = o.get("outlet_name") or oc
 
         # ✅ -------------------------------
         # STEP 2: Fetch item names in one query
@@ -1703,10 +1766,12 @@ def get_ot_medicine_ward_requests(request):
                 {"item_id": 1, "item_name": 1, "_id": 0}
             )
 
-            item_map = {
-                item["item_id"]: item.get("item_name", "")
-                for item in item_docs
-            }
+            for item in item_docs:
+                iname = item.get("item_name", "")
+                iid = item.get("item_id")
+                item_map[iid] = iname
+                if iid is not None:
+                    item_map[str(iid)] = iname
 
         # ✅ -------------------------------
         # STEP 3: Fetch bill type names
@@ -1812,6 +1877,26 @@ def get_ot_medicine_ward_requests(request):
         }
         ip_patient_map = _bulk_get_patient_info(all_ip_numbers) if all_ip_numbers else {}
 
+        all_req_nos = {
+            str(doc.get("request_no") or "").strip()
+            for doc in requests_data
+            if doc.get("request_no")
+        }
+        billed_req_nos = set()
+        if all_req_nos:
+            for pb in hms_db["hospital_pharmacybilling"].find(
+                {
+                    "request_no": {"$in": list(all_req_nos)},
+                    "is_cancelled": {"$ne": True},
+                    "is_deleted": {"$ne": True},
+                },
+                {"request_no": 1, "billing_status": 1, "bill_no": 1, "_id": 0},
+            ):
+                r_no = str(pb.get("request_no") or "").strip()
+                pb_st = str(pb.get("billing_status") or "").strip().lower()
+                if r_no and (pb_st in ("billed", "completed", "paid", "partially billed", "partial") or pb.get("bill_no")):
+                    billed_req_nos.add(r_no)
+
         # ✅ -------------------------------
         # STEP 5: Format response
         # ✅ -------------------------------
@@ -1827,19 +1912,53 @@ def get_ot_medicine_ward_requests(request):
                 except:
                     items = []
 
-            medicines = []
-            has_pending_items = False
-
-            for itm in items:
+            # Parse items once and index substitutes by original item_id
+            parsed_items = []
+            sub_by_orig = {}
+            for raw_itm in items:
+                itm = raw_itm
                 if isinstance(itm, str):
                     try:
                         itm = json.loads(itm)
-                    except:
+                    except Exception:
                         continue
-
                 if not isinstance(itm, dict):
                     continue
+                parsed_items.append(itm)
+                sub_for = itm.get("substitute_for")
+                if sub_for not in (None, ""):
+                    iid = itm.get("item_id")
+                    sub_name = (
+                        item_map.get(iid)
+                        or item_map.get(str(iid))
+                        or itm.get("itemName")
+                        or itm.get("item_name")
+                        or (f"Item {iid}" if iid else "")
+                    )
+                    try:
+                        s_q = float(itm.get("requested_qty", itm.get("qty", itm.get("quantity", 0))) or 0)
+                    except (ValueError, TypeError):
+                        s_q = 0.0
+                    try:
+                        s_d = float(itm.get("dispatched_qty", 0) or 0)
+                    except (ValueError, TypeError):
+                        s_d = 0.0
+                    sub_by_orig.setdefault(str(sub_for).strip(), []).append({
+                        "item_id": iid,
+                        "name": sub_name,
+                        "qty": s_q,
+                        "dispatched_qty": s_d,
+                        "dispatch_status": str(itm.get("dispatch_status") or "pending").strip().lower(),
+                        "pharmacy_bills": itm.get("pharmacy_bills") or [],
+                    })
 
+            medicines = []
+            has_pending_items = False
+            has_deleted_items = False
+            wr_id_str = str(doc.get("ward_request_id") or "")
+            doc_disp_status = str(doc.get("dispatch_status") or "").strip().lower()
+
+            for itm in parsed_items:
                 item_id = itm.get("item_id")
                 try:
                     q_val = float(itm.get("requested_qty", itm.get("qty", itm.get("quantity", 0))) or 0)
@@ -1849,21 +1968,94 @@ def get_ot_medicine_ward_requests(request):
                     d_val = float(itm.get("dispatched_qty", 0) or 0)
                 except (ValueError, TypeError):
                     d_val = 0.0
-                p_qty = max(0.0, q_val - d_val)
+                try:
+                    sub_val = float(itm.get("substituted_qty", 0) or 0)
+                except (ValueError, TypeError):
+                    sub_val = 0.0
+                try:
+                    trans_val = float(itm.get("transferred_qty", 0) or 0)
+                except (ValueError, TypeError):
+                    trans_val = 0.0
+                try:
+                    del_val = float(itm.get("deleted_qty", 0) or 0)
+                except (ValueError, TypeError):
+                    del_val = 0.0
+
+                is_deleted = bool(itm.get("is_deleted") or itm.get("deleted_is"))
+                raw_ds = str(itm.get("dispatch_status") or "").strip().lower()
+
+                if is_deleted or raw_ds == "deleted" or doc_disp_status == "deleted" or (q_val > 0 and q_val - del_val <= 0):
+                    item_disp_status = "deleted"
+                elif raw_ds == "transferred" or (q_val > 0 and q_val - trans_val <= 0 and d_val <= 0 and sub_val <= 0 and del_val <= 0):
+                    item_disp_status = "transferred"
+                elif raw_ds == "substituted" or (q_val > 0 and q_val - sub_val <= 0 and d_val <= 0 and del_val <= 0 and trans_val <= 0):
+                    item_disp_status = "substituted"
+                elif raw_ds == "dispatched" or (q_val > 0 and (q_val - del_val) <= (d_val + sub_val + trans_val)):
+                    item_disp_status = "dispatched"
+                elif (d_val + sub_val + trans_val) > 0 or raw_ds == "partial":
+                    item_disp_status = "partial"
+                else:
+                    item_disp_status = "pending"
+
+                if item_disp_status == "deleted" or del_val > 0:
+                    has_deleted_items = True
+
+                if is_deleted or item_disp_status in ("deleted", "cancelled", "substituted", "transferred", "dispatched"):
+                    p_qty = 0.0
+                else:
+                    p_qty = max(0.0, round(q_val - del_val - d_val - sub_val - trans_val, 3))
+
                 if p_qty > 0:
                     has_pending_items = True
 
                 rate_val = itm.get("price") or itm.get("rate") or itm.get("mrp") or 0.0
                 amt_val = itm.get("total") or itm.get("amount") or itm.get("calculated_price") or (q_val * float(rate_val or 0))
 
+                resolved_name = (
+                    item_map.get(item_id)
+                    or item_map.get(str(item_id))
+                    or itm.get("itemName")
+                    or itm.get("item_name")
+                    or ""
+                )
+
+                sub_for = itm.get("substitute_for")
+                sub_for_name = ""
+                if sub_for not in (None, ""):
+                    sub_for_name = item_map.get(sub_for) or item_map.get(str(sub_for)) or str(sub_for)
+
+                tr_info = transfer_by_wr_item.get((wr_id_str, str(item_id or "").strip()), {})
+                t_to_code = str(itm.get("transferred_to") or tr_info.get("transferred_to") or "").strip()
+                t_to_name = outlet_map.get(t_to_code, t_to_code) if t_to_code else ""
+                tr_dt = tr_info.get("transferred_date")
+                tr_dt_str = ""
+                if isinstance(tr_dt, datetime):
+                    if tr_dt.tzinfo is None:
+                        tr_dt = pytz.utc.localize(tr_dt)
+                    tr_dt_str = tr_dt.astimezone(ist).strftime("%d-%m-%Y %I:%M %p")
+
                 medicines.append({
                     "item_id": item_id,
-                    "name": item_map.get(
-                        item_id,
-                        itm.get("itemName", itm.get("item_name", ""))
-                    ),
+                    "name": resolved_name,
                     "qty": q_val,
                     "dispatched_qty": d_val,
+                    "substituted_qty": sub_val,
+                    "substitute_for": sub_for,
+                    "substitute_for_name": sub_for_name,
+                    "substituted_items": sub_by_orig.get(str(item_id or "").strip(), []) if sub_for in (None, "") else [],
+                    "transferred_qty": trans_val,
+                    "transferred_to": t_to_code or None,
+                    "transferred_to_name": t_to_name,
+                    "transfer_id": tr_info.get("transfer_id") or "",
+                    "transfer_status": tr_info.get("transfer_status") or "",
+                    "transfer_dispatched_qty": tr_info.get("transfer_dispatched_qty", 0.0),
+                    "transfer_bills": tr_info.get("transfer_bills") or [],
+                    "transferred_date": tr_dt_str,
+                    "deleted_qty": del_val,
+                    "deleted_remarks": itm.get("deleted_remarks") or "",
+                    "is_deleted": is_deleted,
+                    "dispatch_status": item_disp_status,
+                    "pharmacy_bills": itm.get("pharmacy_bills") or [],
                     "pending_qty": p_qty,
                     "price": rate_val,
                     "rate": rate_val,
@@ -1879,10 +2071,29 @@ def get_ot_medicine_ward_requests(request):
                     "remark": itm.get("remark", "")
                 })
 
-            # If pending_only filter is active, skip requests with 0 pending items or cancelled
+            # If pending_only filter is active, skip dispatched/billed/completed requests;
+            # keep requests that have pending items OR deleted items/status (so deleted displays with status Deleted).
             b_status = str(doc.get("ward_request_status") or doc.get("billing_status") or "").strip()
+            is_doc_dispatched = bool(doc.get("is_dispatched"))
+            req_no_str = str(doc.get("request_no") or "").strip()
+
+            if (
+                doc_disp_status != "deleted"
+                and not is_doc_dispatched
+                and b_status.lower() not in ("billed", "completed", "cancelled")
+                and req_no_str
+                and req_no_str in billed_req_nos
+            ):
+                b_status = "Partially Billed"
+
             if pending_only:
-                if b_status.lower() == "cancelled" or not has_pending_items:
+                if (
+                    is_doc_dispatched
+                    or b_status.lower() in ("billed", "completed")
+                    or doc_disp_status in ("dispatched", "completed", "transferred")
+                    or (b_status.lower() == "cancelled" and doc_disp_status != "deleted" and not has_deleted_items)
+                    or (not has_pending_items and not has_deleted_items and doc_disp_status != "deleted")
+                ):
                     continue
 
             bill_type = doc.get("bill_type")
@@ -1935,6 +2146,7 @@ def get_ot_medicine_ward_requests(request):
                 "doctor_id": doctor_id,
                 "wardName": doc.get("room_no", ""),
                 "billingStatus": b_status,
+                "dispatch_status": doc.get("dispatch_status", ""),
                 "is_dispatched": doc.get("is_dispatched", False),   # ← ADD
                 "is_received":   doc.get("is_received",   False),   # ← ADD
                 "billingMode": doc.get("billing_mode", ""),
@@ -2171,8 +2383,8 @@ def delete_ot_medicine_ward_request(request):
 @permission_classes([HasRoleAndDataPermission])
 def mark_ot_medicine_received(request):
     """
-    Sets is_received = True on a dispatched ward request.
-    Only allowed when is_dispatched == True.
+    Sets is_received = True on a ward request that is Dispatched, Partially Billed,
+    Billed, or Completed (including when a pharmacy bill exists for its request_no).
     """
     try:
         client  = MongoClient(os.getenv("GLOBAL_DB_HOST"))
@@ -2193,9 +2405,30 @@ def mark_ot_medicine_received(request):
         if not existing:
             return Response({"success": False, "message": "Record not found"}, status=404)
 
-        if not existing.get("is_dispatched", False):
+        existing_status = str(
+            existing.get("ward_request_status") or existing.get("billing_status") or ""
+        ).strip().lower()
+        req_no_str = str(existing.get("request_no") or "").strip()
+        has_bill_by_req_no = bool(
+            req_no_str
+            and hms_db["hospital_pharmacybilling"].find_one(
+                {
+                    "request_no": req_no_str,
+                    "is_cancelled": {"$ne": True},
+                    "is_deleted": {"$ne": True},
+                },
+                {"_id": 1},
+            )
+        )
+
+        if (
+            not existing.get("is_dispatched", False)
+            and existing_status not in ("partially billed", "billed", "completed")
+            and not has_bill_by_req_no
+        ):
+            client.close()
             return Response(
-                {"success": False, "message": "Cannot mark as received: not yet dispatched"},
+                {"success": False, "message": "Cannot mark as received: not yet billed or dispatched"},
                 status=400,
             )
 
