@@ -1355,14 +1355,26 @@ def _validate_and_adjust_blocked_stock(
                 if take > 0:
                     stock_collection.update_one(
                         {"_id": sd["_id"]},
-                        {"$inc": {"blocked_quantity": take}},
+                        {
+                            "$inc": {"blocked_quantity": take},
+                            "$set": {
+                                "blocked_by": str(employee_id or ""),
+                                "blocked_datetime": datetime.utcnow(),
+                            },
+                        },
                         session=session,
                     )
                     rem_inc = round(rem_inc - take, 4)
             if rem_inc > 0 and not validate_stock:
                 stock_collection.update_one(
                     {"_id": alloc_docs[-1]["_id"]},
-                    {"$inc": {"blocked_quantity": rem_inc}},
+                    {
+                        "$inc": {"blocked_quantity": rem_inc},
+                        "$set": {
+                            "blocked_by": str(employee_id or ""),
+                            "blocked_datetime": datetime.utcnow(),
+                        },
+                    },
                     session=session,
                 )
         else:
@@ -1434,7 +1446,7 @@ def _transfer_reservation_ref(old_ref_id, new_ref_id, new_bill_no=None, employee
     )
 
 
-def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code, ref_id=None, session=None):
+def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code, ref_id=None, employee_id="", session=None):
     """Release blocked_quantity (clamped >= 0) and increment sold_quantity on Payment Paid."""
     for med in (meds or []):
         if not isinstance(med, dict):
@@ -1467,7 +1479,13 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
                     rem_release = round(rem_release - rel, 4)
             stock_collection.update_one(
                 {"_id": stock_docs[0]["_id"]},
-                {"$inc": {"sold_quantity": qty}},
+                {
+                    "$inc": {"sold_quantity": qty},
+                    "$set": {
+                        "Sold_by": str(employee_id or ""),
+                        "sold_datetime": datetime.utcnow(),
+                    },
+                },
                 session=session,
             )
 
@@ -1523,27 +1541,28 @@ def _recalculate_bill_totals(
             it["SGST_Amt"] = round((taxable_val * sgst_p) / 100.0, 2)
         active_items.append(it)
 
+    from decimal import Decimal, ROUND_HALF_UP
     gross = round(sum(_to_float(it.get("calculated_price"), 0.0) for it in active_items), 2)
     item_disc = round(sum(_to_float(it.get("discount_amount"), 0.0) for it in active_items), 2)
-    total_amount = round(max(0.0, gross - item_disc), 2)
+    after_item_disc = round(max(0.0, gross - item_disc), 2)
     ov_val = _to_float(overall_discount_value, 0.0)
     ov_type = str(overall_discount_type or "").strip().lower()
     if ov_val > 0 and ov_type in ("percent", "percentage"):
-        overall_disc = round((total_amount * ov_val) / 100.0, 2)
+        overall_disc = round((after_item_disc * ov_val) / 100.0, 2)
     elif ov_val > 0 and ov_type == "amount":
-        overall_disc = round(min(total_amount, ov_val), 2)
+        overall_disc = round(min(after_item_disc, ov_val), 2)
     else:
-        overall_disc = round(min(total_amount, _to_float(overall_discount_amount, 0.0)), 2)
+        overall_disc = round(min(after_item_disc, _to_float(overall_discount_amount, 0.0)), 2)
 
     total_disc = round(item_disc + overall_disc, 2)
-    raw_net = max(0.0, total_amount - overall_disc)
-    rounded_net = float(round(raw_net))
+    raw_net = round(max(0.0, after_item_disc - overall_disc), 2)
+    rounded_net = float(Decimal(str(raw_net)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     round_off = round(rounded_net - raw_net, 2)
     tot_cgst = round(sum(_to_float(it.get("CGST_Amt"), 0.0) for it in active_items), 2)
     tot_sgst = round(sum(_to_float(it.get("SGST_Amt"), 0.0) for it in active_items), 2)
 
     return {
-        "total_amount":            total_amount,
+        "total_amount":            gross,
         "total_item_discount":     item_disc,
         "overall_discount_amount": overall_disc,
         "discount_amount":         total_disc,
@@ -2046,6 +2065,13 @@ def save_pharmacy_bill(request):
             # Release all blocked stock for this estimate
             adjust_blocked_stock(old_meds, [], hospital_code or record.get("hospital_code"), branch_code or record.get("branch_code"), current_outlet_code)
 
+        if "is_shanmuga360" in data:
+            raw_s360 = data.get("is_shanmuga360", False)
+            update_data["is_shanmuga360"] = (
+                raw_s360 if isinstance(raw_s360, bool)
+                else str(raw_s360).strip().lower() in ("true", "1", "yes")
+            )
+
         update_data = clean_bill_document(update_data)
         patch_update_ops = {"$set": update_data}
         unset_map = {
@@ -2137,6 +2163,12 @@ def save_pharmacy_bill(request):
 
         next_Bill_id = get_next_pharmacy_bill_id(db_instance=mongo_db)
 
+        raw_s360 = data.get("is_shanmuga360", False)
+        is_shanmuga360_val = (
+            raw_s360 if isinstance(raw_s360, bool)
+            else str(raw_s360).strip().lower() in ("true", "1", "yes")
+        )
+
         record_doc = {
             "Bill_id":              next_Bill_id,
             "medicine_particulars": medicines,
@@ -2150,6 +2182,7 @@ def save_pharmacy_bill(request):
             "is_dispatched":        False,        
             "pending_returns":      [],     
             "is_active":            True,
+            "is_shanmuga360":       is_shanmuga360_val,
             **fields
         }
 
@@ -3408,7 +3441,16 @@ def dispatch_pending_items(request):
                     blocked_this = float(stk.get("blocked_quantity") or 0)
                     if blocked_this > 0:
                         inc_ops["blocked_quantity"] = -min(blocked_this, orig_qty)
-                    stock_collection.update_one(stk_filter, {"$inc": inc_ops})
+                    stock_collection.update_one(
+                        stk_filter,
+                        {
+                            "$inc": inc_ops,
+                            "$set": {
+                                "Sold_by": str(employee_id or ""),
+                                "sold_datetime": datetime.utcnow(),
+                            },
+                        },
+                    )
 
                 # Update medicine entry
                 updated_med = dict(med)
@@ -4041,8 +4083,7 @@ def collect_oppharmacy_payment(request):
         shiftno = data.get("shiftno")
         cashier_id = (
             data.get("auth-user-id")
-            or request.headers.get("User-Id")
-            or request.META.get("HTTP_AUTH_USER_ID")
+            
         )
         if not cashier_id and shiftno:
             s_doc = cashcounter_shift_collection.find_one({"shiftno": str(shiftno).strip()})
@@ -4372,6 +4413,7 @@ def collect_oppharmacy_payment(request):
                 claimed_bill.get("branch_code") or branch_code,
                 claimed_bill.get("outlet_code") or resolved_outlet,
                 ref_id=claimed_bill.get("Bill_id"),
+                employee_id=cashier_id,
                 session=session,
             )
             return claimed_bill
@@ -4494,6 +4536,7 @@ def collect_oppharmacy_payment(request):
                     "Returned_amount": Decimal128("0.00"),
                     "RemittedToBank": Decimal128("0.00"),
                     "HandOverAmount": Decimal128("0.00"),
+                    "is_shanmuga360": bool(bill.get("is_shanmuga360", False)),
                     "remarks": remarks
                 }
                 hms_db["hospital_cashcountercollection"].insert_one(mongo_cc_data)

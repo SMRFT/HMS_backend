@@ -6285,6 +6285,10 @@ def approve_ward_return(request):
 
                         "$set": {
 
+                            "sales_return_by": str(changed_by or ""),
+
+                            "sales_return_datetime": now_dt,
+
                             "lastmodified_date": timezone.now(),
 
                             "lastmodified_by": str(changed_by)

@@ -683,6 +683,7 @@ from django.utils import timezone
 class PharmacyBilling(AuditModel):
 
     is_active = models.BooleanField(default=True)
+    is_shanmuga360 = models.BooleanField(default=False)
     Bill_id = models.IntegerField(primary_key=True)
     bill_no = models.CharField(max_length=50, blank=True, null=True)
     estimate_no = models.CharField(max_length=50, blank=True, null=True)
