@@ -144,7 +144,6 @@ urlpatterns = [
     path("pharmacy_item_purchase_history/", inventory.pharmacy_item_purchase_history, name="pharmacy_item_purchase_history"),
     path("outlet_stock_list/", inventory.outlet_stock_list, name="outlet_stock_list"),
 
-    # Pharmacy Category URLs
     path("pharmacy-category/", inventory.pharmacycategory_view, name="pharmacy-category-list"),
     path("pharmacy-category/<int:pk>/", inventory.pharmacycategory_view, name="pharmacy-category-detail"),
 
@@ -152,6 +151,7 @@ urlpatterns = [
     path("chemical-composition/", inventory.chemical_composition_view, name="chemical-composition-list"),
     path("chemical-composition/<int:pk>/", inventory.chemical_composition_view, name="chemical-composition-detail"),
 
+    # Pharmacy Category URLs
     path('get_pharmacy_stock/', pharmacy.get_pharmacy_stock, name='get_pharmacy_stock'),
     path('save_pharmacy_bill/', pharmacy.save_pharmacy_bill, name='save_pharmacy_bill'),
     path('save_estimate_pharmacy_billing/', pharmacy.save_estimate_pharmacy_billing, name='save_estimate_pharmacy_billing'),
@@ -178,6 +178,7 @@ urlpatterns = [
     path('PharmacyBillanalysis/', pharmacy.PharmacyBillanalysis, name='PharmacyBillanalysis'),
     path('PharmacyItemPatientAnalysis/', pharmacy.PharmacyItemPatientAnalysis, name='PharmacyItemPatientAnalysis'),
     path('search_pharmacy_items/', pharmacy.search_pharmacy_items, name='search_pharmacy_items'),
+    # path('pharmacy_billing_Cancel/', pharmacy.pharmacy_billing_Cancel, name='pharmacy_billing_Cancel'),
 
 
     
