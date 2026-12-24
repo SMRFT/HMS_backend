@@ -9569,6 +9569,7 @@ def PharmacyBillanalysis(request):
                 "bill_type": bt_name,
                 "bill_type_id": bt_num,
                 "uhid": u or "—",
+                "is_shanmuga360": bool(b.get("is_shanmuga360", False)),
                 "patient_name": p_name,
                 "patient_age": p_age,
                 "patient_gender": p_gender,
