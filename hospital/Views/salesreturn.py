@@ -1286,6 +1286,8 @@ def OP_salesreturn_billdetails(request):
                             "sales_return_quantity": return_qty_val
                         },
                         "$set": {
+                            "sales_return_by": str(employee_id or ""),
+                            "sales_return_datetime": datetime.utcnow(),
                             "lastmodified_date": datetime.utcnow(),
                             "lastmodified_by":   employee_id
                         }
