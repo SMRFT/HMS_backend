@@ -1123,6 +1123,34 @@ class StoresIntentDepartmentApprovalSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
 
+from .models import LabItemRequirement
+
+class LabItemRequirementSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LabItemRequirement
+        fields = '__all__'
+
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        inst_items = getattr(instance, 'items', None)
+        if isinstance(inst_items, list):
+            rep['items'] = [dict(x) if not isinstance(x, dict) else x for x in inst_items]
+            return rep
+        raw_items = rep.get('items')
+        if isinstance(raw_items, str):
+            try:
+                rep['items'] = json.loads(raw_items)
+            except Exception:
+                try:
+                    parsed = eval(raw_items, {"__builtins__": {}}, {"OrderedDict": dict})
+                    rep['items'] = [dict(x) for x in parsed] if isinstance(parsed, list) else []
+                except Exception:
+                    rep['items'] = []
+        elif not isinstance(raw_items, list):
+            rep['items'] = []
+        return rep
+
+
 
 
 

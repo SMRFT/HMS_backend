@@ -311,6 +311,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores_get_lab_items/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores_used_items/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-stores_daily_usage_report/?(\?.*)?$': 'HMS-API-IT',
+     '/_b_a_c_k_e_n_d/HMS/get_labitems_requirements/': 'HMS-API-IT',
 
     # Vending Machine
     r'^(/_b_a_c_k_e_n_d/HMS)?/vending-machine-sales/?(\?.*)?$': 'HMS-API-IT',

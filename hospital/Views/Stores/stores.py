@@ -8,7 +8,7 @@ from .models import (
     ItemMaster, Department, Group, Category, GroupType, Rack, Shelf, storesGRN, storesIntent, cathlabIntent,
     Stores_LabApprovedItem, Stores_LabUsedQtyDetail, GeneralStoreVendor, VendingMachineSale,
     StoresPurchaseOrder, StoresPurchaseReturn, StoresIndentReturn, ItemOpeningStockLog,
-    StoresIntentDepartmentApproval
+    StoresIntentDepartmentApproval, LabItemRequirement
 )
 from .serializer import (
     ItemMasterSerializer, DepartmentSerializer, 
@@ -18,7 +18,7 @@ from .serializer import (
     Stores_LabApprovedItemSerializer, Stores_LabUsedQtyDetailSerializer, GeneralStoreVendorSerializer,
     VendingMachineSaleSerializer, StoresPurchaseOrderSerializer, StoresPurchaseReturnSerializer,
     StoresIndentReturnSerializer, ItemOpeningStockLogSerializer, get_lookup_maps,
-    StoresIntentDepartmentApprovalSerializer
+    StoresIntentDepartmentApprovalSerializer, LabItemRequirementSerializer
 )
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -1824,6 +1824,19 @@ def get_stores_intents(request):
         d["hod_status"] = d.get("hod_status") or ("Approved" if d.get("is_hod_approved") else "Pending")
         d["hod_approved_by"] = d.get("hod_approved_by") or ""
         d["hod_approved_by_name"] = emp_map.get(str(d.get("hod_approved_by") or "")) or d.get("hod_approved_by") or ""
+        # Store / Admin approver name (from last item approval entry or lastmodified_by if approved)
+        store_appr_id = ""
+        for _it in (d.get("items") or []):
+            if isinstance(_it, dict):
+                _appr_list = (_it.get("approval") or {}).get("approvals") or []
+                for _ap in _appr_list:
+                    if isinstance(_ap, dict) and _ap.get("approved_by"):
+                        store_appr_id = str(_ap.get("approved_by")).strip()
+                        _ap["approved_by_name"] = emp_map.get(store_appr_id) or store_appr_id
+        if not store_appr_id and d.get("is_approved"):
+            store_appr_id = str(d.get("approved_by") or d.get("lastmodified_by") or "").strip()
+        d["store_approved_by"] = store_appr_id
+        d["store_approved_by_name"] = emp_map.get(store_appr_id) or store_appr_id if store_appr_id else ""
         d["hod_remarks"] = d.get("hod_remarks") or ""
         h_date = d.get("hod_approved_date")
         d["hod_approved_date"] = h_date.isoformat() if isinstance(h_date, (datetime, date)) else (str(h_date) if h_date else None)
@@ -1864,6 +1877,26 @@ def create_stores_intent(request):
     data['created_by'] = employee_id
     data['branch_code'] = branch_code
     data['outlet_code'] = outlet_code
+
+    def _to_int_qty(val):
+        import re as _re
+        s = str(val if val is not None else '').strip()
+        if _re.fullmatch(r'\d+(\.\d+)?', s):
+            try:
+                return int(float(s))
+            except Exception:
+                return 0
+        return 0
+
+    if isinstance(data.get('items'), list):
+        sanitized_items = []
+        for it in data['items']:
+            if isinstance(it, dict):
+                it_copy = dict(it)
+                it_copy['quantity'] = _to_int_qty(it_copy.get('quantity'))
+                it_copy['approved_quantity'] = _to_int_qty(it_copy.get('approved_quantity'))
+                sanitized_items.append(it_copy)
+        data['items'] = sanitized_items
 
     # Enforce server-controlled initial workflow flags (prevent self-approval via body payload)
     data['is_approved'] = False
@@ -1964,10 +1997,50 @@ def update_stores_intent(request, pk):
             "error": "Store approval not allowed: This intent requisition is pending Department HOD / Admin approval."
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    # Store old items to compare quantities if needed
-    old_items = {it.get('item_id'): it.get('approved_quantity', 0) for it in (obj.items or []) if it.get('item_id')}
+    def _to_int_qty(val):
+        import re as _re
+        s = str(val if val is not None else '').strip()
+        if _re.fullmatch(r'\d+(\.\d+)?', s):
+            try:
+                return int(float(s))
+            except Exception:
+                return 0
+        return 0
+
+    # Parse old items safely (handle JSON string & sum duplicate item_id lines)
+    raw_old_items = obj.items or []
+    if isinstance(raw_old_items, str):
+        try:
+            import json as _json
+            raw_old_items = _json.loads(raw_old_items)
+        except Exception:
+            raw_old_items = []
+    old_items = {}
+    if isinstance(raw_old_items, list):
+        for it in raw_old_items:
+            if isinstance(it, dict) and it.get('item_id'):
+                oid = str(it.get('item_id')).strip()
+                old_items[oid] = old_items.get(oid, 0) + _to_int_qty(it.get('approved_quantity'))
 
     data = request.data.copy()
+    if isinstance(data.get('items'), list):
+        cleaned_items = []
+        for it in data['items']:
+            if isinstance(it, dict):
+                it_copy = dict(it)
+                q_int = _to_int_qty(it_copy.get('quantity'))
+                a_int = _to_int_qty(it_copy.get('approved_quantity'))
+                it_copy['quantity'] = q_int
+                it_copy['approved_quantity'] = a_int
+                if a_int >= q_int and q_int > 0:
+                    it_copy['status'] = 'Approved'
+                elif a_int > 0:
+                    it_copy['status'] = 'Partially Approved'
+                cleaned_items.append(it_copy)
+        data['items'] = cleaned_items
+        if cleaned_items and all(_to_int_qty(it.get('approved_quantity')) >= _to_int_qty(it.get('quantity')) for it in cleaned_items):
+            if any(_to_int_qty(it.get('approved_quantity')) > 0 or _to_int_qty(it.get('quantity')) == 0 for it in cleaned_items):
+                data['is_approved'] = True
     data['lastmodified_by'] = employee_id
     data['branch_code'] = branch_code
     data['hospital_code'] = hospital_code
@@ -2002,35 +2075,38 @@ def update_stores_intent(request, pk):
         except Exception:
             pass
 
+        new_qty_by_item = {}
+        approved_item_ids = set()
         for item in items:
-            item_id = item.get("item_id")
-            new_qty = int(item.get("approved_quantity", 0))
-            is_approved = (
-                bool(item.get("approval", {}).get("approved", False))
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("item_id") or "").strip()
+            if not item_id:
+                continue
+            new_qty = _to_int_qty(item.get("approved_quantity"))
+            new_qty_by_item[item_id] = new_qty_by_item.get(item_id, 0) + new_qty
+            if (
+                bool((item.get("approval") or {}).get("approved", False))
                 or item.get("status") in ["Approved", "Partially Approved"]
                 or new_qty > int(old_items.get(item_id, 0))
                 or (bool(instance.is_approved) and new_qty > 0)
-            )
+            ):
+                approved_item_ids.add(item_id)
 
-            if is_approved and item_id:
-                # Logic: Only update ItemMaster if the quantity has actually changed
-                old_qty = int(old_items.get(item_id, 0))
-                diff = new_qty - old_qty
-
-                if diff != 0:
-                    try:
-                        item_obj = ItemMaster.objects.get(item_id=item_id)
-                        item_obj.approved_quantity = max(0, int(item_obj.approved_quantity or 0) + diff)
-                        item_obj.save()
-                    except ItemMaster.DoesNotExist:
-                        try:
-                            db = connection.cursor().db_conn
-                            db["hospital_itemmaster"].update_one(
-                                {"item_id": item_id},
-                                {"$inc": {"approved_quantity": diff}}
-                            )
-                        except Exception:
-                            pass
+        # Atomic PyMongo $inc on ItemMaster.approved_quantity (race-safe & Decimal128-safe)
+        for item_id in approved_item_ids:
+            old_qty = int(old_items.get(item_id, 0))
+            new_qty = int(new_qty_by_item.get(item_id, 0))
+            diff = new_qty - old_qty
+            if diff != 0:
+                try:
+                    db["hospital_itemmaster"].update_one(
+                        {"item_id": item_id},
+                        {"$inc": {"approved_quantity": diff}}
+                    )
+                except Exception as stock_err:
+                    import logging
+                    logging.getLogger(__name__).exception("Failed updating approved_quantity for %s: %s", item_id, stock_err)
 
         # --- DEPT002: Save/accumulate approved items in Stores_LabApprovedItem ---
         dept_code = instance.department
@@ -2170,6 +2246,136 @@ def stores_get_lab_items(request):
         })
 
     return Response(result)
+
+
+@api_view(['GET', 'POST', 'PATCH'])
+# @permission_classes([HasRoleAndDataPermission])
+def get_labitems_requirements(request):
+    """GET saved lab item requirements, POST new requirements, or PATCH to approve using LabItemRequirement model & serializer."""
+    data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+    employee_id = data.get('auth-user-id') 
+    branch_code = data.get('auth-branch-code') 
+    hospital_code = data.get('auth-hospital-code') 
+    outlet_code = data.get('auth-outlet-code') 
+    if isinstance(outlet_code, (list, tuple)):
+        outlet_code = outlet_code[0] if outlet_code else ''
+    if isinstance(hospital_code, (list, tuple)):
+        hospital_code = hospital_code[0] if hospital_code else ''
+    if isinstance(branch_code, (list, tuple)):
+        branch_code = branch_code[0] if branch_code else ''
+
+    if request.method == 'PATCH':
+        import json
+        req_id = str(data.get("request_id") or "").strip()
+        if not req_id:
+            return Response({"success": False, "error": "request_id is required"}, status=400)
+        obj = LabItemRequirement.objects.filter(request_id=req_id).first()
+        if not obj:
+            return Response({"success": False, "error": "Lab requirement not found"}, status=404)
+
+        new_status = str(data.get("status") or "Approved").strip()
+        existing_items = obj.items
+        if isinstance(existing_items, str):
+            try:
+                existing_items = json.loads(existing_items)
+            except Exception:
+                existing_items = []
+        if not isinstance(existing_items, list):
+            existing_items = []
+
+        incoming_items = data.get("items")
+        if isinstance(incoming_items, list) and len(incoming_items) > 0:
+            incoming_by_id = {}
+            for inc in incoming_items:
+                if isinstance(inc, dict) and inc.get("item_id") is not None:
+                    incoming_by_id[str(inc.get("item_id")).strip()] = inc
+            updated_items = []
+            for idx_it, ex in enumerate(existing_items):
+                if not isinstance(ex, dict):
+                    continue
+                ex_copy = dict(ex)
+                ex_iid = str(ex_copy.get("item_id") or "").strip()
+                inc_match = incoming_by_id.get(ex_iid)
+                if inc_match is None and idx_it < len(incoming_items) and isinstance(incoming_items[idx_it], dict):
+                    inc_match = incoming_items[idx_it]
+                if inc_match is not None:
+                    app_raw = inc_match.get("approved_qty")
+                    if app_raw is None:
+                        app_raw = inc_match.get("received")
+                    if app_raw is None:
+                        app_raw = inc_match.get("requirements")
+                    if app_raw is None:
+                        app_raw = ex_copy.get("requirements") or ex_copy.get("quantity") or 0
+                    approved_val = float(app_raw)
+                else:
+                    approved_val = float(ex_copy.get("requirements") or ex_copy.get("quantity") or 0)
+                if new_status.lower() == "approved":
+                    ex_copy["approved_qty"] = approved_val
+                    ex_copy["received"] = approved_val
+                updated_items.append(ex_copy)
+            obj.items = updated_items
+        elif new_status.lower() == "approved":
+            updated_items = []
+            for ex in existing_items:
+                if not isinstance(ex, dict):
+                    continue
+                ex_copy = dict(ex)
+                req_qty = float(ex_copy.get("requirements") or ex_copy.get("quantity") or 0)
+                ex_copy["approved_qty"] = req_qty
+                ex_copy["received"] = req_qty
+                updated_items.append(ex_copy)
+            obj.items = updated_items
+
+        obj.status = new_status
+        obj.lastmodified_by = str(employee_id or "system")
+        obj.save()
+        return Response({"success": True, "request_id": req_id, "data": LabItemRequirementSerializer(obj).data})
+
+    if request.method == 'GET':
+        qs = LabItemRequirement.objects.filter(is_active__in=[True]).order_by('-created_date')
+        if hospital_code:
+            qs = qs.filter(hospital_code=hospital_code)
+        if branch_code:
+            qs = qs.filter(branch_code=branch_code)
+        serializer = LabItemRequirementSerializer(qs[:200], many=True)
+        return Response({"success": True, "data": serializer.data})
+
+    items = data.get("items") or []
+    if not isinstance(items, list) or len(items) == 0:
+        return Response({"success": False, "error": "At least one item is required"}, status=400)
+
+    clean_items = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        clean_items.append({
+            "item_id": it.get("item_id"),
+            "name": it.get("name") or it.get("itemName") or "",
+            "hsn": it.get("hsn") or "",
+            "available_stock": float(it.get("available_stock") or 0),
+            "requirements": float(it.get("requirements") or it.get("quantity") or 0),
+            "received": float(it.get("received") or 0),
+        })
+
+    req_id = generate_custom_id(LabItemRequirement, 'request_id', 'LREQ', 4)
+    payload = {
+        "request_id": req_id,
+        "date": data.get("date") or timezone.now().strftime("%Y-%m-%d"),
+        "department": data.get("department") or "DEPT002",
+        "items": clean_items,
+        "status": "Pending",
+        "is_active": True,
+        "hospital_code": str(hospital_code or ""),
+        "branch_code": str(branch_code or ""),
+        "outlet_code": str(outlet_code or ""),
+        "created_by": str(employee_id),
+        "lastmodified_by": str(employee_id),
+    }
+    serializer = LabItemRequirementSerializer(data=payload)
+    if serializer.is_valid():
+        serializer.save()
+        return Response({"success": True, "request_id": req_id, "data": serializer.data}, status=201)
+    return Response({"success": False, "error": serializer.errors}, status=400)
 
 
 
@@ -3220,22 +3426,42 @@ def stores_grn_supplier_report(request):
     all_vendors.sort(key=lambda x: str(x['name']).lower())
 
     # Fetch GRNs - active GRNs (both Approved and Pending), filter strictly on invoice_date (falling back to date if invoice_date is null)
+    date_type = (request.query_params.get('date_type') or request.GET.get('date_type') or 'grn').strip().lower()
+    use_invoice_date = date_type in ('invoice', 'invoice_date', 'inv')
+
     grn_qs = storesGRN.objects.filter(is_active__in=[True])
-    if from_date and to_date:
-        grn_qs = grn_qs.filter(
-            Q(date__gte=from_date, date__lte=to_date) |
-            Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
-        )
-    elif from_date:
-        grn_qs = grn_qs.filter(
-            Q(date__gte=from_date) |
-            Q(date__isnull=True, invoice_date__gte=from_date)
-        )
-    elif to_date:
-        grn_qs = grn_qs.filter(
-            Q(date__lte=to_date) |
-            Q(date__isnull=True, invoice_date__lte=to_date)
-        )
+    if use_invoice_date:
+        if from_date and to_date:
+            grn_qs = grn_qs.filter(
+                Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
+                Q(invoice_date__isnull=True, date__gte=from_date, date__lte=to_date)
+            )
+        elif from_date:
+            grn_qs = grn_qs.filter(
+                Q(invoice_date__gte=from_date) |
+                Q(invoice_date__isnull=True, date__gte=from_date)
+            )
+        elif to_date:
+            grn_qs = grn_qs.filter(
+                Q(invoice_date__lte=to_date) |
+                Q(invoice_date__isnull=True, date__lte=to_date)
+            )
+    else:
+        if from_date and to_date:
+            grn_qs = grn_qs.filter(
+                Q(date__gte=from_date, date__lte=to_date) |
+                Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
+            )
+        elif from_date:
+            grn_qs = grn_qs.filter(
+                Q(date__gte=from_date) |
+                Q(date__isnull=True, invoice_date__gte=from_date)
+            )
+        elif to_date:
+            grn_qs = grn_qs.filter(
+                Q(date__lte=to_date) |
+                Q(date__isnull=True, invoice_date__lte=to_date)
+            )
     if vendor_id:
         grn_qs = grn_qs.filter(vendor_id=vendor_id)
     if department_filter and department_filter != 'ALL':
@@ -3450,22 +3676,42 @@ def stores_grn_date_report(request):
     all_vendors = [{'vendor_id': str(v.vendor_id), 'name': v.name} for v in vendors_qs if v.vendor_id and v.name]
     all_vendors.sort(key=lambda x: str(x['name']).lower())
 
+    date_type = (request.query_params.get('date_type') or request.GET.get('date_type') or 'grn').strip().lower()
+    use_invoice_date = date_type in ('invoice', 'invoice_date', 'inv')
+
     grn_qs = storesGRN.objects.filter(is_active__in=[True])
-    if from_date and to_date:
-        grn_qs = grn_qs.filter(
-            Q(date__gte=from_date, date__lte=to_date) |
-            Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
-        )
-    elif from_date:
-        grn_qs = grn_qs.filter(
-            Q(date__gte=from_date) |
-            Q(date__isnull=True, invoice_date__gte=from_date)
-        )
-    elif to_date:
-        grn_qs = grn_qs.filter(
-            Q(date__lte=to_date) |
-            Q(date__isnull=True, invoice_date__lte=to_date)
-        )
+    if use_invoice_date:
+        if from_date and to_date:
+            grn_qs = grn_qs.filter(
+                Q(invoice_date__gte=from_date, invoice_date__lte=to_date) |
+                Q(invoice_date__isnull=True, date__gte=from_date, date__lte=to_date)
+            )
+        elif from_date:
+            grn_qs = grn_qs.filter(
+                Q(invoice_date__gte=from_date) |
+                Q(invoice_date__isnull=True, date__gte=from_date)
+            )
+        elif to_date:
+            grn_qs = grn_qs.filter(
+                Q(invoice_date__lte=to_date) |
+                Q(invoice_date__isnull=True, date__lte=to_date)
+            )
+    else:
+        if from_date and to_date:
+            grn_qs = grn_qs.filter(
+                Q(date__gte=from_date, date__lte=to_date) |
+                Q(date__isnull=True, invoice_date__gte=from_date, invoice_date__lte=to_date)
+            )
+        elif from_date:
+            grn_qs = grn_qs.filter(
+                Q(date__gte=from_date) |
+                Q(date__isnull=True, invoice_date__gte=from_date)
+            )
+        elif to_date:
+            grn_qs = grn_qs.filter(
+                Q(date__lte=to_date) |
+                Q(date__isnull=True, invoice_date__lte=to_date)
+            )
     if vendor_id and vendor_id != 'all':
         grn_qs = grn_qs.filter(vendor_id=vendor_id)
     if department_filter and department_filter != 'ALL':
@@ -3501,9 +3747,14 @@ def stores_grn_date_report(request):
     for grn in grn_qs:
         if getattr(grn, 'is_cancelled', False) or not _grn_matches_purchase_category(grn, purchase_category):
             continue
-        d_str = _format_date(grn.date)
-        if not d_str:
+        if use_invoice_date:
             d_str = _format_date(grn.invoice_date)
+            if not d_str:
+                d_str = _format_date(grn.date)
+        else:
+            d_str = _format_date(grn.date)
+            if not d_str:
+                d_str = _format_date(grn.invoice_date)
         if not d_str:
             d_str = _format_date(grn.created_date)
         if not d_str:
