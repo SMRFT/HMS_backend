@@ -2724,6 +2724,26 @@ def pharmacy_item_purchase_history(request):
                         tot_tax = cgst_f + sgst_f
                     tax_disp = f"{int(tot_tax) if tot_tax.is_integer() else round(tot_tax, 2)}%" if tot_tax > 0 else "0%"
 
+                    s_cgst_val = str(itm.get("selling_cgst_percent") or itm.get("s_cgst") or itm.get("selling_cst") or "0")
+                    s_sgst_val = str(itm.get("selling_sgst_percent") or itm.get("s_sgst") or itm.get("selling_tps") or "0")
+                    raw_selling_tax = itm.get("selling_tax_rate")
+                    if raw_selling_tax is not None and str(raw_selling_tax).strip() != "":
+                        try:
+                            s_tot_tax = float(raw_selling_tax)
+                        except (ValueError, TypeError):
+                            s_tot_tax = 0.0
+                    else:
+                        try:
+                            s_cgst_f = float(s_cgst_val)
+                        except (ValueError, TypeError):
+                            s_cgst_f = 0.0
+                        try:
+                            s_sgst_f = float(s_sgst_val)
+                        except (ValueError, TypeError):
+                            s_sgst_f = 0.0
+                        s_tot_tax = s_cgst_f + s_sgst_f
+                    selling_tax_disp = f"{int(s_tot_tax) if s_tot_tax.is_integer() else round(s_tot_tax, 2)}%" if s_tot_tax > 0 else ""
+
                     type_val = g.get("purchase_category") or g.get("grn_type") or "MEDICINE PURCHASE"
                     if not type_val or type_val.lower() == "grn":
                         if grn_no.upper().startswith("OP/"):
@@ -2758,6 +2778,9 @@ def pharmacy_item_purchase_history(request):
                         "p_tps": p_tps_val,
                         "tax_percent": tax_disp,
                         "total_tax": tax_disp,
+                        "selling_cgst": s_cgst_val,
+                        "selling_sgst": s_sgst_val,
+                        "selling_tax_percent": selling_tax_disp,
                         "cst": cst_fmt,
                         "tps": tps_fmt,
                         "sellingratrcal": selling_fmt,
