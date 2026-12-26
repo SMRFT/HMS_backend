@@ -558,6 +558,8 @@ PAGE_MAPPING = DynamicPageMapping({
     '/_b_a_c_k_e_n_d/HMS/velavan_get_items/': 'HMS-P-VI',               
     r'^/_b_a_c_k_e_n_d/HMS/velavan_update_item(?:/[^/]+)+/$': 'HMS-P-VIE',               
     r'^/_b_a_c_k_e_n_d/HMS/velavan_delete_item(?:/[^/]+)+/$': 'HMS-P-VID',                
+    r'^/_b_a_c_k_e_n_d/HMS/velavan_categories/?(\?.*)?$': ['HMS-P-VI', 'HMS-P-VIE', 'HMS-P-VIN'],
+    r'^/_b_a_c_k_e_n_d/HMS/velavan_categories/[^/]+/?(\?.*)?$': ['HMS-P-VI', 'HMS-P-VIE', 'HMS-P-VID', 'HMS-P-VIN'],
                    
 
     #Velavan Vendors:
