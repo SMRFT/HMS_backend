@@ -1856,6 +1856,18 @@ class VelavanItems(AuditModel):
         return self.itemName
 
 
+class VelavanCategory(AuditModel):
+    category_id = models.IntegerField(unique=True, blank=True, null=True)
+    category_name = models.CharField(max_length=100)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = 'hospital_velavan_categories'
+
+    def __str__(self):
+        return self.category_name
+
+
 
 from django.db import models
 

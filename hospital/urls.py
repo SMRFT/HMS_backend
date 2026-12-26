@@ -586,6 +586,10 @@ urlpatterns = [
     path('velavan_create_item/', velavan.velavan_create_item, name='velavan_create_item'),
     path('velavan_update_item/<str:item_id>/', velavan.velavan_update_item, name='velavan_update_item'),
     path('velavan_delete_item/<str:item_id>/', velavan.velavan_delete_item, name='velavan_delete_item'),
+
+    # Velavan Categories
+    path('velavan_categories/', velavan.velavan_categories_view, name='velavan_categories'),
+    path('velavan_categories/<str:category_id>/', velavan.velavan_categories_view, name='velavan_category_detail'),
     
     # Velavan Vendor
     path('velavan_vendors/list/', velavan.list_vendors, name='list_vendors'),

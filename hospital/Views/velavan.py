@@ -3711,3 +3711,248 @@ def get_velavan_dashboard_stats(request):
     except Exception as e:
         logger.error(f"Error in get_velavan_dashboard_stats: {str(e)}\n{traceback.format_exc()}")
         return Response({'status': 'error', 'message': str(e)}, status=500)
+
+
+@api_view(["GET", "POST", "PUT", "PATCH", "DELETE"])
+@permission_classes([HasRoleAndDataPermission])
+def velavan_categories_view(request, category_id=None):
+    """CRUD endpoint for Velavan item categories."""
+    try:
+        categories_collection = db["hospital_velavan_categories"]
+        req_data = request.data if isinstance(request.data, dict) else {}
+        user_id = req_data.get("auth-user-id", "system")
+        outlet_code = req_data.get("auth-outlet-code", "system")
+        branch_code = req_data.get("auth-branch-code", "system")
+        hospital_code = req_data.get("auth-hospital-code", "system")
+
+        def serialize_category(doc):
+            raw_id = doc.get("category_id")
+            try:
+                cat_id_val = int(raw_id) if raw_id not in (None, "") else None
+            except (ValueError, TypeError):
+                cat_id_val = None
+            return {
+                "id": str(doc["_id"]),
+                "category_id": cat_id_val,
+                "category_name": doc.get("category_name", ""),
+                "is_active": bool(doc.get("is_active", True)),
+            }
+
+        if request.method == "GET":
+            if category_id is not None:
+                try:
+                    cat_id_int = int(category_id)
+                except (ValueError, TypeError):
+                    return Response(
+                        {"status": "error", "success": False, "message": "Invalid category_id"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                doc = categories_collection.find_one({"category_id": cat_id_int, "is_active": True})
+                if not doc:
+                    return Response(
+                        {"status": "error", "success": False, "message": "Category not found"},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+                return Response(
+                    {"status": "success", "success": True, "data": serialize_category(doc)},
+                    status=status.HTTP_200_OK,
+                )
+
+            cursor = categories_collection.find({"is_active": True}).sort("category_id", 1)
+            categories = [serialize_category(doc) for doc in cursor]
+            return Response(
+                {"status": "success", "success": True, "data": categories},
+                status=status.HTTP_200_OK,
+            )
+
+        if request.method == "POST":
+            category_name = str(req_data.get("category_name") or "").strip().upper()
+            if not category_name:
+                return Response(
+                    {"status": "error", "success": False, "message": "Category name is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            existing = categories_collection.find_one({
+                "category_name": {"$regex": f"^{re.escape(category_name)}$", "$options": "i"},
+                "is_active": True,
+            })
+            if existing:
+                return Response(
+                    {"status": "error", "success": False, "message": f"Category '{category_name}' already exists"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            all_cat_ids = categories_collection.distinct("category_id")
+            max_id = 0
+            for cid in all_cat_ids:
+                try:
+                    numeric_id = int(cid)
+                    if numeric_id > max_id:
+                        max_id = numeric_id
+                except (ValueError, TypeError):
+                    continue
+            new_category_id = max_id + 1
+
+            now = datetime.now()
+            category_doc = {
+                "category_id": new_category_id,
+                "category_name": category_name,
+                "is_active": True,
+                "created_by": user_id,
+                "created_date": now,
+                "lastmodified_by": user_id,
+                "lastmodified_date": now,
+                "branch_code": branch_code,
+                "outlet_code": outlet_code,
+                "hospital_code": hospital_code,
+            }
+            result = categories_collection.insert_one(category_doc)
+
+            return Response(
+                {
+                    "status": "success",
+                    "success": True,
+                    "message": "Category created successfully",
+                    "data": {
+                        "id": str(result.inserted_id),
+                        "category_id": new_category_id,
+                        "category_name": category_name,
+                        "is_active": True,
+                    },
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        if request.method in ("PUT", "PATCH"):
+            if category_id is None:
+                return Response(
+                    {"status": "error", "success": False, "message": "category_id is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                cat_id_int = int(category_id)
+            except (ValueError, TypeError):
+                return Response(
+                    {"status": "error", "success": False, "message": "Invalid category_id"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            existing_doc = categories_collection.find_one({"category_id": cat_id_int, "is_active": True})
+            if not existing_doc:
+                return Response(
+                    {"status": "error", "success": False, "message": "Category not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            now = datetime.now()
+            if request.method == "PATCH" and req_data.get("is_active") is False:
+                categories_collection.update_one(
+                    {"category_id": cat_id_int},
+                    {
+                        "$set": {
+                            "is_active": False,
+                            "lastmodified_by": user_id,
+                            "lastmodified_date": now,
+                        }
+                    },
+                )
+                return Response(
+                    {"status": "success", "success": True, "message": "Category deleted successfully"},
+                    status=status.HTTP_200_OK,
+                )
+
+            category_name = str(req_data.get("category_name") or "").strip().upper()
+            if not category_name:
+                return Response(
+                    {"status": "error", "success": False, "message": "Category name is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            duplicate = categories_collection.find_one({
+                "category_id": {"$ne": cat_id_int},
+                "category_name": {"$regex": f"^{re.escape(category_name)}$", "$options": "i"},
+                "is_active": True,
+            })
+            if duplicate:
+                return Response(
+                    {"status": "error", "success": False, "message": f"Category '{category_name}' already exists"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            old_name = existing_doc.get("category_name", "")
+            categories_collection.update_one(
+                {"category_id": cat_id_int},
+                {
+                    "$set": {
+                        "category_name": category_name,
+                        "lastmodified_by": user_id,
+                        "lastmodified_date": now,
+                    }
+                },
+            )
+
+            if old_name and old_name != category_name:
+                db["hospital_velavan_items"].update_many(
+                    {"category": old_name, "is_active": True},
+                    {
+                        "$set": {
+                            "category": category_name,
+                            "lastmodified_by": user_id,
+                            "lastmodified_date": now,
+                        }
+                    },
+                )
+
+            updated_doc = categories_collection.find_one({"category_id": cat_id_int})
+            return Response(
+                {
+                    "status": "success",
+                    "success": True,
+                    "message": "Category updated successfully",
+                    "data": serialize_category(updated_doc),
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        if request.method == "DELETE":
+            if category_id is None:
+                return Response(
+                    {"status": "error", "success": False, "message": "category_id is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                cat_id_int = int(category_id)
+            except (ValueError, TypeError):
+                return Response(
+                    {"status": "error", "success": False, "message": "Invalid category_id"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            result = categories_collection.update_one(
+                {"category_id": cat_id_int, "is_active": True},
+                {
+                    "$set": {
+                        "is_active": False,
+                        "lastmodified_by": user_id,
+                        "lastmodified_date": datetime.now(),
+                    }
+                },
+            )
+            if result.matched_count == 0:
+                return Response(
+                    {"status": "error", "success": False, "message": "Category not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            return Response(
+                {"status": "success", "success": True, "message": "Category deleted successfully"},
+                status=status.HTTP_200_OK,
+            )
+
+    except Exception as e:
+        logger.error(f"Error in velavan_categories_view: {str(e)}\n{traceback.format_exc()}")
+        return Response(
+            {"status": "error", "success": False, "message": str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
