@@ -8,7 +8,7 @@ from .models import (
     ItemMaster, Department, Group, Category, GroupType, Rack, Shelf, storesGRN, storesIntent, cathlabIntent,
     Stores_LabApprovedItem, Stores_LabUsedQtyDetail, GeneralStoreVendor, VendingMachineSale,
     StoresPurchaseOrder, StoresPurchaseReturn, StoresIndentReturn, ItemOpeningStockLog,
-    StoresIntentDepartmentApproval
+    StoresIntentDepartmentApproval, LabItemRequirement
 )
 from .serializer import (
     ItemMasterSerializer, DepartmentSerializer, 
@@ -18,7 +18,7 @@ from .serializer import (
     Stores_LabApprovedItemSerializer, Stores_LabUsedQtyDetailSerializer, GeneralStoreVendorSerializer,
     VendingMachineSaleSerializer, StoresPurchaseOrderSerializer, StoresPurchaseReturnSerializer,
     StoresIndentReturnSerializer, ItemOpeningStockLogSerializer, get_lookup_maps,
-    StoresIntentDepartmentApprovalSerializer
+    StoresIntentDepartmentApprovalSerializer, LabItemRequirementSerializer
 )
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -2170,6 +2170,136 @@ def stores_get_lab_items(request):
         })
 
     return Response(result)
+
+
+@api_view(['GET', 'POST', 'PATCH'])
+# @permission_classes([HasRoleAndDataPermission])
+def get_labitems_requirements(request):
+    """GET saved lab item requirements, POST new requirements, or PATCH to approve using LabItemRequirement model & serializer."""
+    data = request.data if isinstance(getattr(request, "data", None), dict) else {}
+    employee_id = data.get('auth-user-id') 
+    branch_code = data.get('auth-branch-code') 
+    hospital_code = data.get('auth-hospital-code') 
+    outlet_code = data.get('auth-outlet-code') 
+    if isinstance(outlet_code, (list, tuple)):
+        outlet_code = outlet_code[0] if outlet_code else ''
+    if isinstance(hospital_code, (list, tuple)):
+        hospital_code = hospital_code[0] if hospital_code else ''
+    if isinstance(branch_code, (list, tuple)):
+        branch_code = branch_code[0] if branch_code else ''
+
+    if request.method == 'PATCH':
+        import json
+        req_id = str(data.get("request_id") or "").strip()
+        if not req_id:
+            return Response({"success": False, "error": "request_id is required"}, status=400)
+        obj = LabItemRequirement.objects.filter(request_id=req_id).first()
+        if not obj:
+            return Response({"success": False, "error": "Lab requirement not found"}, status=404)
+
+        new_status = str(data.get("status") or "Approved").strip()
+        existing_items = obj.items
+        if isinstance(existing_items, str):
+            try:
+                existing_items = json.loads(existing_items)
+            except Exception:
+                existing_items = []
+        if not isinstance(existing_items, list):
+            existing_items = []
+
+        incoming_items = data.get("items")
+        if isinstance(incoming_items, list) and len(incoming_items) > 0:
+            incoming_by_id = {}
+            for inc in incoming_items:
+                if isinstance(inc, dict) and inc.get("item_id") is not None:
+                    incoming_by_id[str(inc.get("item_id")).strip()] = inc
+            updated_items = []
+            for idx_it, ex in enumerate(existing_items):
+                if not isinstance(ex, dict):
+                    continue
+                ex_copy = dict(ex)
+                ex_iid = str(ex_copy.get("item_id") or "").strip()
+                inc_match = incoming_by_id.get(ex_iid)
+                if inc_match is None and idx_it < len(incoming_items) and isinstance(incoming_items[idx_it], dict):
+                    inc_match = incoming_items[idx_it]
+                if inc_match is not None:
+                    app_raw = inc_match.get("approved_qty")
+                    if app_raw is None:
+                        app_raw = inc_match.get("received")
+                    if app_raw is None:
+                        app_raw = inc_match.get("requirements")
+                    if app_raw is None:
+                        app_raw = ex_copy.get("requirements") or ex_copy.get("quantity") or 0
+                    approved_val = float(app_raw)
+                else:
+                    approved_val = float(ex_copy.get("requirements") or ex_copy.get("quantity") or 0)
+                if new_status.lower() == "approved":
+                    ex_copy["approved_qty"] = approved_val
+                    ex_copy["received"] = approved_val
+                updated_items.append(ex_copy)
+            obj.items = updated_items
+        elif new_status.lower() == "approved":
+            updated_items = []
+            for ex in existing_items:
+                if not isinstance(ex, dict):
+                    continue
+                ex_copy = dict(ex)
+                req_qty = float(ex_copy.get("requirements") or ex_copy.get("quantity") or 0)
+                ex_copy["approved_qty"] = req_qty
+                ex_copy["received"] = req_qty
+                updated_items.append(ex_copy)
+            obj.items = updated_items
+
+        obj.status = new_status
+        obj.lastmodified_by = str(employee_id or "system")
+        obj.save()
+        return Response({"success": True, "request_id": req_id, "data": LabItemRequirementSerializer(obj).data})
+
+    if request.method == 'GET':
+        qs = LabItemRequirement.objects.filter(is_active__in=[True]).order_by('-created_date')
+        if hospital_code:
+            qs = qs.filter(hospital_code=hospital_code)
+        if branch_code:
+            qs = qs.filter(branch_code=branch_code)
+        serializer = LabItemRequirementSerializer(qs[:200], many=True)
+        return Response({"success": True, "data": serializer.data})
+
+    items = data.get("items") or []
+    if not isinstance(items, list) or len(items) == 0:
+        return Response({"success": False, "error": "At least one item is required"}, status=400)
+
+    clean_items = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        clean_items.append({
+            "item_id": it.get("item_id"),
+            "name": it.get("name") or it.get("itemName") or "",
+            "hsn": it.get("hsn") or "",
+            "available_stock": float(it.get("available_stock") or 0),
+            "requirements": float(it.get("requirements") or it.get("quantity") or 0),
+            "received": float(it.get("received") or 0),
+        })
+
+    req_id = generate_custom_id(LabItemRequirement, 'request_id', 'LREQ', 4)
+    payload = {
+        "request_id": req_id,
+        "date": data.get("date") or timezone.now().strftime("%Y-%m-%d"),
+        "department": data.get("department") or "DEPT002",
+        "items": clean_items,
+        "status": "Pending",
+        "is_active": True,
+        "hospital_code": str(hospital_code or ""),
+        "branch_code": str(branch_code or ""),
+        "outlet_code": str(outlet_code or ""),
+        "created_by": str(employee_id),
+        "lastmodified_by": str(employee_id),
+    }
+    serializer = LabItemRequirementSerializer(data=payload)
+    if serializer.is_valid():
+        serializer.save()
+        return Response({"success": True, "request_id": req_id, "data": serializer.data}, status=201)
+    return Response({"success": False, "error": serializer.errors}, status=400)
 
 
 

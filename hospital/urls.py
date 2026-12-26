@@ -687,6 +687,7 @@ urlpatterns = [
     path('stores-indent-returns/reject/<str:pk>/', stores.stores_indent_return_reject, name='stores_indent_return_reject'),
     path('stores-indent-returns/delete/<str:pk>/', stores.stores_indent_return_delete, name='stores_indent_return_delete'),
     path('stores_get_lab_items/', stores.stores_get_lab_items, name='stores_get_lab_items'),
+    path('get_labitems_requirements/', stores.get_labitems_requirements, name='get_labitems_requirements'),
     path('stores_used_items/', stores.stores_used_items, name='stores_used_items'),
     path('stores-stores_daily_usage_report/', stores.stores_lab_used_qty_report, name='stores_lab_used_qty_report'),
     path('vending-machine-sales/', stores.vending_machine_sales_list_create, name='vending_machine_sales_list_create'),
