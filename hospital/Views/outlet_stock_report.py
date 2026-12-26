@@ -91,8 +91,23 @@ def outlet_wise_stock_report(request):
             pipeline.append({"$match": {"avail_stock": {"$gt": 0}}})
         elif stock_filter == "zero_stock":
             pipeline.append({"$match": {"avail_stock": {"$lte": 0}}})
+        elif stock_filter == "expired":
+            pipeline.append({"$match": {"avail_stock": {"$gt": 0}}})
 
         stocks = list(pharmacy_stock_collection.aggregate(pipeline))
+
+        if stock_filter == "expired":
+            from datetime import datetime
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            expired_stocks = []
+            for s in stocks:
+                exp = s.get("expiry_date")
+                if not exp:
+                    continue
+                exp_s = exp.strftime("%Y-%m-%d") if hasattr(exp, "strftime") else str(exp).strip()[:10]
+                if len(exp_s) >= 7 and exp_s <= today_str:
+                    expired_stocks.append(s)
+            stocks = expired_stocks
 
         # 2. Strict Active Pharmacy Item Master Map (hospital_pharmacyitem)
         candidate_item_ids = list({s.get("item_id") for s in stocks if s.get("item_id")})
