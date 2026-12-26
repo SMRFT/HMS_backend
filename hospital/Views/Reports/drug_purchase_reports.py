@@ -156,6 +156,8 @@ def get_drug_supplier_grn_report_data(hms_db, params):
     search_q = params.get('search', '').lower().strip()
     from_date = params.get('from_date')
     to_date = params.get('to_date')
+    date_type = str(params.get('date_type') or 'grn').strip().lower()
+    use_grn_date = date_type not in ('invoice', 'invoice_date', 'inv')
 
     v_map, v_list = get_vendor_map(hms_db)
 
@@ -173,7 +175,7 @@ def get_drug_supplier_grn_report_data(hms_db, params):
     for g in grns:
         if not filter_grn_by_scope(g, scope):
             continue
-        if not match_date_range(g, from_date, to_date, use_grn_date=True):
+        if not match_date_range(g, from_date, to_date, use_grn_date=use_grn_date):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
@@ -373,6 +375,8 @@ def get_drug_date_grn_report_data(hms_db, params):
     search_q = params.get('search', '').lower().strip()
     from_date = params.get('from_date')
     to_date = params.get('to_date')
+    date_type = str(params.get('date_type') or 'grn').strip().lower()
+    use_grn_date = date_type not in ('invoice', 'invoice_date', 'inv')
 
     v_map, v_list = get_vendor_map(hms_db)
 
@@ -390,7 +394,7 @@ def get_drug_date_grn_report_data(hms_db, params):
     for g in grns:
         if not filter_grn_by_scope(g, scope):
             continue
-        if not match_date_range(g, from_date, to_date, use_grn_date=True):
+        if not match_date_range(g, from_date, to_date, use_grn_date=use_grn_date):
             continue
 
         vid = str(g.get('vendor_id') or '').strip()
@@ -401,8 +405,11 @@ def get_drug_date_grn_report_data(hms_db, params):
         if vendor_filter and vendor_filter != 'all' and vid != vendor_filter:
             continue
 
-        # Use GRN date for sub head
-        raw_dt = g.get('date') or g.get('created_date') or g.get('invoice_date')
+        # Group sub-head by GRN date or Invoice date per date_type
+        if use_grn_date:
+            raw_dt = g.get('date') or g.get('created_date') or g.get('invoice_date')
+        else:
+            raw_dt = g.get('invoice_date') or g.get('date') or g.get('created_date')
         if hasattr(raw_dt, 'strftime'):
             d_str = raw_dt.strftime('%Y-%m-%d')
         else:
@@ -2104,6 +2111,7 @@ def _handle_report_request(request, data_fetcher):
             "vendor_id": request.GET.get('vendor_id', 'all'),
             "from_date": request.GET.get('from_date') or request.GET.get('start_date'),
             "to_date": request.GET.get('to_date') or request.GET.get('end_date'),
+            "date_type": request.GET.get('date_type', 'grn'),
             "days": request.GET.get('days'),
             "status": request.GET.get('status')
         }
@@ -2258,6 +2266,7 @@ def drug_purchase_reports_dashboard_view(request):
             "vendor_id": request.GET.get('vendor_id', 'all'),
             "from_date": request.GET.get('from_date') or request.GET.get('start_date'),
             "to_date": request.GET.get('to_date') or request.GET.get('end_date'),
+            "date_type": request.GET.get('date_type', 'grn'),
             "days": request.GET.get('days'),
             "status": request.GET.get('status')
         }
