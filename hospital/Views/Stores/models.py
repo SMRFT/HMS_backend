@@ -393,3 +393,18 @@ class ItemOpeningStockLog(AuditModel):
 
     def __str__(self):
         return f"{self.log_id} - {self.item_id}: {self.opening_stock}"
+
+
+class LabItemRequirement(AuditModel):
+    request_id = models.CharField(max_length=50, primary_key=True)
+    date = models.CharField(max_length=20)
+    department = models.CharField(max_length=50, default='DEPT002')
+    items = djongo_models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=50, default='Pending')
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['-created_date']
+
+    def __str__(self):
+        return f"{self.request_id} ({self.department})"

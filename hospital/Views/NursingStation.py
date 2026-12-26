@@ -5788,14 +5788,72 @@ def get_pending_ward_returns(request):
             existing_meds = doc.get("medicine_particulars", [])
 
             existing_meds_map = {}
+            existing_meds_by_id = {}
+            pb_candidates = []
 
             for m in existing_meds:
 
                 if isinstance(m, dict):
 
-                    k = (str(m.get("item_id", "")).strip(), str(m.get("batch_number", "")).strip())
+                    iid_k = str(m.get("item_id", "")).strip()
+                    b_k = str(m.get("batch_number", "")).strip()
+                    existing_meds_map[(iid_k, b_k)] = m
+                    if iid_k and iid_k not in existing_meds_by_id:
+                        existing_meds_by_id[iid_k] = m
+                    for pb_no in (m.get("pharmacy_bills") or []):
+                        if pb_no:
+                            pb_candidates.append(str(pb_no).strip())
 
-                    existing_meds_map[k] = m
+            for itm in (pr.get("items") or []):
+                if isinstance(itm, dict):
+                    for pb_no in (itm.get("pharmacy_bills") or []):
+                        if pb_no:
+                            pb_candidates.append(str(pb_no).strip())
+
+            # Look up linked hospital_pharmacybilling record(s) for accurate price, expiry_date & original_bill_amount
+            linked_pb = None
+            pb_meds_map = {}
+            pb_meds_by_id = {}
+            pb_or = []
+            if pb_candidates:
+                pb_or.append({"bill_no": {"$in": list(set(pb_candidates))}})
+            wr_id_val = doc.get("ward_request_id")
+            if wr_id_val is not None:
+                wr_id_variants = [wr_id_val]
+                if str(wr_id_val).strip().isdigit():
+                    wr_id_variants.append(int(str(wr_id_val).strip()))
+                    wr_id_variants.append(str(wr_id_val).strip())
+                pb_or.append({"ward_request_id": {"$in": list(set(wr_id_variants))}})
+            if doc.get("request_no"):
+                pb_or.append({"request_no": str(doc.get("request_no")).strip()})
+            if pb_or:
+                pb_q = {"is_deleted": {"$ne": True}, "$or": pb_or}
+                if doc.get("hospital_code"):
+                    pb_q["hospital_code"] = doc.get("hospital_code")
+                if doc.get("branch_code"):
+                    pb_q["branch_code"] = doc.get("branch_code")
+                pb_docs = list(mongo_db["hospital_pharmacybilling"].find(pb_q).sort("Bill_id", -1))
+                if not pb_docs:
+                    pb_docs = list(mongo_db["hospital_pharmacybilling"].find({"is_deleted": {"$ne": True}, "$or": pb_or}).sort("Bill_id", -1))
+                if pb_docs:
+                    ret_iids = {str(itm.get("item_id", "")).strip() for itm in (pr.get("items") or []) if itm.get("item_id") is not None}
+                    for pbd in pb_docs:
+                        if pbd.get("bill_no"):
+                            pbd_iids = {str(pm.get("item_id", "")).strip() for pm in (pbd.get("medicine_particulars") or []) if isinstance(pm, dict)}
+                            if ret_iids & pbd_iids:
+                                linked_pb = pbd
+                                break
+                    if not linked_pb:
+                        linked_pb = next((pbd for pbd in pb_docs if pbd.get("bill_no")), pb_docs[0])
+                    for pbd in pb_docs:
+                        for pm in (pbd.get("medicine_particulars") or []):
+                            if isinstance(pm, dict):
+                                pm_iid = str(pm.get("item_id", "")).strip()
+                                pm_bn = str(pm.get("batch_number", "")).strip().upper()
+                                if (pm_iid, pm_bn) not in pb_meds_map:
+                                    pb_meds_map[(pm_iid, pm_bn)] = pm
+                                if pm_iid and pm_iid not in pb_meds_by_id:
+                                    pb_meds_by_id[pm_iid] = pm
 
             enriched_items = []
 
@@ -5807,19 +5865,59 @@ def get_pending_ward_returns(request):
 
                 b_no = str(itm.get("batch_number", "")).strip()
 
-                matched_med = existing_meds_map.get((i_id, b_no)) or {}
+                matched_pb = pb_meds_map.get((i_id, b_no.upper())) or pb_meds_by_id.get(i_id) or {}
+                matched_med = existing_meds_map.get((i_id, b_no)) or existing_meds_by_id.get(i_id) or {}
 
-                price = float(matched_med.get("price") or itm.get("price") or 0.0)
+                pb_qty = float(matched_pb.get("qty") or matched_pb.get("dispatched_qty") or 0.0)
+                pb_total = float(matched_pb.get("total") or 0.0)
+                pb_unit_rate = round(pb_total / pb_qty, 2) if (pb_qty > 0 and pb_total > 0) else 0.0
 
-                mrp = float(matched_med.get("mrp") or itm.get("mrp") or price)
+                price = float(
+                    pb_unit_rate
+                    or matched_pb.get("mrp")
+                    or matched_pb.get("price")
+                    or matched_med.get("price")
+                    or matched_med.get("mrp")
+                    or itm.get("price")
+                    or itm.get("mrp")
+                    or 0.0
+                )
+
+                mrp = float(matched_pb.get("mrp") or matched_med.get("mrp") or itm.get("mrp") or price)
+
+                expiry_date = matched_pb.get("expiry_date") or matched_med.get("expiry_date") or itm.get("expiry_date") or ""
+
+                # Fallback to hospital_pharmacystock if price or expiry_date is still missing
+                if (price <= 0 or not expiry_date) and i_id:
+                    stk_q = {"item_id": int(i_id) if i_id.isdigit() else i_id}
+                    if b_no:
+                        stk_q["batch_number"] = b_no
+                    if doc.get("hospital_code"):
+                        stk_q["hospital_code"] = doc.get("hospital_code")
+                    if doc.get("branch_code"):
+                        stk_q["branch_code"] = doc.get("branch_code")
+                    stk_doc = mongo_db["hospital_pharmacystock"].find_one(stk_q, sort=[("created_date", -1)])
+                    if stk_doc:
+                        if price <= 0:
+                            stk_mrp = stk_doc.get("mrp")
+                            if hasattr(stk_mrp, "to_decimal"):
+                                stk_mrp = float(stk_mrp.to_decimal())
+                            price = float(stk_mrp or 0.0)
+                            mrp = price
+                        if not expiry_date and stk_doc.get("expiry_date"):
+                            exp_v = stk_doc.get("expiry_date")
+                            expiry_date = exp_v.isoformat() if hasattr(exp_v, "isoformat") else str(exp_v)
 
                 qty = float(itm.get("return_qty") or itm.get("qty") or 0.0)
 
-                tax = float(matched_med.get("tax") or (float(matched_med.get("CGST_Percentage", 0)) + float(matched_med.get("SGST_Percentage", 0))))
+                tax = float(
+                    matched_pb.get("tax")
+                    or (float(matched_pb.get("CGST_Percentage", 0) or 0) + float(matched_pb.get("SGST_Percentage", 0) or 0))
+                    or matched_med.get("tax")
+                    or (float(matched_med.get("CGST_Percentage", 0) or 0) + float(matched_med.get("SGST_Percentage", 0) or 0))
+                )
 
-                item_name = itm.get("item_name") or matched_med.get("item_name") or f"Item #{i_id}"
-
-                expiry_date = matched_med.get("expiry_date") or itm.get("expiry_date") or "—"
+                item_name = itm.get("item_name") or matched_pb.get("item_name") or matched_med.get("item_name") or f"Item #{i_id}"
 
                 item_total = round(qty * price, 2)
 
@@ -5843,20 +5941,29 @@ def get_pending_ward_returns(request):
 
                     "tax": tax,
 
-                    "expiry_date": expiry_date,
+                    "expiry_date": expiry_date or "—",
 
                     "amount": item_total,
+
+                    "return_amount": item_total,
 
                     "reason": itm.get("reason", "")
 
                 })
 
+            orig_bill_amt = float(
+                (linked_pb.get("net_amount") or linked_pb.get("total_amount")) if linked_pb else 0.0
+                or doc.get("net_amount")
+                or doc.get("total_amount")
+                or 0.0
+            )
+
             formatted_data.append({
                 "ward_request_id": doc.get("ward_request_id"),
                 "Bill_id": doc.get("Bill_id") or doc.get("ward_request_id"),
                 "request_no": doc.get("request_no", ""),
-                "bill_no": doc.get("bill_no") or doc.get("request_no") or "",
-                "bill_date": doc.get("bill_date") or doc.get("ward_request_date"),
+                "bill_no": (linked_pb.get("bill_no") if linked_pb else None) or doc.get("bill_no") or doc.get("request_no") or "",
+                "bill_date": (linked_pb.get("bill_date") or linked_pb.get("created_date")) if linked_pb else (doc.get("bill_date") or doc.get("ward_request_date")),
                 "uhid": uhid_val,
 
                 "ip_number": ip_val,
@@ -5887,7 +5994,7 @@ def get_pending_ward_returns(request):
 
                 "return_amount": round(total_return_amount, 2),
 
-                "original_bill_amount": float(doc.get("net_amount") or doc.get("total_amount") or 0.0)
+                "original_bill_amount": round(orig_bill_amt, 2)
 
             })
 
