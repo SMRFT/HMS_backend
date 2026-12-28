@@ -311,6 +311,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores_get_lab_items/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores_used_items/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-stores_daily_usage_report/?(\?.*)?$': 'HMS-API-IT',
+     '/_b_a_c_k_e_n_d/HMS/get_labitems_requirements/': 'HMS-API-IT',
 
     # Vending Machine
     r'^(/_b_a_c_k_e_n_d/HMS)?/vending-machine-sales/?(\?.*)?$': 'HMS-API-IT',
@@ -558,6 +559,8 @@ PAGE_MAPPING = DynamicPageMapping({
     '/_b_a_c_k_e_n_d/HMS/velavan_get_items/': 'HMS-P-VI',               
     r'^/_b_a_c_k_e_n_d/HMS/velavan_update_item(?:/[^/]+)+/$': 'HMS-P-VIE',               
     r'^/_b_a_c_k_e_n_d/HMS/velavan_delete_item(?:/[^/]+)+/$': 'HMS-P-VID',                
+    r'^/_b_a_c_k_e_n_d/HMS/velavan_categories/?(\?.*)?$': ['HMS-P-VI', 'HMS-P-VIE', 'HMS-P-VIN'],
+    r'^/_b_a_c_k_e_n_d/HMS/velavan_categories/[^/]+/?(\?.*)?$': ['HMS-P-VI', 'HMS-P-VIE', 'HMS-P-VID', 'HMS-P-VIN'],
                    
 
     #Velavan Vendors:

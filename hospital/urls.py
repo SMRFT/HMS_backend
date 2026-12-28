@@ -144,7 +144,6 @@ urlpatterns = [
     path("pharmacy_item_purchase_history/", inventory.pharmacy_item_purchase_history, name="pharmacy_item_purchase_history"),
     path("outlet_stock_list/", inventory.outlet_stock_list, name="outlet_stock_list"),
 
-    # Pharmacy Category URLs
     path("pharmacy-category/", inventory.pharmacycategory_view, name="pharmacy-category-list"),
     path("pharmacy-category/<int:pk>/", inventory.pharmacycategory_view, name="pharmacy-category-detail"),
 
@@ -152,6 +151,7 @@ urlpatterns = [
     path("chemical-composition/", inventory.chemical_composition_view, name="chemical-composition-list"),
     path("chemical-composition/<int:pk>/", inventory.chemical_composition_view, name="chemical-composition-detail"),
 
+    # Pharmacy Category URLs
     path('get_pharmacy_stock/', pharmacy.get_pharmacy_stock, name='get_pharmacy_stock'),
     path('save_pharmacy_bill/', pharmacy.save_pharmacy_bill, name='save_pharmacy_bill'),
     path('save_estimate_pharmacy_billing/', pharmacy.save_estimate_pharmacy_billing, name='save_estimate_pharmacy_billing'),
@@ -178,6 +178,7 @@ urlpatterns = [
     path('PharmacyBillanalysis/', pharmacy.PharmacyBillanalysis, name='PharmacyBillanalysis'),
     path('PharmacyItemPatientAnalysis/', pharmacy.PharmacyItemPatientAnalysis, name='PharmacyItemPatientAnalysis'),
     path('search_pharmacy_items/', pharmacy.search_pharmacy_items, name='search_pharmacy_items'),
+    # path('pharmacy_billing_Cancel/', pharmacy.pharmacy_billing_Cancel, name='pharmacy_billing_Cancel'),
 
 
     
@@ -585,6 +586,10 @@ urlpatterns = [
     path('velavan_create_item/', velavan.velavan_create_item, name='velavan_create_item'),
     path('velavan_update_item/<str:item_id>/', velavan.velavan_update_item, name='velavan_update_item'),
     path('velavan_delete_item/<str:item_id>/', velavan.velavan_delete_item, name='velavan_delete_item'),
+
+    # Velavan Categories
+    path('velavan_categories/', velavan.velavan_categories_view, name='velavan_categories'),
+    path('velavan_categories/<str:category_id>/', velavan.velavan_categories_view, name='velavan_category_detail'),
     
     # Velavan Vendor
     path('velavan_vendors/list/', velavan.list_vendors, name='list_vendors'),
@@ -682,6 +687,7 @@ urlpatterns = [
     path('stores-indent-returns/reject/<str:pk>/', stores.stores_indent_return_reject, name='stores_indent_return_reject'),
     path('stores-indent-returns/delete/<str:pk>/', stores.stores_indent_return_delete, name='stores_indent_return_delete'),
     path('stores_get_lab_items/', stores.stores_get_lab_items, name='stores_get_lab_items'),
+    path('get_labitems_requirements/', stores.get_labitems_requirements, name='get_labitems_requirements'),
     path('stores_used_items/', stores.stores_used_items, name='stores_used_items'),
     path('stores-stores_daily_usage_report/', stores.stores_lab_used_qty_report, name='stores_lab_used_qty_report'),
     path('vending-machine-sales/', stores.vending_machine_sales_list_create, name='vending_machine_sales_list_create'),
@@ -1045,6 +1051,7 @@ urlpatterns = [
     # Employee Master
     path('employee-master/', employee_master.employee_master_list, name='employee_master_list'),
     path('employee-master/<str:employee_id>/', employee_master.employee_master_detail, name='employee_master_detail'),
+    path('employee-designation/', views.get_employee_designation_api, name='employee_designation'),
 
     # Report Master & Dynamic Report Allocation Configuration
     path('report-master/', report_config_views.report_master_list_create, name='report_master_list_create'),

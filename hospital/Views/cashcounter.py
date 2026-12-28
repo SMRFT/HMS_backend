@@ -5944,25 +5944,15 @@ def OPPharmacy_pending_bills(request):
         # ✅ DYNAMIC AUTH CODES (Tenant & Branch Context - No Hardcoding)
         hospital_code = (
             request.headers.get("Hospital-Code")
-            or request.headers.get("auth-hospital-code")
-            or request.GET.get("hospital_code")
-            or data.get("auth-hospital-code")
-            or ""
+            
         )
         branch_code = (
             request.headers.get("Branch-Code")
-            or request.headers.get("auth-branch-code")
-            or request.GET.get("branch_code")
-            or data.get("auth-branch-code")
-            or ""
+            
         )
         outlet_code = (
             request.headers.get("Outlet-Code")
-            or request.headers.get("auth-outlet-code")
-            or request.GET.get("outlet_code")
-            or request.GET.get("outlet")
-            or data.get("auth-outlet-code")
-            or ""
+           
         )
 
         from .dbcollection import (
@@ -6508,6 +6498,7 @@ def OPPharmacy_pending_bills(request):
             serialized["patient_name"] = p_name
             serialized["patientname"]  = p_name
             serialized["uhid"]         = bill.get("uhid") or ""
+            serialized["is_shanmuga360"] = bool(bill.get("is_shanmuga360", False))
             serialized["uhid_no"]      = bill.get("uhid") or ""
             # ✅ Preserve stored doctor name if profile lookup yields nothing
             serialized["doctor_name"]  = doctor_map.get(doc_id_str) or bill.get("doctor_name") or ""

@@ -302,6 +302,7 @@ def patientCreateView(request):
                 cutoff = timezone.now() - timedelta(seconds=60)
                 recent_dup = Billing.objects.filter(
                     uhid=patient.uhid,
+                    outlet_code=outlet_code,
                     doctor_id=doctor_id,
                     total_fees=total_fees,
                     created_date__gte=cutoff,
@@ -1543,5 +1544,61 @@ def get_all_outlets(request):
         outlets = list(collection.find({}, {'_id': 0}))
         client.close()
         return Response(outlets, status=200)
+    except Exception as e:
+        return Response({"error": str(e)}, status=500)
+
+
+@api_view(['GET'])
+def get_employee_designation_api(request):
+    """Resolve an employee's designation from Global.backend_diagnostics_profile & Global.backend_diagnostics_Designation."""
+    try:
+        emp_id = (
+            request.GET.get("employeeId")
+            or request.headers.get("auth-user-id")
+            or getattr(request, "user_id", None)
+            or ""
+        ).strip()
+        if not emp_id:
+            return Response({"error": "employeeId is required"}, status=400)
+
+        mongo_host = os.getenv("GLOBAL_DB_HOST")
+        if not mongo_host:
+            return Response({"error": "Database configuration missing"}, status=500)
+
+        client = MongoClient(mongo_host, serverSelectionTimeoutMS=5000)
+        gdb = client["Global"]
+
+        prof = gdb["backend_diagnostics_profile"].find_one(
+            {"employeeId": emp_id},
+            {"_id": 0, "employeeId": 1, "employeeName": 1, "designation": 1},
+        )
+        designation_code = (prof or {}).get("designation") or ""
+        designation_name = ""
+
+        if designation_code:
+            desig_doc = gdb["backend_diagnostics_Designation"].find_one(
+                {"Designation_code": designation_code},
+                {"_id": 0, "designation": 1},
+            )
+            designation_name = (desig_doc or {}).get("designation") or designation_code
+
+        if not designation_name:
+            lb = gdb["employees_leave_balance"].find_one(
+                {"$or": [{"employee_id": emp_id}, {"employee_code": emp_id}]},
+                {"_id": 0, "designation": 1, "employee_name": 1},
+            )
+            if lb and lb.get("designation"):
+                designation_name = lb.get("designation")
+
+        client.close()
+        return Response(
+            {
+                "employeeId": emp_id,
+                "employeeName": (prof or {}).get("employeeName") or "",
+                "designation_code": designation_code,
+                "designation": designation_name,
+            },
+            status=200,
+        )
     except Exception as e:
         return Response({"error": str(e)}, status=500)

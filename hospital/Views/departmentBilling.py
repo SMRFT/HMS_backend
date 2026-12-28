@@ -2042,12 +2042,13 @@ def billing_report_view(request):
                 except Exception:
                     pass
 
-        # ── Batch Doctor / ReferredBy / Approver Cache ─────────
+        # ── Batch Doctor / ReferredBy / Approver / BilledBy Cache ─────────
         all_profile_ids = set()
         for doc in data:
             doc_val = doc.get("doctor", "")
             ref_val = doc.get("referredBy", "")
             app_val = doc.get("approved_by")
+            crt_val = doc.get("created_by")
 
             if doc_val and str(doc_val).upper() != "SELF":
                 all_profile_ids.add(str(doc_val))
@@ -2055,6 +2056,8 @@ def billing_report_view(request):
                 all_profile_ids.add(str(ref_val))
             if app_val:
                 all_profile_ids.add(str(app_val).strip())
+            if crt_val and str(crt_val).strip().lower() != "system":
+                all_profile_ids.add(str(crt_val).strip())
 
         diagnostics_profile_cache = {}   # employeeId → full name string
         if all_profile_ids:
@@ -2210,6 +2213,10 @@ def billing_report_view(request):
             else:
                 doc["approved_by_name"] = ""
                 doc["approvedByName"] = ""
+
+            # Billed By (Created By) Name
+            crt_val = str(doc.get("created_by") or "").strip()
+            doc["created_by_name"] = diagnostics_profile_cache.get(crt_val, crt_val) if crt_val else ""
 
             # Ensure latest editRemarks is populated on doc
             if not doc.get("editRemarks") and isinstance(doc.get("history"), list) and doc["history"]:
@@ -2549,7 +2556,7 @@ def dept_budr_view(request):
 
         data = list(target_collection.find(query))
 
-        # ── Employee mapping (both actors & approvers) ───────────────────────
+        # ── Employee mapping (actors, approvers, doctor/referredBy) ─────────────
         user_ids_to_fetch = set()
         for doc in data:
             if doc.get(actor_id_field):
@@ -2560,10 +2567,26 @@ def dept_budr_view(request):
                 user_ids_to_fetch.add(str(doc["approvedBy"]).strip())
             if doc.get("created_by"):
                 user_ids_to_fetch.add(str(doc["created_by"]).strip())
+            for emp_field in ("doctor", "referredBy"):
+                val = doc.get(emp_field)
+                if val and str(val).strip().upper() != "SELF":
+                    user_ids_to_fetch.add(str(val).strip())
             if isinstance(doc.get("history"), list):
                 for h in doc["history"]:
                     if h.get("modified_by"):
                         user_ids_to_fetch.add(str(h["modified_by"]).strip())
+                    changes = h.get("changes")
+                    if isinstance(changes, dict):
+                        for emp_field in ("doctor", "referredBy"):
+                            if emp_field in changes:
+                                cval = changes[emp_field]
+                                if isinstance(cval, dict):
+                                    for side in ("old", "new"):
+                                        sv = cval.get(side)
+                                        if sv and str(sv).strip().upper() != "SELF":
+                                            user_ids_to_fetch.add(str(sv).strip())
+                                elif cval and str(cval).strip().upper() != "SELF":
+                                    user_ids_to_fetch.add(str(cval).strip())
 
         employee_cache = {}
         if user_ids_to_fetch:
@@ -2572,7 +2595,18 @@ def dept_budr_view(request):
                 {"_id": 0, "employeeId": 1, "employeeName": 1},
             )
             for p in profiles:
-                employee_cache[str(p.get("employeeId", "")).strip()] = p.get("employeeName", "")
+                emp_id = str(p.get("employeeId", "")).strip()
+                emp_name = (p.get("employeeName") or "").strip()
+                if emp_id and emp_name:
+                    employee_cache[emp_id] = emp_name
+
+        def _resolve_profile_name(val):
+            if val is None:
+                return val
+            s = str(val).strip()
+            if not s or s.upper() == "SELF":
+                return s if s else val
+            return employee_cache.get(s, s)
 
         # ── Bill type cache ────────────────────────
         bill_type_cache = {}
@@ -2691,11 +2725,31 @@ def dept_budr_view(request):
             outlet_code = str(doc.get("outlet_code", "")).strip()
             doc["outlet_name"] = outlet_cache.get(outlet_code, "")
 
-            # History modified by name
+            # Doctor / ReferredBy names
+            if doc.get("doctor"):
+                doc["doctorName"] = _resolve_profile_name(doc.get("doctor"))
+            if doc.get("referredBy"):
+                doc["referredByName"] = _resolve_profile_name(doc.get("referredBy"))
+
+            # History modified by name & doctor/referredBy change names
             if isinstance(doc.get("history"), list):
                 for h in doc["history"]:
                     mid = str(h.get("modified_by", "")).strip()
                     h["modified_by_name"] = employee_cache.get(mid, mid)
+                    changes = h.get("changes")
+                    if isinstance(changes, dict):
+                        for emp_field in ("doctor", "referredBy"):
+                            if emp_field in changes:
+                                cval = changes[emp_field]
+                                if isinstance(cval, dict) and ("old" in cval or "new" in cval):
+                                    if "old" in cval:
+                                        cval["old_id"] = cval["old"]
+                                        cval["old"] = _resolve_profile_name(cval["old"])
+                                    if "new" in cval:
+                                        cval["new_id"] = cval["new"]
+                                        cval["new"] = _resolve_profile_name(cval["new"])
+                                else:
+                                    changes[emp_field] = _resolve_profile_name(cval)
 
             # Ensure deleted bills always have a deletion event in history
             if report_type == 'deleted':
