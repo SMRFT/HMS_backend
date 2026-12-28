@@ -5124,19 +5124,25 @@ def discharge_billing_list_create(request):
         _apply_fields(obj, data, existing=existing_estimate, request=request)
         obj.status    = billing_status
 
-        raw_dd = data.get("discharge_date") or data.get("date_of_discharge") or data.get("dischargeDateTime")
-        parsed_dd = _parse_discharge_dt(raw_dd) if raw_dd else None
-        if parsed_dd:
-            obj.discharge_date = parsed_dd
-        elif not getattr(obj, "discharge_date", None):
-            obj.discharge_date = timezone.now()
+        is_ins_post = bool(getattr(obj, "customer_type", None) == "INSURANCE" or getattr(obj, "is_insurance_bill", False))
+        if billing_status == "Billed" and not is_ins_post:
+            now_dt = timezone.now()
+            obj.discharge_date = now_dt
+            obj.bill_date = now_dt
+        else:
+            raw_dd = data.get("discharge_date") or data.get("date_of_discharge") or data.get("dischargeDateTime")
+            parsed_dd = _parse_discharge_dt(raw_dd) if raw_dd else None
+            if parsed_dd:
+                obj.discharge_date = parsed_dd
+            elif not getattr(obj, "discharge_date", None):
+                obj.discharge_date = timezone.now()
 
-        raw_bd = data.get("bill_date")
-        parsed_bd = _parse_discharge_dt(raw_bd) if raw_bd else None
-        if parsed_bd:
-            obj.bill_date = parsed_bd
-        elif not getattr(obj, "bill_date", None):
-            obj.bill_date = timezone.now()
+            raw_bd = data.get("bill_date")
+            parsed_bd = _parse_discharge_dt(raw_bd) if raw_bd else None
+            if parsed_bd:
+                obj.bill_date = parsed_bd
+            elif not getattr(obj, "bill_date", None):
+                obj.bill_date = timezone.now()
 
         _assign_bill_numbers(obj, billing_status)
 
@@ -5234,17 +5240,23 @@ def discharge_billing_detail(request, pk):
         else:
             billing.status = curr_status
 
-        raw_dd = request.data.get("discharge_date") or request.data.get("date_of_discharge") or request.data.get("dischargeDateTime")
-        if raw_dd:
-            parsed_dd = _parse_discharge_dt(raw_dd)
-            if parsed_dd:
-                billing.discharge_date = parsed_dd
+        is_ins_patch = bool(getattr(billing, "customer_type", None) == "INSURANCE" or getattr(billing, "is_insurance_bill", False))
+        if curr_status not in ("Billed", "Paid", "Partial") and billing.status == "Billed" and not is_ins_patch:
+            now_dt = timezone.now()
+            billing.discharge_date = now_dt
+            billing.bill_date = now_dt
+        else:
+            raw_dd = request.data.get("discharge_date") or request.data.get("date_of_discharge") or request.data.get("dischargeDateTime")
+            if raw_dd:
+                parsed_dd = _parse_discharge_dt(raw_dd)
+                if parsed_dd:
+                    billing.discharge_date = parsed_dd
 
-        raw_bd = request.data.get("bill_date")
-        if raw_bd:
-            parsed_bd = _parse_discharge_dt(raw_bd)
-            if parsed_bd:
-                billing.bill_date = parsed_bd
+            raw_bd = request.data.get("bill_date")
+            if raw_bd:
+                parsed_bd = _parse_discharge_dt(raw_bd)
+                if parsed_bd:
+                    billing.bill_date = parsed_bd
 
         if billing.status in ("Estimate", "Billed", "Paid", "Partial"):
             _assign_bill_numbers(billing, billing.status)
@@ -5377,19 +5389,19 @@ def convert_estimate_to_bill(request, pk):
 
     _assign_bill_numbers(estimate, "Billed")
 
-    raw_dd = request.data.get("discharge_date") or request.data.get("date_of_discharge") or request.data.get("dischargeDateTime") or getattr(estimate, "discharge_date", None)
-    parsed_dd = _parse_discharge_dt(raw_dd) if raw_dd else None
-    if parsed_dd:
-        estimate.discharge_date = parsed_dd
-    elif not getattr(estimate, "discharge_date", None):
-        estimate.discharge_date = timezone.now()
-
-    raw_bd = request.data.get("bill_date")
-    parsed_bd = _parse_discharge_dt(raw_bd) if raw_bd else None
-    if parsed_bd:
-        estimate.bill_date = parsed_bd
+    now_dt = timezone.now()
+    is_ins_conv = bool(getattr(estimate, "customer_type", None) == "INSURANCE" or getattr(estimate, "is_insurance_bill", False))
+    if not is_ins_conv:
+        estimate.discharge_date = now_dt
+        estimate.bill_date = now_dt
     else:
-        estimate.bill_date = timezone.now()
+        raw_dd = request.data.get("discharge_date") or request.data.get("date_of_discharge") or request.data.get("dischargeDateTime")
+        parsed_dd = _parse_discharge_dt(raw_dd) if raw_dd else None
+        estimate.discharge_date = parsed_dd if parsed_dd else now_dt
+
+        raw_bd = request.data.get("bill_date")
+        parsed_bd = _parse_discharge_dt(raw_bd) if raw_bd else None
+        estimate.bill_date = parsed_bd if parsed_bd else now_dt
 
     estimate.shiftno   = request.data.get("shiftno")
 

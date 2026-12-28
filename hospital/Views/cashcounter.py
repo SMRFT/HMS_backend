@@ -129,7 +129,7 @@ def _enrich_cash_counter_doc(hms_db, bill_no, billing_category, shiftno, payment
                 set_payload["patient_name"] = str(patient_info.get("patient_name") or patient_info.get("patientname")).strip()
                 
         hms_db["hospital_cashcountercollection"].update_many(
-            {"$or": [{"bill_no": b_str}, {"bill_number": b_str}], "billing_category": billing_category},
+            {"$or": [{"bill_no": b_str}, {"bill_number": b_str}, {"return_bill_no": b_str}], "billing_category": billing_category},
             {"$set": set_payload}
         )
     except Exception as e:
@@ -4638,14 +4638,19 @@ def _save_cash_counter(
     # 🛑 Idempotency Guard: Prevent duplicate refund collection
     target_bill = return_bill_no or bill_no
     if target_bill:
+        target_str = str(target_bill).strip()
         check_refund_q = {
             "$or": [
-                {"return_bill_no": str(target_bill).strip()},
-                {"bill_no": str(target_bill).strip()},
-                {"bill_number": str(target_bill).strip()}
+                {"return_bill_no": target_str},
+                {"bill_no": target_str},
+                {"bill_number": target_str},
             ],
-            "transaction_type": "Refund"
+            "transaction_type": "Refund",
+            "billing_category": billing_category,
+            "outlet_code": cash_counter_data["outlet_code"],
         }
+        if bill_type is not None:
+            check_refund_q["bill_type"] = bill_type
         existing_ref = mongo_db["hospital_cashcountercollection"].find_one(check_refund_q)
         if existing_ref:
             print(f"[CashCounterCollection] Refund already exists for bill={target_bill}, skipping duplicate insert")
