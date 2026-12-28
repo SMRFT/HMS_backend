@@ -1003,17 +1003,57 @@ def get_admitted_doctor_fee_patients(request):
             ))
             patient_by_uhid = {p.get('uhid'): p for p in patients if p.get('uhid')}
 
-        # 7.2 Batch fetch discharge summary diagnosis for all candidate IPs
+        # 7.2 Batch fetch discharge summary diagnosis and disease for all candidate IPs
+        def _extract_summary_diagnosis(fields_data):
+            if not fields_data:
+                return ""
+            parsed = fields_data
+            if isinstance(parsed, str):
+                try:
+                    parsed = json.loads(parsed)
+                except Exception:
+                    return ""
+            def _clean_diag_lines(raw_val):
+                lines = [ln.strip(' ,') for ln in re.split(r'\r?\n+', str(raw_val or '')) if ln.strip(' ,')]
+                return "\n".join(dict.fromkeys(lines))
+
+            diag_keys = ('DISCHARGE DIAGNOSIS', 'DIAGNOSIS', 'ADMISSION DIAGNOSIS')
+            matches = {}
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    if not isinstance(entry, dict):
+                        continue
+                    k = str(entry.get('key') or '').strip().upper()
+                    v = _clean_diag_lines(entry.get('value'))
+                    if k in diag_keys and v and k not in matches:
+                        matches[k] = v
+            elif isinstance(parsed, dict):
+                for raw_k, raw_v in parsed.items():
+                    k = str(raw_k or '').strip().upper()
+                    v = _clean_diag_lines(raw_v)
+                    if k in diag_keys and v and k not in matches:
+                        matches[k] = v
+            for dk in diag_keys:
+                if matches.get(dk):
+                    return matches[dk]
+            return ""
+
         summaries = list(db['hospital_summary'].find(
             {"ipNo": {"$in": candidate_ips}, "is_active": {"$ne": False}},
             {"ipNo": 1, "disease": 1, "fieldsData": 1}
-        ))
+        ).sort([("created_date", -1), ("_id", -1)]))
         summary_diag_by_ip = {}
+        summary_disease_by_ip = {}
         for sm in summaries:
             sip = (sm.get('ipNo') or '').strip()
+            if not sip:
+                continue
             disease = (sm.get('disease') or '').strip()
-            if sip and disease and sip not in summary_diag_by_ip:
-                summary_diag_by_ip[sip] = disease
+            if disease and sip not in summary_disease_by_ip:
+                summary_disease_by_ip[sip] = disease
+            fd_diag = _extract_summary_diagnosis(sm.get('fieldsData'))
+            if fd_diag and sip not in summary_diag_by_ip:
+                summary_diag_by_ip[sip] = fd_diag
 
         name_to_id_map = _get_employee_name_to_id_map()
 
@@ -1411,16 +1451,25 @@ def get_admitted_doctor_fee_patients(request):
                 surg_list = _extract_sur01_surgery_names(item.get('bill'))
             surgery_name = " / ".join(dict.fromkeys(surg_list)) if surg_list else ""
 
-            diag_list = []
+            diag_lines = []
             if ip_number in summary_diag_by_ip:
-                diag_list.append(summary_diag_by_ip[ip_number])
+                for ln in summary_diag_by_ip[ip_number].split("\n"):
+                    ln = ln.strip()
+                    if ln and ln not in diag_lines:
+                        diag_lines.append(ln)
             for sd in surg_diag_by_ip.get(ip_number, []):
-                if sd and sd not in diag_list:
-                    diag_list.append(sd)
+                for ln in re.split(r'\r?\n+', str(sd or '')):
+                    ln = ln.strip()
+                    if ln and ln not in diag_lines:
+                        diag_lines.append(ln)
             adm_reason = adm.get('reasonForAdmission') or adm.get('diagnosis')
-            if not diag_list and adm_reason:
-                diag_list.append(str(adm_reason).strip())
-            diagnosis = ", ".join(dict.fromkeys(diag_list)) if diag_list else ""
+            if not diag_lines and adm_reason:
+                for ln in re.split(r'\r?\n+', str(adm_reason)):
+                    ln = ln.strip()
+                    if ln and ln not in diag_lines:
+                        diag_lines.append(ln)
+            diagnosis = "\n".join(diag_lines) if diag_lines else ""
+            disease = summary_disease_by_ip.get(ip_number, "")
 
             ins_advance = 0.0
             ins_approved_amt = 0.0
@@ -1468,6 +1517,7 @@ def get_admitted_doctor_fee_patients(request):
                 "patient_name": item['patient_name'],
                 "surgery_name": surgery_name,
                 "diagnosis": diagnosis,
+                "disease": disease,
                 "admission_date": item.get('doa') or adm.get('admissionDateTime'),
                 "doa": item.get('doa') or adm.get('admissionDateTime'),
                 "dod": item.get('dod'),
@@ -1600,20 +1650,18 @@ def save_doctor_fee_claim(request):
             if isinstance(doctor_breakdown_in, list) and len(doctor_breakdown_in) > 0:
                 for d in doctor_breakdown_in:
                     app_val = to_float(d.get('approved_amount'))
-                    raw_v = d.get('approved_amount')
-                    if raw_v is None or raw_v == "" or app_val <= 0:
+                    if app_val < 0:
                         invalid_approved = True
                         break
             else:
                 app_val = to_float(data.get('doctor_fee_approved'))
-                raw_v = data.get('doctor_fee_approved')
-                if raw_v is None or raw_v == "" or app_val <= 0:
+                if app_val < 0:
                     invalid_approved = True
 
             if invalid_approved:
                 return Response({
                     "success": False,
-                    "error": "Approved amount must be greater than 0 for each doctor before approving."
+                    "error": "Approved amount must be 0 or greater for each doctor before approving."
                 }, status=400)
 
         update_data = {
@@ -1954,7 +2002,7 @@ def get_doctor_fee_cuts_report(request):
                 patient_name = "N/A"
 
             customer_type = adm.get('customerType') or adm.get('customer_type') or bill.get('customer_type') or 'General'
-            company_name = bill.get('company_name') or adm.get('insurance_company') or adm.get('company_name') or 'N/A'
+            company_name = bill.get('company_name') or bill.get('insurance_company') or adm.get('insurance_company') or adm.get('company_name') or ''
 
             raw_doctors = [d for d in _extract_raw_doctors_from_billing(bill, name_to_id_map=name_to_id_map) if d['fee'] > 0]
             ip_scheds = report_scheds_by_ip.get(ip, [])
