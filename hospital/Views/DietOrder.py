@@ -161,15 +161,12 @@ def get_diet_orders(request):
 
         with MongoClient(MONGO_URI) as client:
             db = client["HMS"]
-            # Auto-sync standing diet plans for today when viewing today's orders
+            # Auto-sync standing diet plans for today
             today_ymd = timezone.now().astimezone(IST).strftime("%Y-%m-%d")
-            if (not from_date and not to_date) or (
-                (not from_date or from_date <= today_ymd) and (not to_date or to_date >= today_ymd)
-            ):
-                try:
-                    sync_daily_diet_orders_for_date(today_ymd, db=db)
-                except Exception as sync_err:
-                    print("Auto-sync diet warning:", sync_err)
+            try:
+                sync_daily_diet_orders_for_date(today_ymd, db=db)
+            except Exception as sync_err:
+                print("Auto-sync diet warning:", sync_err)
 
             col = db["hospital_patientdietorder"]
             cursor = col.find(query).sort("order_date", -1)
