@@ -1116,6 +1116,8 @@ def sanitize_medicines(medicines, outlet_code=None):
             "discount": disc_val,
             "total": line_total,
         }
+        if stk_id is not None and str(stk_id).strip().isdigit():
+            clean_item["stock_id"] = int(str(stk_id).strip())
         # Avoid storing duplicate redundant keys (name, medicine_name) and internal calculated fields
         clean_item.pop("name", None)
         clean_item.pop("medicine_name", None)
@@ -1229,7 +1231,7 @@ def _find_duplicate_same_batch(medicines, old_meds=None):
     return None
 
 
-def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_number):
+def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_number, stock_id=None):
     """Strict outlet-isolated filter for hospital_pharmacystock."""
     iid_clean = _clean_item_id(item_id)
     id_vals = [iid_clean, str(iid_clean)] if isinstance(iid_clean, int) else [iid_clean]
@@ -1240,6 +1242,9 @@ def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_
         "item_id":       {"$in": id_vals},
         "batch_number":  _clean_batch_str(batch_number),
     }
+    if stock_id is not None and str(stock_id).strip().isdigit():
+        sid = int(str(stock_id).strip())
+        f["$or"] = [{"stock_id": sid}, {"id": sid}]
     return f
 
 
@@ -1461,10 +1466,17 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
         if item_id_val is None or not bn_str:
             continue
 
-        stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str)
-        stock_docs = list(stock_collection.find(stock_filter, session=session))
+        med_sid = med.get("stock_id") or med.get("id")
+        stock_docs = []
+        if med_sid is not None and str(med_sid).strip().isdigit():
+            sid_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str, stock_id=med_sid)
+            stock_docs = list(stock_collection.find(sid_filter, session=session))
+        if not stock_docs:
+            stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str)
+            stock_docs = list(stock_collection.find(stock_filter, session=session))
         if stock_docs:
             rem_release = qty
+            now_utc = datetime.utcnow()
             for sd in stock_docs:
                 if rem_release <= 0:
                     break
@@ -1473,21 +1485,29 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
                     rel = min(rem_release, curr_blocked)
                     stock_collection.update_one(
                         {"_id": sd["_id"]},
-                        {"$inc": {"blocked_quantity": -rel}},
+                        {
+                            "$inc": {"blocked_quantity": -rel, "sold_quantity": rel},
+                            "$set": {
+                                "Sold_by": str(employee_id or ""),
+                                "sold_datetime": now_utc,
+                            },
+                        },
                         session=session,
                     )
                     rem_release = round(rem_release - rel, 4)
-            stock_collection.update_one(
-                {"_id": stock_docs[0]["_id"]},
-                {
-                    "$inc": {"sold_quantity": qty},
-                    "$set": {
-                        "Sold_by": str(employee_id or ""),
-                        "sold_datetime": datetime.utcnow(),
+            if rem_release > 0:
+                target_sd = next((sd for sd in stock_docs if _calc_available_stock(sd) > 0), stock_docs[0])
+                stock_collection.update_one(
+                    {"_id": target_sd["_id"]},
+                    {
+                        "$inc": {"sold_quantity": rem_release},
+                        "$set": {
+                            "Sold_by": str(employee_id or ""),
+                            "sold_datetime": now_utc,
+                        },
                     },
-                },
-                session=session,
-            )
+                    session=session,
+                )
 
     if ref_id is not None:
         reservation_collection.update_many(
@@ -2071,6 +2091,12 @@ def save_pharmacy_bill(request):
                 raw_s360 if isinstance(raw_s360, bool)
                 else str(raw_s360).strip().lower() in ("true", "1", "yes")
             )
+            if not update_data["is_shanmuga360"]:
+                update_data["order_ID"] = None
+
+        if "order_ID" in data:
+            raw_oid = str(data.get("order_ID") or "").strip()
+            update_data["order_ID"] = raw_oid or None
 
         update_data = clean_bill_document(update_data)
         patch_update_ops = {"$set": update_data}
@@ -2168,6 +2194,8 @@ def save_pharmacy_bill(request):
             raw_s360 if isinstance(raw_s360, bool)
             else str(raw_s360).strip().lower() in ("true", "1", "yes")
         )
+        raw_oid = str(data.get("order_ID") or "").strip()
+        order_id_val = raw_oid if (is_shanmuga360_val and raw_oid) else None
 
         record_doc = {
             "Bill_id":              next_Bill_id,
@@ -2183,6 +2211,7 @@ def save_pharmacy_bill(request):
             "pending_returns":      [],     
             "is_active":            True,
             "is_shanmuga360":       is_shanmuga360_val,
+            "order_ID":             order_id_val,
             **fields
         }
 
