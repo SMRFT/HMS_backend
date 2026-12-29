@@ -36,7 +36,8 @@ def accounts_audit_report_api(request):
             from_str=from_f,
             to_str=to_f,
             outlet_code=outlet_code,
-            force_refresh=is_refresh
+            force_refresh=is_refresh,
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         from .core_ledger_engine import get_db, parse_date
@@ -509,7 +510,8 @@ def bill_wise_detailed_api(request):
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
             shift_no=data.get("shiftno") or data.get("shift_no"),
-            force_refresh=is_refresh
+            force_refresh=is_refresh,
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         # Ingest and harmonize all bills, sales returns, and counter expense vouchers
@@ -1382,6 +1384,7 @@ def all_consolidated_bill_report_api(request):
             from_str=from_str or today_str,
             to_str=to_str or today_str,
             outlet_code=outlet_code,
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         l_bills = ledger_res.get("bills", [])
         l_gross_cash = 0.0

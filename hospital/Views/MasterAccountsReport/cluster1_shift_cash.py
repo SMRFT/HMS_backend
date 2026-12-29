@@ -28,7 +28,8 @@ def shift_basis_collection_api(request):
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
-            shift_no=data.get("shiftno") or data.get("shift_no")
+            shift_no=data.get("shiftno") or data.get("shift_no"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         # Format summary_data matching ShiftBasisReport.js expectations
         summary_data = []
@@ -100,7 +101,8 @@ def cash_bills_summary_api(request):
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
-            shift_no=data.get("shiftno") or data.get("shift_no")
+            shift_no=data.get("shiftno") or data.get("shift_no"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         def _parse_date_keys(raw_d):
@@ -248,7 +250,8 @@ def daily_cash_report_api(request):
         res = AccountsLedgerEngine.get_ledger_data(
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
-            outlet_code=data.get("outlet_code") or data.get("outlet")
+            outlet_code=data.get("outlet_code") or data.get("outlet"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         def _norm_iso_date(val):
@@ -388,7 +391,8 @@ def cashier_wise_summary_api(request):
         res = AccountsLedgerEngine.get_ledger_data(
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
-            outlet_code=data.get("outlet_code") or data.get("outlet")
+            outlet_code=data.get("outlet_code") or data.get("outlet"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         cashier_map = {}
@@ -519,7 +523,8 @@ def cashier_wise_detailed_api(request):
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
-            shift_no=data.get("shiftno") or data.get("shift_no")
+            shift_no=data.get("shiftno") or data.get("shift_no"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         bills = res["bills"]
