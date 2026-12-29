@@ -38,12 +38,16 @@ def sales_tax_register_api(request):
         f_dt_utc = f_d - timedelta(hours=5, minutes=30)
         t_dt_utc = t_d - timedelta(hours=5, minutes=30)
 
+        exclude_360 = str(data.get("exclude_shanmuga360") or "").strip().lower() in ("true", "1", "yes")
         client, db, g_db = get_db()
         try:
-            pharm_docs = list(db["hospital_pharmacybilling"].find({
+            pharm_q = {
                 "created_date": {"$gte": f_dt_utc, "$lte": t_dt_utc},
                 "billing_status": {"$ne": "Cancelled"}
-            }))
+            }
+            if exclude_360:
+                pharm_q["is_shanmuga360"] = {"$ne": True}
+            pharm_docs = list(db["hospital_pharmacybilling"].find(pharm_q))
 
             day_map = {}
             tot_taxable = 0.0

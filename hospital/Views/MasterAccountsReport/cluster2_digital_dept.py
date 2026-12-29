@@ -40,7 +40,8 @@ def credit_card_report_api(request):
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
             shift_no=data.get("shiftno") or data.get("shift_no"),
-            force_refresh=is_refresh
+            force_refresh=is_refresh,
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         def _parse_date_keys(raw_d):
@@ -289,7 +290,8 @@ def date_wise_collection_summary_api(request):
             from_str=from_d,
             to_str=to_d,
             outlet_code=outlet,
-            force_refresh=is_refresh
+            force_refresh=is_refresh,
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         summary_map = {}
@@ -501,7 +503,8 @@ def bill_type_wise_collection_api(request):
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
-            force_refresh=is_refresh
+            force_refresh=is_refresh,
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         dept_map = {}

@@ -5879,6 +5879,287 @@ def stores_intent_department_approval_view(request, employee_id=None):
         return Response({"success": True, "message": "Assignments deleted successfully"})
 
 
+def _sanitize_package_items(raw_items):
+    import re as _re
+    cleaned = []
+    if not isinstance(raw_items, list):
+        return cleaned
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        iid = str(it.get("item_id") or "").strip()
+        if not iid:
+            continue
+        q_str = str(it.get("quantity") if it.get("quantity") is not None else "0").strip()
+        qty = int(float(q_str)) if _re.fullmatch(r"\d+(\.\d+)?", q_str) else 0
+        if qty <= 0:
+            continue
+        cleaned.append({
+            "item_id": iid,
+            "name": str(it.get("name") or it.get("itemName") or "").strip(),
+            "hsn": str(it.get("hsn") or "-").strip() or "-",
+            "quantity": qty,
+        })
+    return cleaned
+
+
+def _is_hod_for_department(auth_user, dept):
+    emp_id = str(auth_user or "").strip()
+    dept_str = str(dept or "").strip()
+    if not emp_id or not dept_str:
+        return False
+    hod_doc = stores_intent_dept_approval_collection.find_one(
+        {"employee_id": emp_id, "is_active": {"$ne": False}},
+        {"departments": 1, "_id": 0}
+    )
+    assigned = (hod_doc.get("departments") if hod_doc else None) or []
+    if not assigned:
+        return False
+    assigned_upper = {str(d).strip().upper() for d in assigned if str(d).strip()}
+    dept_tokens = {dept_str.upper()}
+    try:
+        d_doc = department_collection.find_one(
+            {"$or": [{"department_code": dept_str}, {"department_name": dept_str}, {"department_id": dept_str}]},
+            {"department_code": 1, "department_name": 1, "department_id": 1, "_id": 0}
+        )
+        if d_doc:
+            for k in ("department_code", "department_name", "department_id"):
+                if d_doc.get(k):
+                    dept_tokens.add(str(d_doc[k]).strip().upper())
+    except Exception:
+        pass
+    return bool(dept_tokens & assigned_upper)
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([HasRoleAndDataPermission])
+def stores_intent_packages_list_create(request):
+    col = hms_db["hospital_storesintentpackage"]
+
+    if request.method == 'GET':
+        dept = str(request.GET.get('department') or '').strip()
+        ns = str(request.GET.get('nursing_station') or '').strip()
+        query = {"is_active": {"$ne": False}}
+        and_clauses = []
+        if dept and dept.upper() != 'ALL':
+            and_clauses.append({"$or": [{"department": dept}, {"departments": dept}]})
+        if ns and ns.upper() != 'ALL':
+            and_clauses.append({"$or": [
+                {"nursing_station": ns},
+                {"nursing_station_id": ns},
+                {"nursing_stations": ns},
+                {"nursing_station_ids": ns},
+                {"nursing_stations": {"$size": 0}},
+                {"$and": [
+                    {"nursing_station": {"$in": ["", None]}},
+                    {"nursing_stations": {"$exists": False}},
+                ]},
+            ]})
+        if and_clauses:
+            query["$and"] = and_clauses
+        docs = list(col.find(query).sort("package_name", 1))
+        results = []
+        for d in docs:
+            d["_id"] = str(d["_id"])
+            if isinstance(d.get("created_date"), (datetime, date)):
+                d["created_date"] = d["created_date"].isoformat()
+            if isinstance(d.get("lastmodified_date"), (datetime, date)):
+                d["lastmodified_date"] = d["lastmodified_date"].isoformat()
+            results.append(d)
+        return Response({"success": True, "data": results})
+
+    elif request.method == 'POST':
+        data = request.data or {}
+        pkg_name = str(data.get("package_name") or "").strip()
+        raw_depts = data.get("departments")
+        if isinstance(raw_depts, list) and raw_depts:
+            dept_list = [str(d).strip() for d in raw_depts if str(d).strip()]
+        else:
+            single_d = str(data.get("department") or "").strip()
+            dept_list = [single_d] if single_d else []
+        dept = dept_list[0] if dept_list else ""
+
+        raw_dept_names = data.get("department_names")
+        if isinstance(raw_dept_names, list) and raw_dept_names:
+            dept_names = [str(n).strip() for n in raw_dept_names if str(n).strip()]
+        else:
+            dept_names = [str(data.get("department_name") or dept).strip()] if dept else []
+
+        raw_ns = data.get("nursing_stations")
+        if isinstance(raw_ns, list):
+            ns_list = [str(n).strip() for n in raw_ns if str(n).strip()]
+        else:
+            single_ns = str(data.get("nursing_station") or "").strip()
+            ns_list = [single_ns] if single_ns else []
+
+        raw_ns_ids = data.get("nursing_station_ids")
+        if isinstance(raw_ns_ids, list):
+            ns_ids = [str(n).strip() for n in raw_ns_ids if str(n).strip()]
+        else:
+            single_ns_id = str(data.get("nursing_station_id") or "").strip()
+            ns_ids = [single_ns_id] if single_ns_id else []
+
+        if not pkg_name:
+            return Response({"success": False, "error": "package_name is required"}, status=status.HTTP_400_BAD_REQUEST)
+        if not dept_list:
+            return Response({"success": False, "error": "At least one department is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        auth_user = data.get('auth-user-id') or request.META.get('HTTP_AUTH_USER_ID') or 'system'
+        for d_code in dept_list:
+            if not _is_hod_for_department(auth_user, d_code):
+                return Response(
+                    {"success": False, "error": f"Only an assigned Department HOD can create intent packages for department '{d_code}'."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+        items = _sanitize_package_items(data.get("items"))
+        if not items:
+            return Response({"success": False, "error": "At least one item with quantity > 0 is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Generate sequential SPKG00001 ID
+        last_doc = col.find_one({"package_id": {"$regex": r"^SPKG\d+$"}}, sort=[("package_id", -1)])
+        next_num = 1
+        if last_doc and last_doc.get("package_id"):
+            try:
+                next_num = int(str(last_doc["package_id"])[4:]) + 1
+            except Exception:
+                next_num = col.count_documents({}) + 1
+        pkg_id = f"SPKG{next_num:05d}"
+
+        auth_user = data.get('auth-user-id') or request.META.get('HTTP_AUTH_USER_ID') or 'system'
+        branch_code = data.get('auth-branch-code') or 'SHB001'
+        hospital_code = data.get('auth-hospital-code') or 'SH001'
+        now_dt = timezone.now()
+
+        doc = {
+            "package_id": pkg_id,
+            "package_name": pkg_name,
+            "department": dept,
+            "departments": dept_list,
+            "department_name": dept_names[0] if dept_names else dept,
+            "department_names": dept_names,
+            "nursing_station": ns_list[0] if ns_list else "",
+            "nursing_stations": ns_list,
+            "nursing_station_id": ns_ids[0] if ns_ids else "",
+            "nursing_station_ids": ns_ids,
+            "items": items,
+            "is_active": True,
+            "branch_code": branch_code,
+            "hospital_code": hospital_code,
+            "created_by": str(auth_user),
+            "created_date": now_dt,
+            "lastmodified_by": str(auth_user),
+            "lastmodified_date": now_dt,
+        }
+        res = col.insert_one(doc)
+        doc["_id"] = str(res.inserted_id)
+        doc["created_date"] = now_dt.isoformat()
+        doc["lastmodified_date"] = now_dt.isoformat()
+        return Response({"success": True, "message": "Package created successfully", "data": doc}, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET', 'PATCH', 'DELETE'])
+@permission_classes([HasRoleAndDataPermission])
+def stores_intent_package_detail(request, pk):
+    col = hms_db["hospital_storesintentpackage"]
+    doc = col.find_one({"package_id": str(pk).strip(), "is_active": {"$ne": False}})
+    if not doc:
+        return Response({"success": False, "error": "Package not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        doc["_id"] = str(doc["_id"])
+        if isinstance(doc.get("created_date"), (datetime, date)):
+            doc["created_date"] = doc["created_date"].isoformat()
+        if isinstance(doc.get("lastmodified_date"), (datetime, date)):
+            doc["lastmodified_date"] = doc["lastmodified_date"].isoformat()
+        return Response({"success": True, "data": doc})
+
+    elif request.method == 'PATCH':
+        data = request.data or {}
+        auth_user = data.get('auth-user-id') or request.META.get('HTTP_AUTH_USER_ID') or 'system'
+        existing_depts = doc.get("departments") if isinstance(doc.get("departments"), list) and doc.get("departments") else ([doc.get("department")] if doc.get("department") else [])
+        raw_new_depts = data.get("departments")
+        if isinstance(raw_new_depts, list) and raw_new_depts:
+            new_depts = [str(d).strip() for d in raw_new_depts if str(d).strip()]
+        elif "department" in data and str(data.get("department") or "").strip():
+            new_depts = [str(data.get("department")).strip()]
+        else:
+            new_depts = existing_depts
+
+        for d_code in set(existing_depts + new_depts):
+            if d_code and not _is_hod_for_department(auth_user, d_code):
+                return Response(
+                    {"success": False, "error": f"Only an assigned Department HOD can modify intent packages for department '{d_code}'."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+        update_set = {
+            "lastmodified_by": str(auth_user),
+            "lastmodified_date": timezone.now(),
+        }
+        if "package_name" in data:
+            name_val = str(data.get("package_name") or "").strip()
+            if not name_val:
+                return Response({"success": False, "error": "package_name cannot be empty"}, status=status.HTTP_400_BAD_REQUEST)
+            update_set["package_name"] = name_val
+        if "departments" in data or "department" in data:
+            update_set["departments"] = new_depts
+            update_set["department"] = new_depts[0] if new_depts else ""
+        if "department_names" in data or "department_name" in data:
+            raw_names = data.get("department_names")
+            if isinstance(raw_names, list) and raw_names:
+                dnames = [str(n).strip() for n in raw_names if str(n).strip()]
+            else:
+                dnames = [str(data.get("department_name") or "").strip()]
+            update_set["department_names"] = dnames
+            update_set["department_name"] = dnames[0] if dnames else ""
+        if "nursing_stations" in data or "nursing_station" in data:
+            raw_ns = data.get("nursing_stations")
+            if isinstance(raw_ns, list):
+                ns_list = [str(n).strip() for n in raw_ns if str(n).strip()]
+            else:
+                single_ns = str(data.get("nursing_station") or "").strip()
+                ns_list = [single_ns] if single_ns else []
+            update_set["nursing_stations"] = ns_list
+            update_set["nursing_station"] = ns_list[0] if ns_list else ""
+        if "nursing_station_ids" in data or "nursing_station_id" in data:
+            raw_ns_ids = data.get("nursing_station_ids")
+            if isinstance(raw_ns_ids, list):
+                ns_ids = [str(n).strip() for n in raw_ns_ids if str(n).strip()]
+            else:
+                single_ns_id = str(data.get("nursing_station_id") or "").strip()
+                ns_ids = [single_ns_id] if single_ns_id else []
+            update_set["nursing_station_ids"] = ns_ids
+            update_set["nursing_station_id"] = ns_ids[0] if ns_ids else ""
+        if "items" in data:
+            items = _sanitize_package_items(data.get("items"))
+            if not items:
+                return Response({"success": False, "error": "At least one item with quantity > 0 is required"}, status=status.HTTP_400_BAD_REQUEST)
+            update_set["items"] = items
+
+        col.update_one({"_id": doc["_id"]}, {"$set": update_set})
+        updated = col.find_one({"_id": doc["_id"]})
+        updated["_id"] = str(updated["_id"])
+        if isinstance(updated.get("created_date"), (datetime, date)):
+            updated["created_date"] = updated["created_date"].isoformat()
+        if isinstance(updated.get("lastmodified_date"), (datetime, date)):
+            updated["lastmodified_date"] = updated["lastmodified_date"].isoformat()
+        return Response({"success": True, "message": "Package updated successfully", "data": updated})
+
+    elif request.method == 'DELETE':
+        auth_user = (request.data or {}).get('auth-user-id') or request.META.get('HTTP_AUTH_USER_ID') or 'system'
+        if not _is_hod_for_department(auth_user, doc.get("department")):
+            return Response(
+                {"success": False, "error": "Only an assigned Department HOD can delete intent packages for this department."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        col.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"is_active": False, "lastmodified_by": str(auth_user), "lastmodified_date": timezone.now()}}
+        )
+        return Response({"success": True, "message": "Package deleted successfully"})
+
+
 
 
 
