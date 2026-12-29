@@ -1878,6 +1878,11 @@ def _finalize_discharge(ip_number, user_id=None, uhid=None, discharge_date=None)
                 adm.ward_status = "Discharged"
             adm.lastmodified_by = user_str
             adm.lastmodified_date = now_dt
+            try:
+                from .DietOrder import close_patient_diet_plan
+                close_patient_diet_plan(ip_number=adm.ipNumber, uhid=adm.uhid, user_id=user_str, reason="Patient discharged")
+            except Exception:
+                pass
 
             def _to_native_list(val):
                 if val is None:
@@ -2419,6 +2424,11 @@ def _revert_finalize_discharge(ip_number, user_id=None, uhid=None, billing=None)
             adm.roomShitingDetails = sd_array
             adm.lastmodified_by = user_str
             adm.lastmodified_date = now_dt
+            try:
+                from .DietOrder import close_patient_diet_plan
+                close_patient_diet_plan(ip_number=adm.ipNumber, uhid=adm.uhid, user_id=user_str, reason="Patient discharged")
+            except Exception:
+                pass
             try:
                 adm.save()
             except Exception as e:
