@@ -1703,10 +1703,7 @@ def OPEMR_get_Doctor_patient(request):
         data = request.data or {}
         employee_id = (
             data.get("auth-user-id")
-            or request.query_params.get("doctor_id")
-            or request.query_params.get("doctor")
-            or request.headers.get("auth-user-id")
-            or request.headers.get("doctor_id")
+            
         )
         print("employee_id in OPEMR_get_Doctor_patient:", employee_id)
 
@@ -1813,7 +1810,9 @@ def OPEMR_get_Doctor_patient(request):
                     latest_vital = VitalEntrySerializer(vital_entry_obj).data
                     if getattr(vital_entry_obj, 'created_date', None):
                         from django.utils import timezone
-                        if vital_entry_obj.created_date.date() == timezone.now().date():
+                        v_dt = vital_entry_obj.created_date
+                        v_local_d = timezone.localdate(v_dt) if timezone.is_aware(v_dt) else v_dt.date()
+                        if v_local_d == timezone.localdate():
                             is_completed_today = True
 
             latest_consult = None
@@ -1958,7 +1957,9 @@ def OPEMR_get_Doctor_patient(request):
                 latest_vital = VitalEntrySerializer(vital_entry_obj).data
                 if getattr(vital_entry_obj, 'created_date', None):
                     from django.utils import timezone
-                    if vital_entry_obj.created_date.date() == timezone.now().date():
+                    v_dt = vital_entry_obj.created_date
+                    v_local_d = timezone.localdate(v_dt) if timezone.is_aware(v_dt) else v_dt.date()
+                    if v_local_d == timezone.localdate():
                         is_completed_today = True
 
             latest_consult = None

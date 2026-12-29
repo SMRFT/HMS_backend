@@ -490,3 +490,190 @@ def sales_return_report_api(request):
         import traceback
         traceback.print_exc()
         return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([HasRoleAndDataPermission])
+def op_pharmacy_shanmuga360_api(request):
+    """
+    Dedicated OP Pharmacy Shanmuga 360 Report API.
+    Returns hospital_pharmacybilling records where is_shanmuga360: True.
+    """
+    try:
+        data = request.data if request.method == "POST" else request.query_params
+        from_f = data.get("from_date") or data.get("start_date")
+        to_f = data.get("to_date") or data.get("end_date")
+        outlet_code = data.get("outlet_code") or data.get("outlet")
+        search_q = str(data.get("search") or "").strip().lower()
+        status_filter = str(data.get("status") or data.get("billing_status") or "all").strip().lower()
+
+        f_date = parse_date(from_f) if from_f else None
+        t_date = parse_date(to_f, is_end=True) if to_f else None
+
+        _, db, g_db = get_db()
+
+        q = {"is_shanmuga360": True, "is_active": {"$ne": False}}
+        if f_date and t_date:
+            f_utc = f_date - timedelta(hours=5, minutes=30)
+            t_utc = t_date - timedelta(hours=5, minutes=30)
+            f_str = f_date.strftime("%Y-%m-%d")
+            t_str = t_date.strftime("%Y-%m-%d")
+            q["$or"] = [
+                {"bill_date": {"$gte": f_utc, "$lte": t_utc}},
+                {"created_date": {"$gte": f_utc, "$lte": t_utc}},
+                {"bill_date": {"$gte": f_str, "$lte": t_str + " 23:59:59"}},
+                {"created_date": {"$gte": f_str, "$lte": t_str + " 23:59:59"}},
+            ]
+        if outlet_code and str(outlet_code).lower() != "all":
+            q["outlet_code"] = outlet_code
+
+        if status_filter and status_filter != "all":
+            q["billing_status"] = {"$regex": f"^{status_filter}$", "$options": "i"}
+        else:
+            q["billing_status"] = {"$ne": "Cancelled"}
+
+        docs = list(db["hospital_pharmacybilling"].find(q).sort("bill_date", -1))
+
+        # Batch enrich patient & doctor names
+        uhids = list({str(d.get("uhid") or "").strip() for d in docs if d.get("uhid")})
+        doc_ids = list({str(d.get("doctor_id") or "").strip() for d in docs if d.get("doctor_id")})
+
+        pat_map = {}
+        if uhids:
+            for p in db["hospital_patient"].find({"uhid": {"$in": uhids}}, {"uhid": 1, "firstName": 1, "lastName": 1, "name": 1, "mobilePhone": 1}):
+                u = str(p.get("uhid") or "").strip()
+                if u:
+                    pat_map[u] = {
+                        "name": f"{p.get('firstName') or ''} {p.get('lastName') or ''}".strip() or p.get("name") or u,
+                        "phone": str(p.get("mobilePhone") or "")
+                    }
+
+        doc_map = {}
+        if doc_ids:
+            for dp in g_db["backend_diagnostics_profile"].find({"employeeId": {"$in": doc_ids}}, {"employeeId": 1, "employeeName": 1, "doctorName": 1}):
+                eid = str(dp.get("employeeId") or "").strip()
+                if eid:
+                    doc_map[eid] = str(dp.get("employeeName") or dp.get("doctorName") or eid)
+
+        import json as _json
+        rows = []
+        tot_gross = 0.0
+        tot_disc = 0.0
+        tot_cgst = 0.0
+        tot_sgst = 0.0
+        tot_net = 0.0
+        tot_cash = 0.0
+        tot_bank = 0.0
+        tot_credit = 0.0
+
+        for d in docs:
+            b_no = str(d.get("bill_no") or d.get("Bill_id") or "").strip()
+            uhid = str(d.get("uhid") or "").strip()
+            pinfo = pat_map.get(uhid, {})
+            p_name = pinfo.get("name") or str(d.get("patient_name") or uhid or "Patient")
+            did = str(d.get("doctor_id") or "").strip()
+            d_name = doc_map.get(did) or did or "-"
+
+            if search_q:
+                hay = f"{b_no} {uhid} {p_name} {d_name} {d.get('shiftno') or ''}".lower()
+                if search_q not in hay:
+                    continue
+
+            gross = clean_num(d.get("total_amount"))
+            disc = clean_num(d.get("discount_amount") or d.get("overall_discount_amount") or 0)
+            cgst = clean_num(d.get("total_cgst_amount") or 0)
+            sgst = clean_num(d.get("total_sgst_amount") or 0)
+            net = clean_num(d.get("net_amount") or gross - disc)
+            round_off = clean_num(d.get("round_off") or 0)
+
+            pd_raw = d.get("payment_details")
+            pd_dict = {}
+            if isinstance(pd_raw, dict):
+                pd_dict = pd_raw
+            elif isinstance(pd_raw, str):
+                try:
+                    import ast
+                    pd_dict = _json.loads(pd_raw) if pd_raw.strip().startswith('{"') else ast.literal_eval(pd_raw)
+                except Exception:
+                    pd_dict = {}
+            pm = str(pd_dict.get("method") or d.get("payment_mode") or "Cash").strip()
+            pm_l = pm.lower()
+
+            cash_amt = bank_amt = credit_amt = 0.0
+            if any(k in pm_l for k in ("card", "bank", "upi", "paytm", "online", "pos", "neft", "gpay", "phonepe")):
+                bank_amt = net
+            elif any(k in pm_l for k in ("credit", "insurance", "scheme")):
+                credit_amt = net
+            else:
+                cash_amt = net
+
+            items_raw = d.get("medicine_particulars") or []
+            if isinstance(items_raw, str):
+                try:
+                    items_raw = _json.loads(items_raw)
+                except Exception:
+                    items_raw = []
+            if not isinstance(items_raw, list):
+                items_raw = []
+
+            dt_val = d.get("bill_date") or d.get("created_date")
+            if isinstance(dt_val, datetime):
+                dt_str = (dt_val + timedelta(hours=5, minutes=30)).strftime("%d/%m/%Y %I:%M %p")
+            else:
+                dt_str = str(dt_val or "")[:19]
+
+            tot_gross += gross
+            tot_disc += disc
+            tot_cgst += cgst
+            tot_sgst += sgst
+            tot_net += net
+            tot_cash += cash_amt
+            tot_bank += bank_amt
+            tot_credit += credit_amt
+
+            rows.append({
+                "bill_no": b_no,
+                "bill_date": dt_str,
+                "uhid": uhid,
+                "patient_name": p_name,
+                "phone": pinfo.get("phone", ""),
+                "doctor_name": d_name,
+                "outlet_code": str(d.get("outlet_code") or "OLET002"),
+                "shift_no": str(d.get("shiftno") or "-"),
+                "billing_status": str(d.get("billing_status") or "Paid"),
+                "payment_mode": pm,
+                "gross_amount": round(gross, 2),
+                "discount_amount": round(disc, 2),
+                "cgst_amount": round(cgst, 2),
+                "sgst_amount": round(sgst, 2),
+                "round_off": round(round_off, 2),
+                "net_amount": round(net, 2),
+                "cash_amount": round(cash_amt, 2),
+                "bank_amount": round(bank_amt, 2),
+                "credit_amount": round(credit_amt, 2),
+                "is_shanmuga360": True,
+                "items_count": len(items_raw),
+                "items": items_raw,
+            })
+
+        return Response({
+            "success": True,
+            "report_title": "OP Pharmacy — Shanmuga 360 Report",
+            "date_range": {"from_date": from_f, "to_date": to_f},
+            "summary": {
+                "total_bills": len(rows),
+                "total_gross": round(tot_gross, 2),
+                "total_discount": round(tot_disc, 2),
+                "total_cgst": round(tot_cgst, 2),
+                "total_sgst": round(tot_sgst, 2),
+                "total_net": round(tot_net, 2),
+                "total_cash": round(tot_cash, 2),
+                "total_bank": round(tot_bank, 2),
+                "total_credit": round(tot_credit, 2),
+            },
+            "data": rows,
+        }, status=status.HTTP_200_OK)
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).exception("op_pharmacy_shanmuga360_api failed")
+        return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

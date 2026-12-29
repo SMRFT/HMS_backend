@@ -49,6 +49,7 @@ from .cluster5_gst_taxation import (
 from .cluster6_inventory_stock import (
     ip_op_stock_movement_api,
     sales_return_report_api,
+    op_pharmacy_shanmuga360_api,
 )
 from hospital.Views.AccountsReport.unified_accounts_report import unified_accounts_report_api
 
@@ -105,4 +106,5 @@ urlpatterns = [
     # Cluster 6: Inventory & Stock Auditing
     path('ip-op-stock-movement/', ip_op_stock_movement_api, name='master_ip_op_stock_movement'),
     path('sales-return/', sales_return_report_api, name='master_sales_return'),
+    path('op-pharmacy-shanmuga360/', op_pharmacy_shanmuga360_api, name='master_op_pharmacy_shanmuga360'),
 ]

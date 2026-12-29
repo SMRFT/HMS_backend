@@ -242,6 +242,7 @@ urlpatterns = [
     path('dispatch_pending_items/', pharmacy.dispatch_pending_items, name='dispatch_pending_items'),
     path('get_last_billed_uhid/', pharmacy.get_last_billed_uhid, name='get_last_billed_uhid'),
     path('pharmacy_view_bills/', pharmacy.pharmacy_view_bills, name='pharmacy_view_bills'),
+    path('shanmuga360_view_bills/', pharmacy.shanmuga360_view_bills, name='shanmuga360_view_bills'),
     
     path('collect_oppharmacy_payment/', pharmacy.collect_oppharmacy_payment, name='collect_oppharmacy_payment'),
     path('pharmacy_deletebill/', pharmacy.pharmacy_deletebill, name='pharmacy_deletebill'),
@@ -682,6 +683,8 @@ urlpatterns = [
     path('cathlab-stock-report/', cathlab_intent.get_cathlab_stock_report, name='get_cathlab_stock_report'),
     path('stores-intent-department-approval/', stores.stores_intent_department_approval_view, name='stores_intent_department_approval_view'),
     path('stores-intent-department-approval/<str:employee_id>/', stores.stores_intent_department_approval_view, name='stores_intent_department_approval_detail'),
+    path('stores-intent-packages/', stores.stores_intent_packages_list_create, name='stores_intent_packages_list_create'),
+    path('stores-intent-packages/<str:pk>/', stores.stores_intent_package_detail, name='stores_intent_package_detail'),
     path('stores-indent-returns/', stores.stores_indent_return_list_create, name='stores_indent_return_list_create'),
     path('stores-indent-returns/approve/<str:pk>/', stores.stores_indent_return_approve, name='stores_indent_return_approve'),
     path('stores-indent-returns/reject/<str:pk>/', stores.stores_indent_return_reject, name='stores_indent_return_reject'),
