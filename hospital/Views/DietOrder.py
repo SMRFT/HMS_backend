@@ -161,6 +161,16 @@ def get_diet_orders(request):
 
         with MongoClient(MONGO_URI) as client:
             db = client["HMS"]
+            # Auto-sync standing diet plans for today when viewing today's orders
+            today_ymd = timezone.now().astimezone(IST).strftime("%Y-%m-%d")
+            if (not from_date and not to_date) or (
+                (not from_date or from_date <= today_ymd) and (not to_date or to_date >= today_ymd)
+            ):
+                try:
+                    sync_daily_diet_orders_for_date(today_ymd, db=db)
+                except Exception as sync_err:
+                    print("Auto-sync diet warning:", sync_err)
+
             col = db["hospital_patientdietorder"]
             cursor = col.find(query).sort("order_date", -1)
             
@@ -279,6 +289,9 @@ def get_diet_master(request):
                     "diet_id":         str(doc.get('_id')),
                     "item_id":         doc.get('item_id', ""),
                     "diet_name":       doc.get('diet_name', ""),
+                    "schedule_type":   doc.get('schedule_type', "weekly"),
+                    "weekly_menu":     doc.get('weekly_menu', {}),
+                    "liquid_schedule": doc.get('liquid_schedule', []),
                     "morning_items":   doc.get('morning_items', ""),
                     "afternoon_items": doc.get('afternoon_items', ""),
                     "evening_items":   doc.get('evening_items', ""),
@@ -424,6 +437,12 @@ def save_diet_master(request):
             "is_active": is_active,
             "hospital_code": "SH001"
         }
+        if "schedule_type" in data:
+            update_data["schedule_type"] = data.get("schedule_type") or "weekly"
+        if "weekly_menu" in data and isinstance(data.get("weekly_menu"), dict):
+            update_data["weekly_menu"] = data.get("weekly_menu")
+        if "liquid_schedule" in data and isinstance(data.get("liquid_schedule"), list):
+            update_data["liquid_schedule"] = data.get("liquid_schedule")
         
         if custom_item_id:
             update_data["item_id"] = custom_item_id
@@ -491,6 +510,16 @@ def get_all_diet_orders(request):
 
         with MongoClient(MONGO_URI) as client:
             db = client["HMS"]
+            # Auto-sync standing diet plans for today when viewing today's orders
+            today_ymd = timezone.now().astimezone(IST).strftime("%Y-%m-%d")
+            if (not from_date and not to_date) or (
+                (not from_date or from_date <= today_ymd) and (not to_date or to_date >= today_ymd)
+            ):
+                try:
+                    sync_daily_diet_orders_for_date(today_ymd, db=db)
+                except Exception as sync_err:
+                    print("Auto-sync diet warning:", sync_err)
+
             col = db["hospital_patientdietorder"]
             cursor = col.find(query).sort("order_date", -1)
 
@@ -654,5 +683,560 @@ def save_diet_extra_master(request):
 
         client.close()
         return Response({"success": True, "extra_id": save_id})
+    except Exception as e:
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STANDING AUTO-RECURRING DIET PLAN & KITCHEN / CANTEEN WORKFLOW
+# ═══════════════════════════════════════════════════════════════════════════════
+
+WEEKLY_SESSION_ORDER = ["Morning", "Breakfast", "Mid morning", "Lunch", "Evening", "Dinner"]
+
+
+def _build_session_entries(master_doc, weekday_name):
+    """Return list of (session_name, food_items_str, structured_items_list) for a diet master on a weekday."""
+    if not master_doc:
+        return []
+    sched_type = master_doc.get("schedule_type", "weekly")
+    if sched_type == "liquid_hourly":
+        lsched = master_doc.get("liquid_schedule") or []
+        entries = []
+        for slot in lsched:
+            t = str(slot.get("time") or "").strip()
+            lbl = str(slot.get("label") or "").strip()
+            if t and lbl:
+                entries.append((t, lbl, [slot]))
+        return entries
+
+    wmenu = master_doc.get("weekly_menu") or {}
+    day_map = wmenu.get(weekday_name) or {}
+    if day_map:
+        entries = []
+        for sess in WEEKLY_SESSION_ORDER:
+            items = day_map.get(sess) or []
+            if items:
+                lbl = ", ".join(x.get("label") or x.get("item", "") for x in items if isinstance(x, dict))
+                if lbl:
+                    entries.append((sess, lbl, items))
+        if entries:
+            return entries
+
+    # Fallback to legacy 4-session flat strings
+    fallback = [
+        ("Breakfast", master_doc.get("morning_items", "")),
+        ("Lunch", master_doc.get("afternoon_items", "")),
+        ("Evening", master_doc.get("evening_items", "")),
+        ("Dinner", master_doc.get("dinner_items", "")),
+    ]
+    return [
+        (s, txt, [{"item": p.strip(), "qty": "", "label": p.strip()} for p in txt.split(",") if p.strip()])
+        for s, txt in fallback if str(txt or "").strip()
+    ]
+
+
+def close_patient_diet_plan(ip_number=None, uhid=None, user_id="SYSTEM", reason="Discharged"):
+    """Close active standing diet plan(s) when patient is discharged or admission cancelled."""
+    if not ip_number and not uhid:
+        return 0
+    q = {"is_active": True}
+    if ip_number:
+        q["inpatient_number"] = ip_number
+    elif uhid:
+        q["uhid"] = uhid
+    with MongoClient(MONGO_URI) as client:
+        db = client["HMS"]
+        res = db["hospital_patient_diet_plan"].update_many(
+            q,
+            {"$set": {
+                "is_active": False,
+                "ended_at": timezone.now(),
+                "ended_by": user_id or "SYSTEM",
+                "end_reason": reason,
+            }},
+        )
+        return res.modified_count
+
+
+def sync_daily_diet_orders_for_date(target_date_str=None, db=None):
+    """Idempotently generate session orders for target_date_str for all active standing diet plans."""
+    from datetime import datetime, timedelta
+    now_ist = timezone.now().astimezone(IST)
+    if target_date_str:
+        target_dt_ist = IST.localize(datetime.strptime(target_date_str, "%Y-%m-%d"))
+    else:
+        target_dt_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+        target_date_str = target_dt_ist.strftime("%Y-%m-%d")
+
+    weekday_name = target_dt_ist.strftime("%A")  # Sunday..Saturday
+    day_start_utc = target_dt_ist.astimezone(pytz.UTC)
+    day_end_utc = (target_dt_ist + timedelta(days=1)).astimezone(pytz.UTC)
+    order_ts_utc = target_dt_ist.replace(hour=8, minute=0, second=0, microsecond=0).astimezone(pytz.UTC)
+
+    own_client = None
+    if db is None:
+        own_client = MongoClient(MONGO_URI)
+        db = own_client["HMS"]
+
+    try:
+        plans_col = db["hospital_patient_diet_plan"]
+        orders_col = db["hospital_patientdietorder"]
+        master_col = db["hospital_dietmaster"]
+        adm_col = db["hospital_admission"]
+
+        active_plans = list(plans_col.find({"is_active": True}))
+        if not active_plans:
+            return {"created": 0, "closed_discharged": 0, "date": target_date_str, "weekday": weekday_name}
+
+        # Cache diet masters by upper name
+        masters_by_name = {
+            str(m.get("diet_name") or "").strip().upper(): m
+            for m in master_col.find({"is_active": True})
+        }
+
+        # Verify active admissions in batch
+        ip_list = [p.get("inpatient_number") for p in active_plans if p.get("inpatient_number")]
+        adm_by_ip = {
+            a.get("ipNumber"): a
+            for a in adm_col.find(
+                {"ipNumber": {"$in": ip_list}},
+                {"ipNumber": 1, "is_admitted": 1, "is_discharged": 1, "is_cancelled": 1, "room_details": 1, "ward_name": 1}
+            )
+        }
+
+        created_count = 0
+        closed_count = 0
+
+        for plan in active_plans:
+            ip_no = plan.get("inpatient_number")
+            adm = adm_by_ip.get(ip_no)
+            if not adm or not adm.get("is_admitted") or adm.get("is_discharged") or adm.get("is_cancelled"):
+                plans_col.update_one(
+                    {"_id": plan["_id"]},
+                    {"$set": {
+                        "is_active": False,
+                        "ended_at": timezone.now(),
+                        "ended_by": "SYSTEM",
+                        "end_reason": "Auto-closed (patient discharged/cancelled)",
+                    }},
+                )
+                closed_count += 1
+                continue
+
+            # Resolve latest active room/ward from admission
+            ward_name = plan.get("ward_name", "")
+            room_no = plan.get("room_no", "")
+            rd = adm.get("room_details") or []
+            active_room = next((r for r in reversed(rd) if isinstance(r, dict) and r.get("is_roomActive")), None)
+            if active_room:
+                room_no = str(active_room.get("roomNo") or room_no)
+                if active_room.get("bedNo"):
+                    ward_name = str(active_room.get("roomNo") or ward_name)
+
+            diet_key = str(plan.get("diet_type") or "").strip().upper()
+            master_doc = masters_by_name.get(diet_key)
+            sessions = _build_session_entries(master_doc, weekday_name)
+            if not sessions:
+                continue
+
+            existing_sessions = {
+                doc.get("meal_time")
+                for doc in orders_col.find(
+                    {
+                        "inpatient_number": ip_no,
+                        "order_date": {"$gte": day_start_utc, "$lt": day_end_utc},
+                    },
+                    {"meal_time": 1},
+                )
+            }
+
+            now_utc = timezone.now()
+            diet_price = to_float(master_doc.get("price", 0)) if master_doc else 0.0
+
+            for sess_name, food_str, menu_items in sessions:
+                if sess_name in existing_sessions:
+                    continue
+                orders_col.insert_one({
+                    "uhid": plan.get("uhid", ""),
+                    "inpatient_number": ip_no,
+                    "patient_name": plan.get("patient_name", ""),
+                    "ward_name": ward_name,
+                    "room_no": room_no,
+                    "diet_type": plan.get("diet_type", ""),
+                    "schedule_type": master_doc.get("schedule_type", "weekly") if master_doc else "weekly",
+                    "food_items": food_str,
+                    "menu_items": menu_items,
+                    "special_diet_note": plan.get("special_diet_note", ""),
+                    "meal_time": sess_name,
+                    "extra_items": [],
+                    "attender_count": int(plan.get("attender_count", 0) or 0),
+                    "diet_price": Decimal128(str(diet_price)),
+                    "extra_items_price": Decimal128("0"),
+                    "total_price": Decimal128(str(diet_price)),
+                    "special_instructions": plan.get("special_instructions", ""),
+                    "status": "Ordered",
+                    "is_auto_generated": True,
+                    "plan_id": str(plan["_id"]),
+                    "ordered_by": plan.get("started_by", "SYSTEM"),
+                    "order_date": order_ts_utc,
+                    "branch_code": plan.get("branch_code", "SHB001"),
+                    "hospital_code": plan.get("hospital_code", "SH001"),
+                    "created_by": "SYSTEM_DIET_AUTO",
+                    "created_date": now_utc,
+                    "lastmodified_by": "SYSTEM_DIET_AUTO",
+                    "lastmodified_date": now_utc,
+                })
+                created_count += 1
+
+        return {"created": created_count, "closed_discharged": closed_count, "date": target_date_str, "weekday": weekday_name}
+    finally:
+        if own_client:
+            own_client.close()
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def assign_patient_diet_plan(request):
+    """Assign or change a patient's standing auto-recurring diet plan for their IP admission."""
+    try:
+        from datetime import timedelta
+        data = request.data
+        uhid = str(data.get("uhid") or "").strip()
+        ip_number = str(data.get("inpatient_number") or data.get("ipNumber") or "").strip()
+        patient_name = str(data.get("patient_name") or "").strip()
+        ward_name = str(data.get("ward_name") or "").strip()
+        room_no = str(data.get("room_no") or data.get("roomNo") or "").strip()
+        diet_type = str(data.get("diet_type") or "").strip()
+        special_diet_note = str(data.get("special_diet_note") or "").strip()
+        special_instructions = str(data.get("special_instructions") or "").strip()
+        attender_count = int(data.get("attender_count", 0) or 0)
+        change_reason = str(data.get("change_reason") or "Initial diet assignment").strip()
+
+        user_id = data.get("auth-user-id", "SYSTEM")
+        branch_code = data.get("auth-branch-code", "SHB001")
+        hospital_code = data.get("auth-hospital-code", "SH001")
+
+        if not ip_number or not diet_type:
+            return Response({"success": False, "error": "inpatient_number and diet_type are required."}, status=400)
+
+        now_utc = timezone.now()
+        now_ist = now_utc.astimezone(IST)
+        today_ymd = now_ist.strftime("%Y-%m-%d")
+        weekday_name = now_ist.strftime("%A")
+
+        with MongoClient(MONGO_URI) as client:
+            db = client["HMS"]
+            plans_col = db["hospital_patient_diet_plan"]
+            orders_col = db["hospital_patientdietorder"]
+            master_col = db["hospital_dietmaster"]
+
+            master_doc = master_col.find_one({"diet_name": {"$regex": f"^{diet_type}$", "$options": "i"}, "is_active": True})
+            canonical_diet_name = master_doc.get("diet_name") if master_doc else diet_type
+            sched_type = master_doc.get("schedule_type", "weekly") if master_doc else "weekly"
+
+            # Close any existing active plan for this IP admission
+            plans_col.update_many(
+                {"inpatient_number": ip_number, "is_active": True},
+                {"$set": {
+                    "is_active": False,
+                    "ended_at": now_utc,
+                    "ended_by": user_id,
+                    "end_reason": change_reason,
+                }},
+            )
+
+            new_plan = {
+                "uhid": uhid,
+                "inpatient_number": ip_number,
+                "patient_name": patient_name,
+                "ward_name": ward_name,
+                "room_no": room_no,
+                "diet_type": canonical_diet_name,
+                "schedule_type": sched_type,
+                "special_diet_note": special_diet_note,
+                "special_instructions": special_instructions,
+                "attender_count": attender_count,
+                "is_active": True,
+                "started_at": now_utc,
+                "started_by": user_id,
+                "ended_at": None,
+                "ended_by": None,
+                "end_reason": None,
+                "change_reason": change_reason,
+                "branch_code": branch_code,
+                "hospital_code": hospital_code,
+            }
+            ins = plans_col.insert_one(new_plan)
+
+            # Remove today's still-"Ordered" auto-generated meals so they regenerate with the new diet
+            day_start_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(pytz.UTC)
+            day_end_utc = (now_ist.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(pytz.UTC)
+            orders_col.delete_many({
+                "inpatient_number": ip_number,
+                "order_date": {"$gte": day_start_utc, "$lt": day_end_utc},
+                "status": "Ordered",
+                "is_auto_generated": True,
+            })
+
+            sync_res = sync_daily_diet_orders_for_date(today_ymd, db=db)
+
+        return Response({
+            "success": True,
+            "message": f"Standing diet '{canonical_diet_name}' assigned successfully.",
+            "plan_id": str(ins.inserted_id),
+            "diet_type": canonical_diet_name,
+            "schedule_type": sched_type,
+            "weekday": weekday_name,
+            "sync": sync_res,
+        })
+    except Exception as e:
+        import traceback
+        return Response({"success": False, "error": str(e), "trace": traceback.format_exc()}, status=500)
+
+
+@csrf_exempt
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def get_patient_diet_plan(request):
+    """Get active standing diet plan, today's menu preview, and change history for an IP admission."""
+    try:
+        ip_number = str(request.GET.get("ipNumber") or request.GET.get("inpatient_number") or "").strip()
+        uhid = str(request.GET.get("uhid") or "").strip()
+        if not ip_number and not uhid:
+            return Response({"success": False, "error": "ipNumber or uhid is required."}, status=400)
+
+        q = {"inpatient_number": ip_number} if ip_number else {"uhid": uhid}
+        now_ist = timezone.now().astimezone(IST)
+        weekday_name = now_ist.strftime("%A")
+
+        with MongoClient(MONGO_URI) as client:
+            db = client["HMS"]
+            plans = list(db["hospital_patient_diet_plan"].find(q).sort("started_at", -1))
+            active_plan = next((p for p in plans if p.get("is_active")), None)
+
+            today_schedule = []
+            if active_plan:
+                master_doc = db["hospital_dietmaster"].find_one(
+                    {"diet_name": {"$regex": f"^{active_plan.get('diet_type')}$", "$options": "i"}}
+                )
+                for sess_name, food_str, menu_items in _build_session_entries(master_doc, weekday_name):
+                    today_schedule.append({
+                        "session": sess_name,
+                        "food_items": food_str,
+                        "items": menu_items,
+                    })
+
+            def fmt_plan(p):
+                if not p:
+                    return None
+                sa = p.get("started_at")
+                ea = p.get("ended_at")
+                if sa and sa.tzinfo is None:
+                    sa = pytz.utc.localize(sa)
+                if ea and ea.tzinfo is None:
+                    ea = pytz.utc.localize(ea)
+                return {
+                    "plan_id": str(p.get("_id")),
+                    "uhid": p.get("uhid"),
+                    "inpatient_number": p.get("inpatient_number"),
+                    "patient_name": p.get("patient_name"),
+                    "ward_name": p.get("ward_name"),
+                    "room_no": p.get("room_no"),
+                    "diet_type": p.get("diet_type"),
+                    "schedule_type": p.get("schedule_type", "weekly"),
+                    "special_diet_note": p.get("special_diet_note", ""),
+                    "special_instructions": p.get("special_instructions", ""),
+                    "attender_count": p.get("attender_count", 0),
+                    "is_active": bool(p.get("is_active")),
+                    "started_at": sa.astimezone(IST).strftime("%d-%m-%Y %I:%M %p") if sa else "",
+                    "started_by": p.get("started_by", ""),
+                    "ended_at": ea.astimezone(IST).strftime("%d-%m-%Y %I:%M %p") if ea else "",
+                    "ended_by": p.get("ended_by", ""),
+                    "change_reason": p.get("change_reason", ""),
+                    "end_reason": p.get("end_reason", ""),
+                }
+
+        return Response({
+            "success": True,
+            "weekday": weekday_name,
+            "active_plan": fmt_plan(active_plan),
+            "today_schedule": today_schedule,
+            "history": [fmt_plan(p) for p in plans],
+        })
+    except Exception as e:
+        import traceback
+        return Response({"success": False, "error": str(e), "trace": traceback.format_exc()}, status=500)
+
+
+@csrf_exempt
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def get_active_diet_plans(request):
+    """List all currently active standing diet plans across admitted patients."""
+    try:
+        with MongoClient(MONGO_URI) as client:
+            db = client["HMS"]
+            # Sync today so discharged admissions are auto-closed before listing
+            today_ymd = timezone.now().astimezone(IST).strftime("%Y-%m-%d")
+            sync_daily_diet_orders_for_date(today_ymd, db=db)
+
+            plans = list(db["hospital_patient_diet_plan"].find({"is_active": True}).sort("started_at", -1))
+            data = []
+            for p in plans:
+                sa = p.get("started_at")
+                if sa and sa.tzinfo is None:
+                    sa = pytz.utc.localize(sa)
+                data.append({
+                    "plan_id": str(p.get("_id")),
+                    "uhid": p.get("uhid"),
+                    "inpatient_number": p.get("inpatient_number"),
+                    "patient_name": p.get("patient_name"),
+                    "ward_name": p.get("ward_name"),
+                    "room_no": p.get("room_no"),
+                    "diet_type": p.get("diet_type"),
+                    "schedule_type": p.get("schedule_type", "weekly"),
+                    "special_diet_note": p.get("special_diet_note", ""),
+                    "special_instructions": p.get("special_instructions", ""),
+                    "attender_count": p.get("attender_count", 0),
+                    "started_at": sa.astimezone(IST).strftime("%d-%m-%Y %I:%M %p") if sa else "",
+                    "started_by": p.get("started_by", ""),
+                })
+        return Response({"success": True, "data": data})
+    except Exception as e:
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def sync_daily_diet_orders(request):
+    """Manually trigger auto-generation of daily diet orders for a given YYYY-MM-DD date (defaults to today)."""
+    try:
+        target_date = request.data.get("date")
+        res = sync_daily_diet_orders_for_date(target_date)
+        return Response({"success": True, **res})
+    except Exception as e:
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+@csrf_exempt
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def get_diet_preparation_summary(request):
+    """Kitchen Diet Preparation summary: aggregates item-wise counts for a date & optional session/ward."""
+    try:
+        from datetime import datetime, timedelta
+        from collections import defaultdict
+        target_date = request.GET.get("date") or timezone.now().astimezone(IST).strftime("%Y-%m-%d")
+        session_filter = str(request.GET.get("session") or "").strip()
+
+        start_ist = IST.localize(datetime.strptime(target_date, "%Y-%m-%d"))
+        end_ist = start_ist + timedelta(days=1)
+        start_utc = start_ist.astimezone(pytz.UTC)
+        end_utc = end_ist.astimezone(pytz.UTC)
+
+        with MongoClient(MONGO_URI) as client:
+            db = client["HMS"]
+            today_ymd = timezone.now().astimezone(IST).strftime("%Y-%m-%d")
+            if target_date == today_ymd:
+                sync_daily_diet_orders_for_date(target_date, db=db)
+
+            q = {
+                "order_date": {"$gte": start_utc, "$lt": end_utc},
+                "status": {"$ne": "Cancelled"},
+            }
+            if session_filter and session_filter != "ALL":
+                q["meal_time"] = session_filter
+
+            orders = list(db["hospital_patientdietorder"].find(q))
+
+            item_totals = defaultdict(lambda: {"item": "", "qty": "", "label": "", "patient_count": 0, "sessions": set(), "diet_types": set()})
+            diet_type_counts = defaultdict(int)
+
+            for o in orders:
+                dt = o.get("diet_type", "Unknown")
+                sess = o.get("meal_time", "")
+                diet_type_counts[dt] += 1
+
+                menu_items = o.get("menu_items")
+                if not menu_items:
+                    raw_str = str(o.get("food_items") or "")
+                    menu_items = [{"item": p.strip(), "qty": "", "label": p.strip()} for p in raw_str.split(",") if p.strip()]
+
+                for mi in menu_items:
+                    if not isinstance(mi, dict):
+                        continue
+                    lbl = str(mi.get("label") or mi.get("item") or "").strip()
+                    if not lbl:
+                        continue
+                    key = f"{sess}||{lbl.upper()}"
+                    entry = item_totals[key]
+                    entry["item"] = mi.get("item") or lbl
+                    entry["qty"] = mi.get("qty") or ""
+                    entry["label"] = lbl
+                    entry["session"] = sess
+                    entry["patient_count"] += 1
+                    entry["diet_types"].add(dt)
+
+            summary_rows = []
+            for entry in item_totals.values():
+                summary_rows.append({
+                    "session": entry.get("session", ""),
+                    "item": entry["item"],
+                    "qty": entry["qty"],
+                    "label": entry["label"],
+                    "patient_count": entry["patient_count"],
+                    "diet_types": sorted(entry["diet_types"]),
+                })
+            summary_rows.sort(key=lambda r: (r["session"], -r["patient_count"], r["label"]))
+
+        return Response({
+            "success": True,
+            "date": target_date,
+            "weekday": start_ist.strftime("%A"),
+            "total_orders": len(orders),
+            "diet_type_counts": dict(diet_type_counts),
+            "items": summary_rows,
+        })
+    except Exception as e:
+        import traceback
+        return Response({"success": False, "error": str(e), "trace": traceback.format_exc()}, status=500)
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def bulk_update_diet_status(request):
+    """Bulk update Canteen Issue / Delivery status for multiple diet_ids."""
+    try:
+        diet_ids = request.data.get("diet_ids") or []
+        new_status = str(request.data.get("status") or "").strip()
+        modified_by = request.data.get("auth-user-id", "SYSTEM")
+
+        valid_statuses = ["Ordered", "Received", "Delivered", "Cancelled"]
+        if new_status not in valid_statuses:
+            return Response({"success": False, "error": f"Invalid status. Choose from {valid_statuses}"}, status=400)
+
+        oids = []
+        for did in diet_ids:
+            try:
+                oids.append(ObjectId(did))
+            except Exception:
+                pass
+        if not oids:
+            return Response({"success": False, "error": "No valid diet_ids provided."}, status=400)
+
+        with MongoClient(MONGO_URI) as client:
+            db = client["HMS"]
+            res = db["hospital_patientdietorder"].update_many(
+                {"_id": {"$in": oids}},
+                {"$set": {
+                    "status": new_status,
+                    "lastmodified_by": modified_by,
+                    "lastmodified_date": timezone.now(),
+                }},
+            )
+        return Response({"success": True, "modified_count": res.modified_count, "status": new_status})
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)
