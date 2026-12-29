@@ -755,6 +755,35 @@ def close_patient_diet_plan(ip_number=None, uhid=None, user_id="SYSTEM", reason=
         return res.modified_count
 
 
+def _session_schedule_hm(sess_name):
+    """Map meal session name or liquid time slot (e.g. '2.00pm') to (hour_24, minute) in IST."""
+    import re
+    s = str(sess_name or "").strip().lower()
+    fixed_map = {
+        "morning": (6, 0),
+        "breakfast": (7, 0),
+        "mid morning": (10, 0),
+        "mid-morning": (10, 0),
+        "lunch": (12, 0),
+        "evening": (16, 0),
+        "snacks": (16, 0),
+        "dinner": (19, 0),
+    }
+    if s in fixed_map:
+        return fixed_map[s]
+    m = re.match(r'^(\d{1,2})(?:[.:](\d{2}))?\s*(am|pm)$', s)
+    if m:
+        hr = int(m.group(1))
+        mn = int(m.group(2) or 0)
+        ampm = m.group(3)
+        if ampm == "pm" and hr < 12:
+            hr += 12
+        elif ampm == "am" and hr == 12:
+            hr = 0
+        return (hr, mn)
+    return (8, 0)
+
+
 def sync_daily_diet_orders_for_date(target_date_str=None, db=None):
     """Idempotently generate session orders for target_date_str for all active standing diet plans."""
     from datetime import datetime, timedelta
@@ -765,10 +794,10 @@ def sync_daily_diet_orders_for_date(target_date_str=None, db=None):
         target_dt_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
         target_date_str = target_dt_ist.strftime("%Y-%m-%d")
 
+    is_today = (target_date_str == now_ist.strftime("%Y-%m-%d"))
     weekday_name = target_dt_ist.strftime("%A")  # Sunday..Saturday
     day_start_utc = target_dt_ist.astimezone(pytz.UTC)
     day_end_utc = (target_dt_ist + timedelta(days=1)).astimezone(pytz.UTC)
-    order_ts_utc = target_dt_ist.replace(hour=8, minute=0, second=0, microsecond=0).astimezone(pytz.UTC)
 
     own_client = None
     if db is None:
@@ -853,6 +882,12 @@ def sync_daily_diet_orders_for_date(target_date_str=None, db=None):
             for sess_name, food_str, menu_items in sessions:
                 if sess_name in existing_sessions:
                     continue
+                sched_hr, sched_min = _session_schedule_hm(sess_name)
+                if is_today and (now_ist.hour, now_ist.minute) < (sched_hr, sched_min):
+                    continue
+                sess_order_ts_utc = target_dt_ist.replace(
+                    hour=sched_hr, minute=sched_min, second=0, microsecond=0
+                ).astimezone(pytz.UTC)
                 orders_col.insert_one({
                     "uhid": plan.get("uhid", ""),
                     "inpatient_number": ip_no,
@@ -875,7 +910,7 @@ def sync_daily_diet_orders_for_date(target_date_str=None, db=None):
                     "is_auto_generated": True,
                     "plan_id": str(plan["_id"]),
                     "ordered_by": plan.get("started_by", "SYSTEM"),
-                    "order_date": order_ts_utc,
+                    "order_date": sess_order_ts_utc,
                     "branch_code": plan.get("branch_code", "SHB001"),
                     "hospital_code": plan.get("hospital_code", "SH001"),
                     "created_by": "SYSTEM_DIET_AUTO",
@@ -1235,5 +1270,71 @@ def bulk_update_diet_status(request):
                 }},
             )
         return Response({"success": True, "modified_count": res.modified_count, "status": new_status})
+    except Exception as e:
+        return Response({"success": False, "error": str(e)}, status=500)
+
+
+@csrf_exempt
+@api_view(["POST"])
+@permission_classes([HasRoleAndDataPermission])
+def cancel_patient_diet_plan(request):
+    """Stop/cancel a patient's active standing diet plan and cancel today's pending auto-generated orders."""
+    try:
+        from datetime import timedelta
+        data = request.data
+        ip_number = str(data.get("inpatient_number") or data.get("ipNumber") or "").strip()
+        uhid = str(data.get("uhid") or "").strip()
+        cancel_reason = str(data.get("cancel_reason") or "Stopped by Nursing Station").strip()
+        modified_by = str(data.get("cancelled_by") or data.get("auth-user-id") or "SYSTEM").strip()
+
+        if not ip_number and not uhid:
+            return Response({"success": False, "error": "inpatient_number or uhid is required."}, status=400)
+
+        now_utc = timezone.now()
+        now_ist = now_utc.astimezone(IST)
+        today_start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_start_utc = today_start_ist.astimezone(pytz.UTC)
+        day_end_utc = (today_start_ist + timedelta(days=1)).astimezone(pytz.UTC)
+
+        plan_query = {"is_active": True}
+        order_query = {
+            "is_auto_generated": True,
+            "status": "Ordered",
+            "order_date": {"$gte": day_start_utc, "$lt": day_end_utc},
+        }
+        if ip_number:
+            plan_query["inpatient_number"] = ip_number
+            order_query["inpatient_number"] = ip_number
+        else:
+            plan_query["uhid"] = uhid
+            order_query["uhid"] = uhid
+
+        with MongoClient(MONGO_URI) as client:
+            db = client["HMS"]
+            closed_res = db["hospital_patient_diet_plan"].update_many(
+                plan_query,
+                {"$set": {
+                    "is_active": False,
+                    "ended_at": now_utc,
+                    "end_reason": cancel_reason,
+                    "lastmodified_by": modified_by,
+                    "lastmodified_date": now_utc,
+                }},
+            )
+            cancel_res = db["hospital_patientdietorder"].update_many(
+                order_query,
+                {"$set": {
+                    "status": "Cancelled",
+                    "cancel_reason": cancel_reason,
+                    "lastmodified_by": modified_by,
+                    "lastmodified_date": now_utc,
+                }},
+            )
+
+        return Response({
+            "success": True,
+            "closed_plans": closed_res.modified_count,
+            "cancelled_orders": cancel_res.modified_count,
+        })
     except Exception as e:
         return Response({"success": False, "error": str(e)}, status=500)

@@ -784,6 +784,7 @@ urlpatterns = [
     path("update_diet_order_extras/", DietOrder.update_diet_order_extras, name="update_diet_order_extras"),
     path("assign_patient_diet_plan/", DietOrder.assign_patient_diet_plan, name="assign_patient_diet_plan"),
     path("change_patient_diet_plan/", DietOrder.assign_patient_diet_plan, name="change_patient_diet_plan"),
+    path("cancel_patient_diet_plan/", DietOrder.cancel_patient_diet_plan, name="cancel_patient_diet_plan"),
     path("get_patient_diet_plan/", DietOrder.get_patient_diet_plan, name="get_patient_diet_plan"),
     path("get_active_diet_plans/", DietOrder.get_active_diet_plans, name="get_active_diet_plans"),
     path("sync_daily_diet_orders/", DietOrder.sync_daily_diet_orders, name="sync_daily_diet_orders"),
