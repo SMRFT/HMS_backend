@@ -7619,6 +7619,16 @@ import os
 @api_view(["GET"])
 @permission_classes([HasRoleAndDataPermission])
 def pharmacy_view_bills(request):
+    return _pharmacy_view_bills_impl(request, shanmuga360_only=False)
+
+
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def shanmuga360_view_bills(request):
+    return _pharmacy_view_bills_impl(request, shanmuga360_only=True)
+
+
+def _pharmacy_view_bills_impl(request, shanmuga360_only=False):
 
     # =========================================================
     # ✅ Get values from REQUEST
@@ -7631,7 +7641,13 @@ def pharmacy_view_bills(request):
     # =========================================================
     # ✅ Guard
     # =========================================================
-    if not hospital_code or not branch_code or not request_outlet or not employee_id:
+    if shanmuga360_only:
+        if not employee_id:
+            return Response({
+                "success": False,
+                "message": "Missing required employee header"
+            }, status=400)
+    elif not hospital_code or not branch_code or not request_outlet or not employee_id:
         return Response({
             "success": False,
             "message": "Missing required headers (hospital, branch, outlet, or employee)"
@@ -7691,7 +7707,9 @@ def pharmacy_view_bills(request):
     # =========================================================
     # ✅ Outlet Validation
     # =========================================================
-    if isinstance(request_outlet, (list, tuple)):
+    if shanmuga360_only:
+        matched_outlet = None
+    elif isinstance(request_outlet, (list, tuple)):
         valid_outlets = [o for o in request_outlet if o in emp_outlets]
         if not valid_outlets:
             return Response({
@@ -7710,11 +7728,9 @@ def pharmacy_view_bills(request):
     # =========================================================
     # ✅ Get All Bill Types (Bulk 1 query)
     # =========================================================
+    bt_query = {} if shanmuga360_only else {"hospital_code": hospital_code, "branch_code": branch_code}
     billtype_cursor = billtype_collection.find(
-        {
-            "hospital_code": hospital_code,
-            "branch_code":   branch_code
-        },
+        bt_query,
         {
             "bill_type": 1,
             "bill_name": 1,
@@ -7770,8 +7786,6 @@ def pharmacy_view_bills(request):
     # ✅ Direct High-Speed MongoDB Bill Query
     # =========================================================
     and_conditions = [
-        {"hospital_code": hospital_code},
-        {"branch_code":   branch_code},
         {
             "$or": [
                 {"billing_status": {"$in": ["Billed", "billed", "Paid", "paid", "Completed", "completed", "Cancelled", "cancelled", "deleted", "partially billed", "Partially Billed"]}},
@@ -7785,10 +7799,15 @@ def pharmacy_view_bills(request):
         {"bill_no": {"$nin": [None, "", "—"]}}
     ]
 
-    if isinstance(matched_outlet, (list, tuple)):
-        and_conditions.append({"outlet_code": {"$in": list(matched_outlet)}})
-    elif matched_outlet:
-        and_conditions.append({"outlet_code": matched_outlet})
+    if shanmuga360_only:
+        and_conditions.append({"is_shanmuga360": True})
+    else:
+        and_conditions.append({"hospital_code": hospital_code})
+        and_conditions.append({"branch_code": branch_code})
+        if isinstance(matched_outlet, (list, tuple)):
+            and_conditions.append({"outlet_code": {"$in": list(matched_outlet)}})
+        elif matched_outlet:
+            and_conditions.append({"outlet_code": matched_outlet})
 
     if bill_type_param and bill_type_param != "ALL":
         try:

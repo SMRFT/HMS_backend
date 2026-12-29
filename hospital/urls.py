@@ -242,6 +242,7 @@ urlpatterns = [
     path('dispatch_pending_items/', pharmacy.dispatch_pending_items, name='dispatch_pending_items'),
     path('get_last_billed_uhid/', pharmacy.get_last_billed_uhid, name='get_last_billed_uhid'),
     path('pharmacy_view_bills/', pharmacy.pharmacy_view_bills, name='pharmacy_view_bills'),
+    path('shanmuga360_view_bills/', pharmacy.shanmuga360_view_bills, name='shanmuga360_view_bills'),
     
     path('collect_oppharmacy_payment/', pharmacy.collect_oppharmacy_payment, name='collect_oppharmacy_payment'),
     path('pharmacy_deletebill/', pharmacy.pharmacy_deletebill, name='pharmacy_deletebill'),
