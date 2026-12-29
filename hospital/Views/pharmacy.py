@@ -9153,13 +9153,25 @@ def PharmacyBillanalysis(request):
                 ]
             })
 
+        if search_value:
+            and_conds.append({
+                "$or": [
+                    {"bill_no": {"$regex": re.escape(search_value), "$options": "i"}},
+                    {"uhid": {"$regex": re.escape(search_value), "$options": "i"}},
+                    {"inpatient_number": {"$regex": re.escape(search_value), "$options": "i"}},
+                    {"patientname": {"$regex": re.escape(search_value), "$options": "i"}},
+                ]
+            })
+
         query = {"$and": and_conds}
 
         # Fetch Bills (sorted by bill_date desc, created_date desc — matching pharmacy_view_bills)
         raw_bills = list(pb_col.find(query).sort([("bill_date", -1), ("created_date", -1)]).limit(2500))
+        used_search_fallback = False
 
         # Fallback: if 0 bills found with date filter, but search_value is present, search across all dates
         if len(raw_bills) == 0 and search_value:
+            used_search_fallback = True
             search_query = {
                 "$and": [
                     {"hospital_code": hospital_code},
@@ -9266,17 +9278,18 @@ def PharmacyBillanalysis(request):
         # 3. Batch fetch Sales Returns
         sales_returns_map = {}
         if bill_nos:
-            for sr in sr_col.find({"bill_no": {"$in": bill_nos}}):
-                b_no = sr.get("bill_no")
-                if b_no:
-                    if b_no not in sales_returns_map:
-                        sales_returns_map[b_no] = []
+            clean_bill_nos = [str(bn).strip() for bn in bill_nos if bn]
+            for sr in sr_col.find({"bill_no": {"$in": clean_bill_nos}}):
+                b_no_sr = str(sr.get("bill_no") or "").strip()
+                if b_no_sr:
+                    if b_no_sr not in sales_returns_map:
+                        sales_returns_map[b_no_sr] = []
                     ret_amt = 0.0
                     try:
                         ret_amt = float(sr.get("return_amount") or 0)
                     except Exception:
                         pass
-                    sales_returns_map[b_no].append({
+                    sales_returns_map[b_no_sr].append({
                         "return_bill_no": sr.get("return_bill_no", "—"),
                         "return_date": _format_ist_datetime(sr.get("return_bill_date") or sr.get("created_date")),
                         "return_amount": ret_amt,
@@ -9442,21 +9455,42 @@ def PharmacyBillanalysis(request):
             is_ip_cleared = adm.get("is_discharged", False)
 
             # Sales return details
-            sr_list = sales_returns_map.get(b_no, [])
+            sr_list = list(sales_returns_map.get(str(b_no).strip(), []))
             sales_ret_amt = sum(s["return_amount"] for s in sr_list)
             # Check medicine_particulars edit_history for sales_return if not in hospital_salesreturn
             med_list = b.get("medicine_particulars") or []
-            if sales_ret_amt == 0:
+            if len(sr_list) == 0:
+                eh_grouped = {}
                 for m in med_list:
                     if isinstance(m, dict):
                         for eh in m.get("edit_history") or []:
                             if isinstance(eh, dict) and eh.get("action") == "sales_return":
                                 try:
-                                    r_qty = float(eh.get("return_qty") or 0)
-                                    u_price = float(m.get("price") or 0)
-                                    sales_ret_amt += (r_qty * u_price)
+                                    r_qty = float(eh.get("return_qty") or eh.get("return_quantity") or 0)
+                                    u_price = float(m.get("mrp") or m.get("price") or 0)
+                                    line_ret = round(r_qty * u_price, 2)
+                                    sales_ret_amt += line_ret
+                                    r_bill = str(eh.get("return_bill_no") or "—").strip()
+                                    if r_bill not in eh_grouped:
+                                        eh_grouped[r_bill] = {
+                                            "return_bill_no": r_bill,
+                                            "return_date": _format_ist_datetime(eh.get("return_date")),
+                                            "return_amount": 0.0,
+                                            "payment_type": b.get("payment_mode") or "Cash",
+                                            "status": "Returned",
+                                            "items": [],
+                                        }
+                                    eh_grouped[r_bill]["return_amount"] = round(eh_grouped[r_bill]["return_amount"] + line_ret, 2)
+                                    eh_grouped[r_bill]["items"].append({
+                                        "item_id": m.get("item_id"),
+                                        "batch_number": m.get("batch_number"),
+                                        "return_qty": r_qty,
+                                        "return_amount": line_ret,
+                                    })
                                 except Exception:
                                     pass
+                if eh_grouped:
+                    sr_list = list(eh_grouped.values())
 
             has_sales_return = len(sr_list) > 0 or sales_ret_amt > 0
 
@@ -9589,7 +9623,7 @@ def PharmacyBillanalysis(request):
 
             # Always use bill_date (converted from UTC to IST); fall back to created_date only if bill_date is missing
             b_date = _extract_best_bill_dt(b)
-            if from_date_str.lower() != "all" or to_date_str.lower() != "all":
+            if not used_search_fallback and (from_date_str.lower() != "all" or to_date_str.lower() != "all"):
                 b_ist_date = _get_ist_date_str(b_date)
                 if b_ist_date:
                     if from_date_str.lower() != "all" and b_ist_date < from_date_str:
@@ -9666,7 +9700,7 @@ def PharmacyBillanalysis(request):
                     },
                     "admission": adm,
                     "medicines": serialized_meds,
-                    "sales_returns": sales_returns_map.get(b_no, []),
+                    "sales_returns": sr_list,
                     "ward_returns": ward_returns_map.get(b_no, []),
                     "pending_returns": pending_ret,
                     "cash_collections": cash_list,
