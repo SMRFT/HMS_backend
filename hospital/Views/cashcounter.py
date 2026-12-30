@@ -9,7 +9,7 @@ from django.utils import timezone
 
 import traceback
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from bson.decimal128 import Decimal128
 
@@ -630,7 +630,7 @@ def cash_counter_shiftdetails(request):
 
             "created_by": str(employee_id),
             "created_date": timezone.now(),
-            "date": timezone.now().date(),
+            "date": datetime.now(dt_timezone(timedelta(hours=5, minutes=30))).date(),
 
             "hospital_code": str(hospital_code),
             "branch_code": str(branch_code),
@@ -2144,7 +2144,7 @@ def get_receipt_payments(request):
         if not employee_id:
             return Response({"status": "error", "message": "User not authenticated"}, status=401)
 
-        from datetime import datetime, time, timedelta
+        from datetime import datetime, timedelta, timezone as dt_timezone, time, timedelta
 
         # ✅ Check for optional date filters (from_date / to_date) and voucher_type
         from_date_str = data.get("from_date")
@@ -2344,7 +2344,7 @@ from pymongo import MongoClient
 from bson.decimal128 import Decimal128
 from bson import ObjectId
 import os
-from datetime import datetime, date, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone, date, timedelta
 from django.utils import timezone
 
 # =========================================================
@@ -3390,7 +3390,7 @@ from rest_framework import status
 from pymongo import MongoClient
 from ..serializers import CashCounterCollectionSerializer
 from bson.decimal128 import Decimal128
-from datetime import datetime
+from datetime import datetime, timedelta, timezone as dt_timezone
 import os
 
 client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
@@ -4528,7 +4528,7 @@ from pymongo import MongoClient
 from bson.decimal128 import Decimal128
 from bson import ObjectId
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone as dt_timezone
 import os
 
 # ---------------------------------------------------
@@ -4559,7 +4559,7 @@ from rest_framework import status
 
 from pymongo import MongoClient
 from bson.decimal128 import Decimal128
-from datetime import datetime
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from ..serializers import CashCounterCollectionSerializer
 
@@ -5923,7 +5923,7 @@ def ipadvance_bills(request):
 
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
-from datetime import datetime, date, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone, date, timedelta
 from rest_framework import status
 from pymongo import MongoClient
 import os
