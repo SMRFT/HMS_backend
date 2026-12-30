@@ -160,6 +160,77 @@ def _bulk_get_patient_info(ip_numbers: set) -> dict:
     except Exception as e:
         print(f"[ERROR] _bulk_get_patient_info: {e}\n{traceback.format_exc()}")
         return {}
+
+
+def _bulk_get_patient_info_by_uhid(uhids: set) -> dict:
+    """Resolve patient demographics for OP schedules stored with UHID and no IP number."""
+    if not uhids:
+        return {}
+    try:
+        global_client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
+        hms_conn = global_client[os.getenv("HMS_DB_NAME", "HMS")]
+        pt_col = hms_conn["hospital_patient"]
+        ins_col = hms_conn["hospital_insuranceprovider"]
+
+        clean_uhids = [str(u).strip() for u in uhids if u]
+        if not clean_uhids:
+            global_client.close()
+            return {}
+
+        patients = list(pt_col.find(
+            {"uhid": {"$in": clean_uhids}},
+            {
+                "uhid": 1, "salutation": 1, "firstName": 1, "lastName": 1,
+                "gender": 1, "age": 1, "age_type": 1,
+                "customer_type": 1, "company_code": 1,
+            }
+        ))
+
+        company_codes = {
+            str(p.get("company_code") or "").strip()
+            for p in patients
+            if p.get("company_code")
+        }
+        code_to_name = {}
+        if company_codes:
+            for ins in ins_col.find(
+                {"company_code": {"$in": list(company_codes)}},
+                {"company_code": 1, "company_name": 1}
+            ):
+                if ins.get("company_code"):
+                    code_to_name[ins["company_code"]] = ins.get("company_name")
+
+        global_client.close()
+
+        result = {}
+        for pt in patients:
+            u = pt.get("uhid")
+            if not u:
+                continue
+            salutation = (pt.get("salutation") or "").strip()
+            first = (pt.get("firstName") or "").strip()
+            last = (pt.get("lastName") or "").strip()
+            full_name = " ".join(filter(None, [salutation, first, last])) or None
+            cc = (pt.get("company_code") or "").strip()
+            result[u] = {
+                "uhid":          u,
+                "patient_name":  full_name,
+                "age":           pt.get("age"),
+                "age_type":      pt.get("age_type"),
+                "is_admitted":   False,
+                "is_discharged": False,
+                "gender":        pt.get("gender"),
+                "customer_type": (pt.get("customer_type") or "").strip() or None,
+                "company_code":  cc or None,
+                "company_name":  code_to_name.get(cc) if cc else None,
+                "is_high_risk":  False,
+                "high_risk_reason": "",
+                "high_risk_date": None,
+            }
+        return result
+    except Exception as e:
+        print(f"[ERROR] _bulk_get_patient_info_by_uhid: {e}\n{traceback.format_exc()}")
+        return {}
     
 
 def _bulk_get_employee_names(emp_ids: set) -> dict:
@@ -226,6 +297,206 @@ def _bulk_get_anes_names(anes_ids: set) -> dict:
         return {}
 
 
+def _bulk_get_request_statuses(ip_numbers: set) -> dict:
+    """
+    Batch-fetch initiated Medicine, Lab, and Implant request summaries keyed by ip_number.
+    Returns {
+        ip_number: {
+            "medicine": {"count": int, "status": str} | None,
+            "lab": {"count": int, "status": str} | None,
+            "implant": {"count": int, "status": str} | None,
+        }
+    }
+    """
+    clean_ips = [str(ip).strip() for ip in (ip_numbers or set()) if str(ip or "").strip()]
+    if not clean_ips:
+        return {}
+
+    result = {}
+    try:
+        # 1. Medicine Requests (OT REQUEST / CATH REQUEST)
+        wr_docs = list(hms_db["hospital_wardrequest"].find(
+            {
+                "inpatient_number": {"$in": clean_ips},
+                "is_ward_request": True,
+                "is_active": {"$ne": False},
+                "ward_request_status": {"$ne": "Cancelled"},
+                "dispatch_status": {"$ne": "deleted"},
+                "billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]},
+            },
+            {
+                "inpatient_number": 1, "request_no": 1,
+                "ward_request_status": 1, "dispatch_status": 1,
+                "is_dispatched": 1, "_id": 0,
+            },
+        ))
+        req_nos = [str(d.get("request_no") or "").strip() for d in wr_docs if d.get("request_no")]
+        billed_req_nos = set()
+        if req_nos:
+            for pb in hms_db["hospital_pharmacybilling"].find(
+                {
+                    "request_no": {"$in": req_nos},
+                    "is_cancelled": {"$ne": True},
+                    "is_deleted": {"$ne": True},
+                },
+                {"request_no": 1, "billing_status": 1, "bill_no": 1, "_id": 0},
+            ):
+                r_no = str(pb.get("request_no") or "").strip()
+                pb_st = str(pb.get("billing_status") or "").strip().lower()
+                if r_no and (pb_st in ("billed", "completed", "paid", "partially billed", "partial") or pb.get("bill_no")):
+                    billed_req_nos.add(r_no)
+
+        med_by_ip = {}
+        for d in wr_docs:
+            ip_k = str(d.get("inpatient_number") or "").strip()
+            if not ip_k:
+                continue
+            r_no = str(d.get("request_no") or "").strip()
+            w_st = str(d.get("ward_request_status") or "Pending").strip()
+            d_st = str(d.get("dispatch_status") or "").strip().lower()
+            if d.get("is_dispatched") or d_st in ("dispatched", "completed"):
+                eff_st = "Dispatched"
+            elif d_st == "partial":
+                eff_st = "Partially Dispatched"
+            elif w_st.lower() in ("billed", "completed"):
+                eff_st = w_st
+            elif r_no and r_no in billed_req_nos:
+                eff_st = "Partially Billed"
+            else:
+                eff_st = w_st or "Pending"
+            med_by_ip.setdefault(ip_k, []).append(eff_st)
+
+        for ip_k, sts in med_by_ip.items():
+            sts_lower = [s.lower() for s in sts]
+            if all(s in ("dispatched", "billed", "completed") for s in sts_lower):
+                summary = "Dispatched" if "dispatched" in sts_lower else "Billed"
+            elif any(s in ("partially dispatched", "partially billed", "partial", "dispatched", "billed", "completed") for s in sts_lower):
+                summary = "Partial" if any(s == "pending" for s in sts_lower) else sts[0]
+            else:
+                summary = "Pending"
+            result.setdefault(ip_k, {})["medicine"] = {"count": len(sts), "status": summary}
+
+        # 2. Lab Requests (hospital_investbilling LAB* + unconverted hospital_estimatebilling LAB)
+        RESOLVED_LAB = {
+            "cancelled", "completed", "result entered",
+            "outsourced", "printed", "dispatched", "rejected",
+        }
+        inv_docs = list(hms_db["hospital_investbilling"].find(
+            {
+                "ipNumber": {"$in": clean_ips},
+                "is_active": {"$ne": False},
+                "is_delete_requested": {"$ne": True},
+                "billTypeNo": {"$regex": "^LAB", "$options": "i"},
+            },
+            {"ipNumber": 1, "fromEstBillNo": 1, "EstBillNo": 1, "status": 1, "item": 1, "_id": 0},
+        ))
+        converted_est = {
+            str(d.get("fromEstBillNo") or d.get("EstBillNo") or "").strip()
+            for d in inv_docs
+            if d.get("fromEstBillNo") or d.get("EstBillNo")
+        }
+        est_docs = list(hms_db["hospital_estimatebilling"].find(
+            {
+                "ipNumber": {"$in": clean_ips},
+                "is_active": True,
+                "is_ward_request": True,
+                "ward_request_type": "LAB",
+                "converted_to_invest_bill": {"$in": [None, ""]},
+            },
+            {"ipNumber": 1, "EstBillNo": 1, "status": 1, "item": 1, "_id": 0},
+        ))
+
+        lab_by_ip = {}
+        for d in inv_docs + est_docs:
+            est_no = str(d.get("EstBillNo") or "").strip()
+            if "fromEstBillNo" not in d and est_no and est_no in converted_est:
+                continue
+            ip_k = str(d.get("ipNumber") or "").strip()
+            if not ip_k:
+                continue
+            doc_st = str(d.get("status") or "Result Pending").strip()
+            if doc_st.lower() == "cancelled":
+                continue
+            raw_items = d.get("item") or []
+            if isinstance(raw_items, str):
+                try:
+                    raw_items = json.loads(raw_items)
+                except Exception:
+                    raw_items = []
+            active_items = [
+                it for it in (raw_items if isinstance(raw_items, list) else [])
+                if isinstance(it, dict) and not it.get("cancelled") and str(it.get("status") or "").strip().lower() != "cancelled"
+            ]
+            if isinstance(raw_items, list) and raw_items and not active_items:
+                continue
+            if active_items:
+                it_sts = [str(it.get("status") or doc_st or "Result Pending").strip().lower() for it in active_items]
+                if all(st in RESOLVED_LAB for st in it_sts):
+                    eff_st = "Completed"
+                elif any(st in RESOLVED_LAB for st in it_sts):
+                    eff_st = "Partial"
+                else:
+                    eff_st = "Result Pending"
+            else:
+                eff_st = "Completed" if doc_st.lower() in RESOLVED_LAB else (doc_st or "Result Pending")
+            lab_by_ip.setdefault(ip_k, []).append(eff_st)
+
+        for ip_k, sts in lab_by_ip.items():
+            sts_l = [s.lower() for s in sts]
+            if all(s == "completed" for s in sts_l):
+                summary = "Completed"
+            elif any(s in ("completed", "partial") for s in sts_l):
+                summary = "Partial"
+            else:
+                summary = "Result Pending"
+            result.setdefault(ip_k, {})["lab"] = {"count": len(sts), "status": summary}
+
+        # 3. Implant Requests
+        imp_docs = list(hms_db["hospital_implant_request"].find(
+            {"inpatient_number": {"$in": clean_ips}, "is_active": True},
+            {"inpatient_number": 1, "status": 1, "items": 1, "_id": 0},
+        ))
+        invoiced_map = _get_invoiced_item_ids_by_ip(set(clean_ips))
+        imp_by_ip = {}
+        for d in imp_docs:
+            ip_k = str(d.get("inpatient_number") or "").strip()
+            raw_st = str(d.get("status") or "Pending").strip()
+            if not ip_k or raw_st.lower() == "cancelled":
+                continue
+            raw_items = d.get("items") or []
+            if isinstance(raw_items, str):
+                try:
+                    raw_items = json.loads(raw_items)
+                except Exception:
+                    raw_items = []
+            req_iids = set()
+            for it in (raw_items if isinstance(raw_items, list) else []):
+                if isinstance(it, dict) and it.get("item_id") not in (None, ""):
+                    try:
+                        req_iids.add(int(it.get("item_id")))
+                    except (ValueError, TypeError):
+                        pass
+            disp_st = _resolve_display_status(raw_st, ip_k, req_iids, invoiced_map)
+            imp_by_ip.setdefault(ip_k, []).append(disp_st)
+
+        for ip_k, sts in imp_by_ip.items():
+            sts_l = [s.lower() for s in sts]
+            if all(s in ("completed", "billed") for s in sts_l):
+                summary = "Completed"
+            elif all(s in ("invoice generated", "completed", "billed") for s in sts_l):
+                summary = "Invoice Generated"
+            elif any(s != "pending" for s in sts_l):
+                summary = "Partial"
+            else:
+                summary = "Pending"
+            result.setdefault(ip_k, {})["implant"] = {"count": len(sts), "status": summary}
+
+        return result
+    except Exception as e:
+        print(f"[ERROR] _bulk_get_request_statuses failed: {e}")
+        return {}
+
+
 # ─── BULK ENRICH ─────────────────────────────────────────────────────────────
 def _enrich_bulk(records: list) -> list:
     if not records:
@@ -262,7 +533,14 @@ def _enrich_bulk(records: list) -> list:
 
 
     # ── Batch fetch ───────────────────────────────────────────────────────────
+    uhid_only = {
+        str(r.get("uhid")).strip()
+        for r in records
+        if r.get("uhid") and not str(r.get("ip_number") or "").strip()
+    }
     patient_map = _bulk_get_patient_info(ip_numbers)
+    uhid_patient_map = _bulk_get_patient_info_by_uhid(uhid_only)
+    req_status_map = _bulk_get_request_statuses(ip_numbers)
     ot_map      = _bulk_get_ot_names(ot_ids)
     anes_map    = _bulk_get_anes_names(anes_ids)
     emp_map     = _bulk_get_employee_names(emp_ids)
@@ -279,9 +557,13 @@ def _enrich_bulk(records: list) -> list:
 
     enriched = []
     for r in records:
-        pt = patient_map.get(r.get("ip_number"), {})
+        ip_val = str(r.get("ip_number") or "").strip()
+        uhid_val = str(r.get("uhid") or "").strip()
+        pt = patient_map.get(ip_val, {}) if ip_val else uhid_patient_map.get(uhid_val, {})
+        resolved_ipop = r.get("ipop_type") or ("IP" if ip_val else "OP")
         r.update({
-            "uhid":          pt.get("uhid"),
+            "uhid":          pt.get("uhid") or uhid_val or "",
+            "ipop_type":     resolved_ipop,
             "patient_name":  pt.get("patient_name"),
             "age":           pt.get("age"),
             "age_type":      pt.get("age_type"),
@@ -307,7 +589,15 @@ def _enrich_bulk(records: list) -> list:
             "additional_doctors_names": resolve_staff_map(
                 r.get("additional_doctors", "{}")
             ),
+            "request_status": req_status_map.get(ip_val, {}),
         })
+
+        if not r.get("surgery_category"):
+            bt_u = str(r.get("billTypeNo") or "").strip().upper()
+            if bt_u == "CAT01" or "CATH" in bt_u:
+                r["surgery_category"] = "Cath Lab"
+            elif bt_u == "SUR01" or "SUR" in bt_u:
+                r["surgery_category"] = "Surgery"
 
         raw_assigned = r.get("assigned_staff") or []
         try:
@@ -345,7 +635,11 @@ def create_surgery_schedule(request):
         branch_code   = request.data.get("auth-branch-code",   "system")
         hospital_code = request.data.get("auth-hospital-code", "system")
 
-        serializer = SurgeryScheduleWriteSerializer(data=request.data)
+        payload = dict(request.data)
+        if not payload.get("uhid") and payload.get("uhid_no"):
+            payload["uhid"] = payload.get("uhid_no")
+
+        serializer = SurgeryScheduleWriteSerializer(data=payload)
         if not serializer.is_valid():
             first_error = next(iter(serializer.errors.values()))[0]
             return Response(
@@ -499,7 +793,11 @@ def update_surgery_schedule(request):
         if not schedule.is_active:
             return Response({"success": False, "message": "Record not found"}, status=404)
 
-        serializer = SurgeryScheduleWriteSerializer(schedule, data=request.data, partial=True)
+        payload = dict(request.data)
+        if not payload.get("uhid") and payload.get("uhid_no"):
+            payload["uhid"] = payload.get("uhid_no")
+
+        serializer = SurgeryScheduleWriteSerializer(schedule, data=payload, partial=True)
         if not serializer.is_valid():
             first_error = next(iter(serializer.errors.values()))[0]
             return Response(
@@ -644,11 +942,20 @@ def update_schedule_status(request):
         if new_status == "Confirmed":
             eff_staff = staff_val if "assigned_staff" in request.data else (schedule.assigned_staff or [])
             titles = {s.get("title") for s in eff_staff if isinstance(s, dict)}
+            is_cath_cat = (
+                str(getattr(schedule, "billTypeNo", "") or "").strip().upper() == "CAT01"
+                or "CATH" in str(getattr(schedule, "surgery_category", "") or "").strip().upper()
+            )
+            is_minor_surgery_only = (
+                not is_cath_cat
+                and str(getattr(schedule, "surgery_type", "") or "").strip().lower() == "minor"
+            )
             missing = []
-            if "Scrub Nurse" not in titles:
-                missing.append("Scrub Nurse")
-            if "Anesthesia Technician" not in titles:
-                missing.append("Anesthesia Technician")
+            if not is_minor_surgery_only:
+                if "Scrub Nurse" not in titles:
+                    missing.append("Scrub Nurse")
+                if "Anesthesia Technician" not in titles:
+                    missing.append("Anesthesia Technician")
             if "Floor Nurse" not in titles:
                 missing.append("Floor Nurse")
 
@@ -1497,7 +1804,12 @@ def save_ot_medicine_ward_request(request):
                     sched_doc.get("billTypeNo") or sched_doc.get("surgery_category") or ""
                 ).strip()
 
-        is_cath_lab = raw_surgery_type.upper() == "CAT01" or "CATH" in raw_surgery_type.upper()
+        raw_bm_input = str(data.get("billing_mode") or "").strip().upper()
+        is_cath_lab = (
+            raw_surgery_type.upper() == "CAT01"
+            or "CATH" in raw_surgery_type.upper()
+            or "CATH" in raw_bm_input
+        )
         req_no = generate_cath_request_no() if is_cath_lab else generate_ot_request_no()
         default_billing_mode = "CATH REQUEST" if is_cath_lab else "OT REQUEST"
 
@@ -1597,6 +1909,36 @@ def get_ot_medicine_ward_requests(request):
         to_date_str = request.query_params.get("to_date") or request.query_params.get("toDate")
         pending_only = (request.query_params.get("pending_only") == "true" or
                         request.query_params.get("pendingOnly") == "true")
+        billing_mode_param = (
+            request.query_params.get("billing_mode")
+            or request.query_params.get("billingMode")
+            or ""
+        ).strip().upper()
+        surgery_type_param = (
+            request.query_params.get("surgery_type")
+            or request.query_params.get("billTypeNo")
+            or ""
+        ).strip().upper()
+
+        allowed_modes = []
+        if billing_mode_param:
+            for part in billing_mode_param.split(","):
+                p_clean = part.strip().upper()
+                if p_clean in ("OT REQUEST", "CATH REQUEST") and p_clean not in allowed_modes:
+                    allowed_modes.append(p_clean)
+        elif surgery_type_param in ("CAT01", "CATH", "CATH LAB"):
+            allowed_modes = ["CATH REQUEST"]
+        elif surgery_type_param in ("SUR01", "SURGERY"):
+            allowed_modes = ["OT REQUEST"]
+
+        if not allowed_modes:
+            allowed_modes = ["OT REQUEST", "CATH REQUEST"]
+
+        mode_patterns = [
+            re.compile(r"^\s*" + re.escape(m).replace(r"\ ", r"\s+") + r"\s*$", re.IGNORECASE)
+            for m in allowed_modes
+        ]
+        bm_filter = {"billing_mode": {"$in": mode_patterns}}
 
         wr_query = {
             "is_ward_request": True,
@@ -1607,17 +1949,12 @@ def get_ot_medicine_ward_requests(request):
                         {"dispatch_status": "deleted"},
                     ]
                 },
-                {
-                    "$or": [
-                        {"billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]}},
-                        {"request_no": {"$regex": "^(OT|CATH)"}},
-                    ]
-                },
+                bm_filter,
             ],
         }
         pb_query = {
             "is_ward_request": True,
-            "billing_mode": {"$in": ["OT REQUEST", "CATH REQUEST"]},
+            "billing_mode": {"$in": mode_patterns},
             "is_cancelled": {"$ne": True},
             "is_deleted": {"$ne": True},
         }
@@ -2122,6 +2459,11 @@ def get_ot_medicine_ward_requests(request):
             ip_num = str(doc.get("inpatient_number") or "").strip()
             ip_pt = ip_patient_map.get(ip_num, {})
 
+            b_mode_val = doc.get("billing_mode", "")
+            is_cath_doc = "CATH" in str(b_mode_val or "").upper()
+            is_rec = bool(doc.get("is_received", False))
+            rec_by_id = str(doc.get("received_by") or (doc.get("lastmodified_by") if is_rec else "") or "").strip()
+            rec_by_name = resolve_created_by_name(rec_by_id) if (is_rec and rec_by_id) else ""
             formatted_doc = {
                 "id": str(doc.get("_id")),
                 "bill_id": record_pk,
@@ -2148,8 +2490,12 @@ def get_ot_medicine_ward_requests(request):
                 "billingStatus": b_status,
                 "dispatch_status": doc.get("dispatch_status", ""),
                 "is_dispatched": doc.get("is_dispatched", False),   # ← ADD
-                "is_received":   doc.get("is_received",   False),   # ← ADD
-                "billingMode": doc.get("billing_mode", ""),
+                "is_received":   is_rec,   # ← ADD
+                "received_by":   rec_by_id if is_rec else "",
+                "received_by_name": rec_by_name,
+                "billingMode": b_mode_val,
+                "billTypeNo": "CAT01" if is_cath_doc else "SUR01",
+                "surgeryCategory": "Cath Lab" if is_cath_doc else "Surgery",
                 "medicines": medicines,
                 "total_amount": doc.get("total_amount", 0),
                 "net_amount": doc.get("net_amount", 0),
@@ -2436,6 +2782,8 @@ def mark_ot_medicine_received(request):
             {pk_field: bill_id},
             {"$set": {
                 "is_received":       True,
+                "received_by":       current_user,
+                "received_date":     timezone.now(),
                 "lastmodified_by":   current_user,
                 "lastmodified_date": timezone.now(),
             }}
@@ -3071,7 +3419,220 @@ def _resolve_display_status(stored_status, ip_number, request_item_ids, invoiced
         return "Invoice Generated"
 
     return stored_status
-    
+
+
+def _resolve_surgery_category_meta(bill_type_no="", surgery_category="", ot_name=""):
+    """Normalize surgery category metadata into (billTypeNo, surgeryCategory)."""
+    bt = str(bill_type_no or "").strip().upper()
+    cat = str(surgery_category or "").strip()
+    ot_u = str(ot_name or "").strip().upper()
+    if bt == "CAT01" or "CATH" in cat.upper() or "CATH" in ot_u:
+        return "CAT01", "Cath Lab"
+    if bt == "SUR01" or cat.lower() == "surgery":
+        return "SUR01", "Surgery"
+    return "SUR01", "Surgery"
+
+
+def _build_implant_requests_list(
+    branch_code,
+    hospital_code,
+    from_date_str="",
+    to_date_str="",
+    status_filter="",
+    pending_only=False,
+    surgery_type_filter="",
+):
+    """Shared builder for implant request reports and OT pending implant lists."""
+    def parse_date(s):
+        if not s:
+            return None
+        try:
+            return datetime.strptime(str(s).strip()[:10], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            return None
+
+    from_date = parse_date(from_date_str)
+    to_date = parse_date(to_date_str)
+
+    def _normalize_items(raw):
+        if isinstance(raw, list):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, list) else []
+            except (ValueError, TypeError):
+                return []
+        return []
+
+    # No .filter(...) beyond is_active in Python — djongo 1.3.6 cannot
+    # safely translate compound filters. Fetch broadly, filter in Python.
+    qs = ImplantRequest.objects.all()
+
+    records = [rec for rec in qs if rec.is_active]
+
+    if branch_code:
+        records = [r for r in records if r.branch_code == branch_code]
+    if hospital_code:
+        records = [r for r in records if r.hospital_code == hospital_code]
+    if pending_only:
+        records = [r for r in records if str(r.status or "").strip().lower() == "pending"]
+    elif status_filter:
+        records = [r for r in records if (r.status or "") == status_filter]
+
+    ist = pytz.timezone("Asia/Kolkata")
+
+    def in_range(dt):
+        if dt is None:
+            return from_date is None and to_date is None
+        if isinstance(dt, datetime):
+            dt_ist = (pytz.utc.localize(dt) if dt.tzinfo is None else dt).astimezone(ist)
+            d = dt_ist.date()
+        else:
+            d = dt.date() if hasattr(dt, "date") else dt
+        if from_date and d < from_date:
+            return False
+        if to_date and d > to_date:
+            return False
+        return True
+
+    if from_date or to_date:
+        records = [r for r in records if in_range(r.created_date)]
+
+    records.sort(key=lambda r: r.created_date or timezone.now(), reverse=True)
+
+    # ── Bulk lookups ────────────────────────────────────────────────
+    ip_numbers = {r.inpatient_number for r in records if r.inpatient_number}
+    surgeon_ids = {str(r.surgeon_id) for r in records if r.surgeon_id}
+    surgery_refs = {str(r.surgery_ref).strip() for r in records if r.surgery_ref}
+
+    patient_map = _bulk_get_patient_info(ip_numbers)
+    emp_map = _bulk_get_employee_names(surgeon_ids)
+    invoiced_map = _get_invoiced_item_ids_by_ip(ip_numbers)
+
+    # Lookup surgery schedule metadata by surgery_ref, fallback by ip_number
+    sched_by_ref = {}
+    sched_by_ip = {}
+    ot_ids_needed = set()
+    if surgery_refs or ip_numbers:
+        sched_or = []
+        if surgery_refs:
+            sched_or.append({"reference_no": {"$in": list(surgery_refs)}})
+        if ip_numbers:
+            sched_or.append({"ip_number": {"$in": list(ip_numbers)}})
+        for sd in hms_db["hospital_surgeryschedule"].find(
+            {"$or": sched_or, "is_active": {"$ne": False}},
+            {"reference_no": 1, "ip_number": 1, "billTypeNo": 1, "surgery_category": 1, "ot_id": 1, "_id": 0},
+        ):
+            ref_k = str(sd.get("reference_no") or "").strip()
+            ip_k = str(sd.get("ip_number") or "").strip()
+            if ref_k:
+                sched_by_ref[ref_k] = sd
+            if ip_k and ip_k not in sched_by_ip:
+                sched_by_ip[ip_k] = sd
+            if sd.get("ot_id"):
+                ot_ids_needed.add(sd.get("ot_id"))
+
+    ot_name_map = _bulk_get_ot_names(ot_ids_needed) if ot_ids_needed else {}
+
+    # ── Item name resolution ────────────────────────────────────────
+    parsed_items_by_id = {}
+    all_item_ids = set()
+    for rec in records:
+        parsed = _normalize_items(rec.items)
+        parsed_items_by_id[rec.ImplantRequest_id] = parsed
+        for item in parsed:
+            iid = item.get("item_id")
+            if iid not in (None, ""):
+                try:
+                    all_item_ids.add(int(iid))
+                except (ValueError, TypeError):
+                    pass
+
+    item_name_map = {}
+    if all_item_ids:
+        try:
+            for row in VelavanItems.objects.filter(
+                item_id__in=list(all_item_ids)
+            ).values("item_id", "itemName", "hsn"):
+                item_name_map[row["item_id"]] = row
+        except Exception:
+            pass
+
+    ist = pytz.timezone("Asia/Kolkata")
+    formatted = []
+    st_filter_u = str(surgery_type_filter or "").strip().upper()
+
+    for rec in records:
+        created = rec.created_date
+        if created and created.tzinfo is None:
+            created = pytz.utc.localize(created)
+        if created:
+            created = created.astimezone(ist)
+
+        items = parsed_items_by_id.get(rec.ImplantRequest_id, [])
+        request_item_ids = set()
+        for item in items:
+            try:
+                iid = int(item.get("item_id")) if item.get("item_id") not in (None, "") else None
+            except (ValueError, TypeError):
+                iid = None
+            if iid is not None:
+                request_item_ids.add(iid)
+            master = item_name_map.get(iid) if iid is not None else None
+            if master:
+                item["itemName"] = master.get("itemName", "") or item.get("itemName", "")
+                if not item.get("hsn"):
+                    item["hsn"] = master.get("hsn", "")
+
+        pt = patient_map.get(rec.inpatient_number, {})
+
+        display_status = _resolve_display_status(
+            rec.status, rec.inpatient_number, request_item_ids, invoiced_map
+        )
+
+        ref_str = str(rec.surgery_ref or "").strip()
+        sd = sched_by_ref.get(ref_str) or sched_by_ip.get(str(rec.inpatient_number or "").strip()) or {}
+        ot_nm = ot_name_map.get(sd.get("ot_id"), "") if sd else ""
+        resolved_btn, resolved_cat = _resolve_surgery_category_meta(
+            sd.get("billTypeNo"), sd.get("surgery_category"), ot_nm
+        )
+
+        if st_filter_u in ("CAT01", "CATH", "CATH LAB") and resolved_btn != "CAT01":
+            continue
+        if st_filter_u in ("SUR01", "SURGERY") and resolved_btn != "SUR01":
+            continue
+
+        formatted.append({
+            "request_id":    rec.ImplantRequest_id,
+            "uhid":          rec.uhid or pt.get("uhid") or "",
+            "ipNumber":      rec.inpatient_number,
+            "patientName":   pt.get("patient_name") or "",
+            "gender":        pt.get("gender") or "",
+            "age":           pt.get("age") or "",
+            "customerType":  pt.get("customer_type") or "",
+            "companyName":   pt.get("company_name") or "",
+            "company_code":  pt.get("company_code") or "",
+            "surgeonId":     rec.surgeon_id or "",
+            "surgeonName":   emp_map.get(str(rec.surgeon_id), rec.surgeon_id or ""),
+            "surgeryRef":    ref_str,
+            "otName":        ot_nm,
+            "billTypeNo":    resolved_btn,
+            "surgeryCategory": resolved_cat,
+            "items":         items,
+            "status":        display_status,
+            "raw_status":    rec.status,
+            "reqDate":       created.strftime("%d-%m-%Y") if created else "",
+            "reqTime":       created.strftime("%I:%M %p") if created else "",
+            "createdDateSort": created.isoformat() if created else "",
+            "created_by":    rec.created_by or "",
+            "created_by_name": resolve_created_by_name(rec.created_by or ""),
+            "branch_code":   rec.branch_code or "",
+        })
+
+    return formatted
+
+
 @api_view(["GET"])
 @permission_classes([HasRoleAndDataPermission])
 def list_implant_requests_report(request):
@@ -3082,146 +3643,412 @@ def list_implant_requests_report(request):
         from_date_str = request.GET.get("from_date", "")
         to_date_str   = request.GET.get("to_date", "")
         status_filter = request.GET.get("status", "").strip()
+        surgery_type  = (request.GET.get("surgery_type") or request.GET.get("billTypeNo") or "").strip()
 
-        def parse_date(s):
-            if not s:
-                return None
+        formatted = _build_implant_requests_list(
+            branch_code=branch_code,
+            hospital_code=hospital_code,
+            from_date_str=from_date_str,
+            to_date_str=to_date_str,
+            status_filter=status_filter,
+            pending_only=False,
+            surgery_type_filter=surgery_type,
+        )
+
+        return Response({"success": True, "count": len(formatted), "data": formatted})
+
+    except Exception as e:
+        return Response(
+            {"success": False, "error": str(e), "traceback": traceback.format_exc()},
+            status=500,
+        )
+
+
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def get_ot_implant_pending_requests(request):
+    """Fetch active Pending OT / Cath Lab implant requests for SurgerySchedule."""
+    try:
+        branch_code   = request.data.get("auth-branch-code",   "")
+        hospital_code = request.data.get("auth-hospital-code", "")
+
+        from_date_str = request.GET.get("from_date") or request.GET.get("fromDate") or ""
+        to_date_str   = request.GET.get("to_date") or request.GET.get("toDate") or ""
+        surgery_type  = (request.GET.get("surgery_type") or request.GET.get("billTypeNo") or "").strip()
+
+        formatted = _build_implant_requests_list(
+            branch_code=branch_code,
+            hospital_code=hospital_code,
+            from_date_str=from_date_str,
+            to_date_str=to_date_str,
+            pending_only=True,
+            surgery_type_filter=surgery_type,
+        )
+
+        return Response({"success": True, "count": len(formatted), "data": formatted})
+
+    except Exception as e:
+        return Response(
+            {"success": False, "error": str(e), "traceback": traceback.format_exc()},
+            status=500,
+        )
+
+
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def get_ot_lab_pending_requests(request):
+    """
+    Fetch pending OT / Cath Lab investigation requests from hospital_investbilling
+    and unconverted hospital_estimatebilling where tests are still Result Pending.
+    """
+    try:
+        branch_code   = request.data.get("auth-branch-code",   "")
+        hospital_code = request.data.get("auth-hospital-code", "")
+        from_date_str = (request.GET.get("from_date") or request.GET.get("fromDate") or "").strip()
+        to_date_str   = (request.GET.get("to_date") or request.GET.get("toDate") or "").strip()
+        surgery_type  = (request.GET.get("surgery_type") or request.GET.get("billTypeNo") or "").strip().upper()
+        uhid_filter   = (request.GET.get("uhid") or "").strip()
+        ip_filter     = (request.GET.get("ipNumber") or "").strip()
+
+        ist = pytz.timezone("Asia/Kolkata")
+        date_cond = {}
+        if from_date_str:
             try:
-                return datetime.strptime(s, "%Y-%m-%d").date()
-            except (ValueError, TypeError):
-                return None
-
-        from_date = parse_date(from_date_str)
-        to_date   = parse_date(to_date_str)
-
-        def _normalize_items(raw):
-            if isinstance(raw, list):
-                return raw
-            if isinstance(raw, str):
-                try:
-                    parsed = json.loads(raw)
-                    return parsed if isinstance(parsed, list) else []
-                except (ValueError, TypeError):
-                    return []
-            return []
-
-        # No .filter(...) beyond is_active in Python — djongo 1.3.6 cannot
-        # safely translate compound filters. Fetch broadly, filter in Python.
-        qs = ImplantRequest.objects.all()
-
-        records = [rec for rec in qs if rec.is_active]
-
-        if branch_code:
-            records = [r for r in records if r.branch_code == branch_code]
-        if hospital_code:
-            records = [r for r in records if r.hospital_code == hospital_code]
-        if status_filter:
-            records = [r for r in records if (r.status or "") == status_filter]
-
-        def in_range(dt):
-            if dt is None:
-                return from_date is None and to_date is None
-            d = dt.date() if hasattr(dt, "date") else dt
-            if from_date and d < from_date:
-                return False
-            if to_date and d > to_date:
-                return False
-            return True
-
-        if from_date or to_date:
-            records = [r for r in records if in_range(r.created_date)]
-
-        records.sort(key=lambda r: r.created_date or timezone.now(), reverse=True)
-
-        # ── Bulk lookups ────────────────────────────────────────────────
-        ip_numbers  = {r.inpatient_number for r in records if r.inpatient_number}
-        surgeon_ids = {str(r.surgeon_id) for r in records if r.surgeon_id}
-
-        patient_map  = _bulk_get_patient_info(ip_numbers)
-        emp_map      = _bulk_get_employee_names(surgeon_ids)
-
-        # ── Invoiced item_ids per ip_number, for Pending → Invoice
-        # Generated re-evaluation ──
-        invoiced_map = _get_invoiced_item_ids_by_ip(ip_numbers)
-
-        # ── Item name resolution (same approach as get_implant_requests) ──
-        parsed_items_by_id = {}
-        all_item_ids = set()
-        for rec in records:
-            parsed = _normalize_items(rec.items)
-            parsed_items_by_id[rec.ImplantRequest_id] = parsed
-            for item in parsed:
-                iid = item.get("item_id")
-                if iid not in (None, ""):
-                    try:
-                        all_item_ids.add(int(iid))
-                    except (ValueError, TypeError):
-                        pass
-
-        item_name_map = {}
-        if all_item_ids:
+                f_dt = datetime.strptime(from_date_str[:10], "%Y-%m-%d")
+                date_cond["$gte"] = ist.localize(f_dt).astimezone(pytz.utc)
+            except Exception:
+                pass
+        if to_date_str:
             try:
-                for row in VelavanItems.objects.filter(
-                    item_id__in=list(all_item_ids)
-                ).values("item_id", "itemName", "hsn"):
-                    item_name_map[row["item_id"]] = row
+                t_dt = datetime.strptime(to_date_str[:10], "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999)
+                date_cond["$lte"] = ist.localize(t_dt).astimezone(pytz.utc)
             except Exception:
                 pass
 
-        ist = pytz.timezone("Asia/Kolkata")
-        formatted = []
+        # Fetch OT Master names to recognize OT / Cath Lab roomNo values reliably
+        ot_master_names = set()
+        ot_id_to_name = {}
+        for ot in hms_db["hospital_otmaster"].find({}, {"ot_id": 1, "ot_name": 1, "_id": 0}):
+            oid = ot.get("ot_id")
+            oname = str(ot.get("ot_name") or "").strip()
+            if oid is not None and oname:
+                ot_id_to_name[oid] = oname
+            if oname:
+                ot_master_names.add(oname.upper())
 
-        for rec in records:
-            created = rec.created_date
-            if created and created.tzinfo is None:
-                created = pytz.utc.localize(created)
-            if created:
-                created = created.astimezone(ist)
+        def _is_ot_room(room_val):
+            r_u = str(room_val or "").strip().upper()
+            if not r_u:
+                return False
+            if r_u in ot_master_names:
+                return True
+            if "CATH" in r_u:
+                return True
+            return bool(re.search(r"\bOT\b|^OT[\s\-0-9]", r_u))
 
-            items = parsed_items_by_id.get(rec.ImplantRequest_id, [])
-            request_item_ids = set()
-            for item in items:
+        RESOLVED_STATUSES = {
+            "cancelled", "completed", "result entered",
+            "outsourced", "printed", "dispatched", "rejected",
+        }
+
+        def _base_scope_query():
+            q = {"is_active": {"$nin": [False, 0, "false", "False"]}}
+            if hospital_code:
+                q["hospital_code"] = hospital_code
+            if branch_code:
+                q["branch_code"] = branch_code
+            if uhid_filter:
+                q["uhid"] = uhid_filter
+            if ip_filter:
+                q["ipNumber"] = ip_filter
+            return q
+
+        ot_room_regex = re.compile(r"CATH|\bOT\b|^OT[\s\-0-9]", re.IGNORECASE)
+        ot_exact_patterns = [
+            re.compile(r"^\s*" + re.escape(nm) + r"\s*$", re.IGNORECASE)
+            for nm in ot_master_names
+            if nm
+        ]
+        ot_match_or = [
+            {"surgeryRef": {"$exists": True, "$nin": ["", None]}},
+            {"is_ot_request": True},
+            {"roomNo": ot_room_regex},
+            {"wardName": ot_room_regex},
+        ]
+        if ot_exact_patterns:
+            ot_match_or.append({"roomNo": {"$in": ot_exact_patterns}})
+            ot_match_or.append({"wardName": {"$in": ot_exact_patterns}})
+
+        inv_and = [{"$or": ot_match_or}]
+        if date_cond:
+            inv_and.append({"$or": [{"investBillDate": date_cond}, {"created_date": date_cond}]})
+
+        inv_q = _base_scope_query()
+        inv_q["is_delete_requested"] = {"$ne": True}
+        inv_q["$and"] = inv_and
+
+        est_and = [{"$or": ot_match_or}]
+        if date_cond:
+            est_and.append({"$or": [{"EstBillDate": date_cond}, {"created_date": date_cond}]})
+
+        est_q = _base_scope_query()
+        est_q["is_ward_request"] = True
+        est_q["ward_request_type"] = "LAB"
+        est_q["converted_to_invest_bill"] = {"$in": [None, ""]}
+        est_q["$and"] = est_and
+
+        inv_docs = list(hms_db["hospital_investbilling"].find(inv_q).sort("investBillDate", -1))
+        est_docs = list(hms_db["hospital_estimatebilling"].find(est_q).sort("EstBillDate", -1))
+
+        converted_est_nos = {
+            str(d.get("fromEstBillNo") or d.get("EstBillNo") or "").strip()
+            for d in inv_docs
+            if d.get("fromEstBillNo") or d.get("EstBillNo")
+        }
+
+        candidate_docs = []
+        for d in inv_docs:
+            d["_source_type"] = "Invest Billing"
+            candidate_docs.append(d)
+        for d in est_docs:
+            est_no = str(d.get("EstBillNo") or "").strip()
+            if est_no and est_no in converted_est_nos:
+                continue
+            d["_source_type"] = "Estimate"
+            candidate_docs.append(d)
+
+        # Keep only OT / Cath Lab + LAB records
+        ot_docs = []
+        for d in candidate_docs:
+            doc_btn = str(d.get("billTypeNo") or "").strip().upper()
+            room_val = d.get("roomNo") or d.get("wardName") or ""
+            is_ot_doc = bool(
+                d.get("surgeryRef")
+                or d.get("is_ot_request")
+                or _is_ot_room(room_val)
+            )
+            if not is_ot_doc:
+                continue
+
+            raw_items = d.get("item", [])
+            if isinstance(raw_items, str):
                 try:
-                    iid = int(item.get("item_id")) if item.get("item_id") not in (None, "") else None
+                    raw_items = json.loads(raw_items)
+                except Exception:
+                    raw_items = []
+            if not isinstance(raw_items, list):
+                raw_items = []
+
+            has_lab_item = any(
+                isinstance(it, dict)
+                and (
+                    str(it.get("billTypeNo") or doc_btn).strip().upper().startswith("LAB")
+                    or (d.get("ward_request_type") == "LAB" and str(it.get("billTypeNo") or "").strip().upper() != "SYG01")
+                )
+                for it in raw_items
+            )
+            if not doc_btn.startswith("LAB") and not has_lab_item:
+                continue
+
+            d["_parsed_items"] = raw_items
+            ot_docs.append(d)
+
+        # Batch refund exclusion for invest bills
+        invest_bill_nos = list({d.get("investBillNo") for d in ot_docs if d.get("investBillNo")})
+        refunded_test_ids = {}
+        if invest_bill_nos:
+            for rdoc in hms_db["hospital_investrefund"].find(
+                {"investBillNo": {"$in": invest_bill_nos}, "is_active": True},
+                {"investBillNo": 1, "item": 1, "_id": 0},
+            ):
+                b_no = rdoc.get("investBillNo")
+                r_items = rdoc.get("item", [])
+                if isinstance(r_items, str):
+                    try:
+                        r_items = json.loads(r_items)
+                    except Exception:
+                        r_items = []
+                for it in (r_items if isinstance(r_items, list) else []):
+                    if not isinstance(it, dict):
+                        continue
+                    tid = it.get("item_id") or it.get("test_id")
+                    if tid is not None:
+                        refunded_test_ids.setdefault(b_no, set()).add(str(tid).strip())
+
+        # Batch patient, schedule, billtype & doctor lookups
+        ip_numbers = {str(d.get("ipNumber") or "").strip() for d in ot_docs if d.get("ipNumber")}
+        uhids = {str(d.get("uhid") or "").strip() for d in ot_docs if d.get("uhid")}
+        surgery_refs = {str(d.get("surgeryRef") or "").strip() for d in ot_docs if d.get("surgeryRef")}
+        doctor_ids = {str(d.get("doctor") or "").strip() for d in ot_docs if d.get("doctor") and str(d.get("doctor")).upper() != "SELF"}
+        bill_type_ids = set()
+        for d in ot_docs:
+            bt = d.get("bill_type")
+            if bt not in (None, ""):
+                try:
+                    bill_type_ids.add(int(bt))
                 except (ValueError, TypeError):
-                    iid = None
-                if iid is not None:
-                    request_item_ids.add(iid)
-                master = item_name_map.get(iid) if iid is not None else None
-                if master:
-                    item["itemName"] = master.get("itemName", "") or item.get("itemName", "")
-                    if not item.get("hsn"):
-                        item["hsn"] = master.get("hsn", "")
+                    pass
 
-            pt = patient_map.get(rec.inpatient_number, {})
+        ip_patient_map = _bulk_get_patient_info(ip_numbers) if ip_numbers else {}
+        patient_name_map = {}
+        if uhids:
+            for p in hms_db["hospital_patient"].find(
+                {"uhid": {"$in": list(uhids)}},
+                {"uhid": 1, "salutation": 1, "firstName": 1, "lastName": 1, "gender": 1, "_id": 0},
+            ):
+                patient_name_map[p["uhid"]] = p
 
-            display_status = _resolve_display_status(
-                rec.status, rec.inpatient_number, request_item_ids, invoiced_map
+        sched_by_ref = {}
+        sched_by_ip = {}
+        if surgery_refs or ip_numbers:
+            sched_or = []
+            if surgery_refs:
+                sched_or.append({"reference_no": {"$in": list(surgery_refs)}})
+            if ip_numbers:
+                sched_or.append({"ip_number": {"$in": list(ip_numbers)}})
+            for sd in hms_db["hospital_surgeryschedule"].find(
+                {"$or": sched_or, "is_active": {"$ne": False}},
+                {"reference_no": 1, "ip_number": 1, "billTypeNo": 1, "surgery_category": 1, "ot_id": 1, "_id": 0},
+            ):
+                ref_k = str(sd.get("reference_no") or "").strip()
+                ip_k = str(sd.get("ip_number") or "").strip()
+                if ref_k:
+                    sched_by_ref[ref_k] = sd
+                if ip_k:
+                    sched_by_ip.setdefault(ip_k, []).append(sd)
+
+        emp_map = _bulk_get_employee_names(doctor_ids) if doctor_ids else {}
+        bill_type_map = {}
+        if bill_type_ids:
+            for bt in hms_db["hospital_billtype"].find(
+                {"bill_type": {"$in": list(bill_type_ids)}},
+                {"bill_type": 1, "bill_name": 1, "billTypeNo": 1, "_id": 0},
+            ):
+                bill_type_map[int(bt["bill_type"])] = bt
+
+        formatted = []
+        for d in ot_docs:
+            doc_status = str(d.get("status") or "Result Pending").strip()
+            if doc_status.lower() in RESOLVED_STATUSES:
+                continue
+
+            bill_no = d.get("investBillNo") or d.get("EstBillNo") or ""
+            refunded_set = refunded_test_ids.get(d.get("investBillNo"), set())
+            pending_tests = []
+            for it in d.get("_parsed_items", []):
+                if not isinstance(it, dict):
+                    continue
+                if it.get("cancelled"):
+                    continue
+                tid = it.get("item_id") or it.get("test_id")
+                if tid is not None and str(tid).strip() in refunded_set:
+                    continue
+                it_btn = str(it.get("billTypeNo") or d.get("billTypeNo") or "").strip().upper()
+                if it_btn == "SYG01":
+                    continue
+                it_st = str(it.get("status") or doc_status or "Result Pending").strip()
+                if it_st.lower() in RESOLVED_STATUSES:
+                    continue
+                pending_tests.append({
+                    "test_id": it.get("test_id") or it.get("item_id") or "",
+                    "itemName": it.get("itemName") or it.get("testName") or it.get("name") or "Test",
+                    "billTypeNo": it_btn or "LAB01",
+                    "quantity": int(it.get("quantity") or 1),
+                    "price": float(it.get("price") or 0),
+                    "status": it_st or "Result Pending",
+                })
+
+            if not pending_tests:
+                continue
+
+            ip_num = str(d.get("ipNumber") or "").strip()
+            uhid_val = str(d.get("uhid") or "").strip()
+            room_val = str(d.get("roomNo") or d.get("wardName") or "").strip()
+            ref_val = str(d.get("surgeryRef") or "").strip()
+
+            # Match surgery schedule for Surgery/Cath Lab classification
+            matched_sched = sched_by_ref.get(ref_val)
+            if not matched_sched and ip_num and ip_num in sched_by_ip:
+                candidates = sched_by_ip[ip_num]
+                if room_val:
+                    r_u = room_val.upper()
+                    matched_sched = next(
+                        (
+                            c for c in candidates
+                            if str(ot_id_to_name.get(c.get("ot_id"), "")).strip().upper() == r_u
+                        ),
+                        None,
+                    )
+                if not matched_sched and len(candidates) == 1:
+                    matched_sched = candidates[0]
+
+            s_btn, s_cat = _resolve_surgery_category_meta(
+                d.get("surgeryBillTypeNo") or (matched_sched.get("billTypeNo") if matched_sched else ""),
+                d.get("surgeryCategory") or (matched_sched.get("surgery_category") if matched_sched else ""),
+                room_val,
             )
 
+            if surgery_type in ("CAT01", "CATH", "CATH LAB") and s_btn != "CAT01":
+                continue
+            if surgery_type in ("SUR01", "SURGERY") and s_btn != "SUR01":
+                continue
+
+            pt_ip = ip_patient_map.get(ip_num, {})
+            pt_reg = patient_name_map.get(uhid_val, {})
+            p_name = (
+                pt_ip.get("patient_name")
+                or f"{d.get('salutation') or pt_reg.get('salutation') or ''} {d.get('firstName') or pt_reg.get('firstName') or ''} {d.get('lastName') or pt_reg.get('lastName') or ''}".strip()
+                or "—"
+            )
+
+            dt_raw = d.get("investBillDate") or d.get("EstBillDate") or d.get("created_date")
+            req_date, req_time, dt_sort = "", "", ""
+            if isinstance(dt_raw, datetime):
+                dt_ist = (pytz.utc.localize(dt_raw) if dt_raw.tzinfo is None else dt_raw).astimezone(ist)
+                req_date = dt_ist.strftime("%d-%m-%Y")
+                req_time = dt_ist.strftime("%I:%M %p")
+                dt_sort = dt_ist.isoformat()
+
+            doc_id_str = str(d.get("doctor") or "").strip()
+            doc_name = "SELF" if doc_id_str.upper() == "SELF" else emp_map.get(doc_id_str, d.get("doctorName") or doc_id_str)
+
+            try:
+                bt_info = bill_type_map.get(int(d.get("bill_type") or 0), {})
+            except (ValueError, TypeError):
+                bt_info = {}
+
             formatted.append({
-                "request_id":    rec.ImplantRequest_id,
-                "uhid":          rec.uhid or pt.get("uhid") or "",
-                "ipNumber":      rec.inpatient_number,
-                "patientName":   pt.get("patient_name") or "",
-                "gender":        pt.get("gender") or "",
-                "age":           pt.get("age") or "",
-                "customerType":  pt.get("customer_type") or "",
-                "companyName":   pt.get("company_name") or "",
-                "surgeonId":     rec.surgeon_id or "",
-                "surgeonName":   emp_map.get(str(rec.surgeon_id), rec.surgeon_id or ""),
-                "surgeryRef":    rec.surgery_ref or "",
-                "items":         items,
-                "status":        display_status,        # ← re-evaluated
-                "raw_status":    rec.status,             # ← original stored status, for reference
-                "reqDate":       created.strftime("%d-%m-%Y") if created else "",
-                "reqTime":       created.strftime("%I:%M %p") if created else "",
-                "createdDateSort": created.isoformat() if created else "",
-                "created_by":    rec.created_by or "",
-                "created_by_name": resolve_created_by_name(rec.created_by or ""),
-                "branch_code":   rec.branch_code or "",
+                "id": str(d.get("_id")),
+                "billNo": str(bill_no),
+                "sourceType": d.get("_source_type", "Invest Billing"),
+                "uhid": uhid_val,
+                "ipNumber": ip_num,
+                "patientName": p_name,
+                "age": str(pt_ip.get("age") or d.get("age") or ""),
+                "age_type": str(pt_ip.get("age_type") or d.get("age_type") or ""),
+                "gender": str(pt_ip.get("gender") or d.get("gender") or pt_reg.get("gender") or ""),
+                "customerType": pt_ip.get("customer_type") or "",
+                "companyName": pt_ip.get("company_name") or "",
+                "company_code": pt_ip.get("company_code") or "",
+                "doctor": doc_id_str,
+                "doctorName": doc_name,
+                "wardName": room_val or (ot_id_to_name.get(matched_sched.get("ot_id"), "") if matched_sched else ""),
+                "billTypeNo": bt_info.get("billTypeNo") or d.get("billTypeNo") or "LAB01",
+                "billName": bt_info.get("bill_name") or d.get("billType") or "LAB",
+                "surgeryRef": ref_val or (matched_sched.get("reference_no") if matched_sched else ""),
+                "surgeryBillTypeNo": s_btn,
+                "surgeryCategory": s_cat,
+                "is_emergency": bool(d.get("is_emergency", False)),
+                "status": doc_status,
+                "paymentMethod": d.get("paymentMethod") or "Credit",
+                "paymentStatus": d.get("paymentStatus") or "Pending",
+                "tests": pending_tests,
+                "reqDate": req_date,
+                "reqTime": req_time,
+                "createdDateSort": dt_sort,
             })
 
+        formatted.sort(key=lambda x: x.get("createdDateSort") or "", reverse=True)
         return Response({"success": True, "count": len(formatted), "data": formatted})
 
     except Exception as e:

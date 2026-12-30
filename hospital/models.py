@@ -1955,7 +1955,14 @@ class SurgerySchedule(AuditModel):
         ("Cancelled",  "Cancelled"),
     ]
     reference_no = models.CharField(max_length=20, primary_key=True)
-    ip_number   = models.CharField(max_length=30)         
+    uhid         = models.CharField(max_length=50, blank=True, default="")
+    ip_number    = models.CharField(max_length=30, blank=True, default="")
+    ipop_type    = models.CharField(
+        max_length=10,
+        choices=[("IP", "IP"), ("OP", "OP")],
+        default="IP",
+        blank=True,
+    )
     ot_id            = models.CharField(max_length=20)     # Operation Theater
     billTypeNo       = models.CharField(max_length=20, blank=True, default="")
     surgery_category = models.CharField(max_length=30, blank=True, default="")
@@ -1969,7 +1976,8 @@ class SurgerySchedule(AuditModel):
     surgery_type  = models.CharField(
         max_length=10,
         choices=[("Major", "Major"), ("Minor", "Minor")],
-        default="Minor",
+        blank=True,
+        default="",
     )
     is_emergency  = models.BooleanField(default=False)
     diagnosis     = models.CharField(max_length=200, blank=True, default="")
