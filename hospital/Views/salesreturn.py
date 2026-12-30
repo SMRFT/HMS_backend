@@ -688,6 +688,8 @@ def salesreturn_get_uhid_bills(request):
                 "net_amount": 1,
                 "total_amount": 1,
                 "billing_mode": 1,
+                "payment_mode": 1,
+                "payment_details": 1,
                 "inpatient_number": 1,
                 "outlet_code": 1,
             }
@@ -700,6 +702,7 @@ def salesreturn_get_uhid_bills(request):
             if isinstance(bd, datetime):
                 bd = bd.isoformat()
  
+            pm_raw = b.get("payment_mode") or (b.get("payment_details", {}).get("method") if isinstance(b.get("payment_details"), dict) else "") or ""
             bills.append({
                 "bill_no":           b.get("bill_no"),
                 "bill_date":         bd,
@@ -707,6 +710,7 @@ def salesreturn_get_uhid_bills(request):
                 "net_amount":        _convert_decimal(b.get("net_amount", 0)),
                 "total_amount":      _convert_decimal(b.get("total_amount", 0)),
                 "billing_mode":      b.get("billing_mode", ""),
+                "payment_mode":      pm_raw,
                 "inpatient_number":  b.get("inpatient_number", ""),
                 "outlet_code":       b.get("outlet_code", ""),
             })
@@ -1071,6 +1075,7 @@ def get_salesreturn_billdetails(request):
                 "total_amount":       bill.get("total_amount"),
                 "net_amount":         bill.get("net_amount"),
                 "billing_mode":       bill.get("billing_mode"),
+                "payment_mode":       bill.get("payment_mode") or (bill.get("payment_details", {}).get("method") if isinstance(bill.get("payment_details"), dict) else "") or "",
                 # True when at least one item was excluded or partially returned
                 "partially_returned": has_exclusions or has_partials,
                 "items":              items_data
@@ -1115,7 +1120,10 @@ def OP_salesreturn_billdetails(request):
         bill_type            = data.get("bill_type")
         medicine_particulars = data.get("medicine_particulars", [])
         return_amount        = data.get("return_amount", "0.00")
-        payment_type         = data.get("payment_type", "")
+        payment_mode_raw     = data.get("payment_mode") or data.get("payment_type") or ""
+        pm_norm              = str(payment_mode_raw).strip().lower()
+        final_payment_mode   = "Credit" if pm_norm == "credit" else ("Cash" if pm_norm == "cash" else str(payment_mode_raw).strip())
+        payment_type         = final_payment_mode
  
         # 🔹 Convert string → list (handles FormData / multipart)
         if isinstance(medicine_particulars, str):
@@ -1436,6 +1444,8 @@ def OP_salesreturn_billdetails(request):
             else particulars_to_store                # JSONField — pass list directly
         )
  
+        initial_sr_status = "Completed" if final_payment_mode.lower() == "credit" else "Pending"
+
         sales_return = SalesReturn.objects.create(
             return_bill_no       = return_bill_no,
             bill_no              = bill_no,
@@ -1447,9 +1457,9 @@ def OP_salesreturn_billdetails(request):
             branch_code          = branch_code,
             outlet_code          = outlet_code,
             pharmacist_id        = employee_id,
-            PaymentType          = payment_type,
+            PaymentType          = final_payment_mode,
             created_by           = employee_id,
-            status               = "Pending"
+            status               = initial_sr_status
         )
 
         # Ensure MongoDB stores medicine_particulars as a native array (not JSON string)
@@ -1526,8 +1536,8 @@ def OP_salesreturn_billdetails(request):
                 "refund_amount": float(return_amount or 0),
                 "bill_type": bill_type_int,
             "bill_type_name": resolved_bill_type_name,
-            "payment_type": payment_type,
-                "status": "Pending",
+            "payment_mode": final_payment_mode,
+                "status": initial_sr_status,
                 "medicine_particulars": particulars_to_store,
                 "created_by": employee_id,
                 "created_date": datetime.utcnow(),
@@ -1890,6 +1900,14 @@ def get_return_bills(request):
                     and bill_type not in allowed_bill_type_ids
                 ):
                     continue
+
+                # ---------------------------------------------------
+                # SALES RETURN PAYMENT TYPE FILTER (Cash only in Cash Counter)
+                # ---------------------------------------------------
+                if collection_name == "hospital_salesreturn":
+                    pay_t = str(doc.get("payment_mode") or doc.get("payment_type") or doc.get("PaymentType") or "").strip().lower()
+                    if pay_t != "cash":
+                        continue
 
                 # ---------------------------------------------------
                 # INVESTIGATION REFUND APPROVAL FILTER

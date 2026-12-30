@@ -9214,6 +9214,17 @@ def PharmacyBillanalysis(request):
                     }
 
         # 2. Batch fetch Admission Details
+        from .dbcollection import get_doctor_name_by_id
+        _doc_name_cache = {}
+        def _resolve_doc_name(did):
+            if not did or str(did).strip() in ("", "—", "None", "null"):
+                return ""
+            key = str(did).strip()
+            if key not in _doc_name_cache:
+                name = get_doctor_name_by_id(key)
+                _doc_name_cache[key] = name if (name and name != "Unknown") else ""
+            return _doc_name_cache[key]
+
         admissions_map = {}
         adm_query = []
         if uhids:
@@ -9264,7 +9275,9 @@ def PharmacyBillanalysis(request):
                     "room_label": room_label,
                     "admissionDateTime": a.get("admissionDateTime"),
                     "admittingDoctor": a.get("admittingDoctor") or "",
+                    "admittingDoctorName": _resolve_doc_name(a.get("admittingDoctor")),
                     "consultingDoctor": a.get("consultingDoctor") or "",
+                    "consultingDoctorName": _resolve_doc_name(a.get("consultingDoctor")),
                     "customer_type": a.get("customer_type") or "Cash",
                     "insurance_company": a.get("insurance_company") or "",
                     "is_discharged": a.get("is_discharged") is True,
@@ -9293,7 +9306,7 @@ def PharmacyBillanalysis(request):
                         "return_bill_no": sr.get("return_bill_no", "—"),
                         "return_date": _format_ist_datetime(sr.get("return_bill_date") or sr.get("created_date")),
                         "return_amount": ret_amt,
-                        "payment_type": sr.get("PaymentType") or "Cash",
+                        "payment_type": sr.get("payment_mode") or sr.get("payment_type") or sr.get("PaymentType") or "Cash",
                         "status": sr.get("status") or "Approved",
                         "items": sr.get("medicine_particulars") or [],
                     })
@@ -9669,6 +9682,7 @@ def PharmacyBillanalysis(request):
                 "outlet_code": b.get("outlet_code") or outlet_code,
                 "room_no": b.get("room_no") or "",
                 "doctor_id": b.get("doctor_id") or "—",
+                "doctor_name": _resolve_doc_name(b.get("doctor_id")) or b.get("doctor_id") or "—",
                 "shift_no": b.get("shiftno") or "—",
                 "medicine_particulars": serialized_meds,
                 # Indicators matching Screenshot 2
@@ -9686,6 +9700,7 @@ def PharmacyBillanalysis(request):
                         "billing_status": b_status,
                         "shift_no": b.get("shiftno") or "—",
                         "doctor_id": b.get("doctor_id") or "—",
+                        "doctor_name": _resolve_doc_name(b.get("doctor_id")) or b.get("doctor_id") or "—",
                         "created_by": b.get("created_by") or "—",
                         "billed_id": b.get("billed_id") or "—",
                         "outlet_code": b.get("outlet_code") or outlet_code,
