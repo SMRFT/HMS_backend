@@ -2029,6 +2029,11 @@ def admission_detail(request, ipNumber):
                 adm.lastmodified_by    = employee_id
                 adm.lastmodified_date  = _now_ist()
                 _save_admission(adm, rd, sd, ap)
+                try:
+                    from .DietOrder import close_patient_diet_plan
+                    close_patient_diet_plan(ip_number=adm.ipNumber, uhid=adm.uhid, user_id=employee_id, reason="Admission cancelled")
+                except Exception:
+                    pass
                 return JsonResponse({"success": True, "message": "Admission cancelled successfully"})
 
             # ── action=edit  (regular PUT with edit tracking) ─────────────────

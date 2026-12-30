@@ -32,7 +32,8 @@ def advance_registration_api(request):
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
             outlet_code=data.get("outlet_code") or data.get("outlet"),
-            shift_no=data.get("shiftno") or data.get("shift_no")
+            shift_no=data.get("shiftno") or data.get("shift_no"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         
         adv_bills = [b for b in res["bills"] if b["category"] == "ADVANCE"]
@@ -776,7 +777,8 @@ def discharge_bills_summary_api(request):
         res = AccountsLedgerEngine.get_ledger_data(
             from_str=data.get("from_date") or data.get("start_date"),
             to_str=data.get("to_date") or data.get("end_date"),
-            outlet_code=data.get("outlet_code") or data.get("outlet")
+            outlet_code=data.get("outlet_code") or data.get("outlet"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         all_dis_bills = [
             b for b in res["bills"] 
@@ -909,7 +911,8 @@ def discharge_bills_detailed_api(request):
         data = request.data if request.method == "POST" else request.query_params
         res = AccountsLedgerEngine.get_ledger_data(
             from_str=data.get("from_date") or data.get("start_date"),
-            to_str=data.get("to_date") or data.get("end_date")
+            to_str=data.get("to_date") or data.get("end_date"),
+            exclude_shanmuga360=data.get("exclude_shanmuga360")
         )
         dis_bills = [b for b in res["bills"] if b["category"] == "DISCHARGE"]
         for b in dis_bills:

@@ -399,13 +399,15 @@ def get_db():
 
 class AccountsLedgerEngine:
     @staticmethod
-    def get_ledger_data(from_str=None, to_str=None, outlet_code=None, shift_no=None, category=None, force_refresh=False):
+    def get_ledger_data(from_str=None, to_str=None, outlet_code=None, shift_no=None, category=None, force_refresh=False, exclude_shanmuga360=False):
+        excl_360 = str(exclude_shanmuga360).strip().lower() in ("true", "1", "yes")
         cache_key = (
             str(from_str),
             str(to_str),
             str(outlet_code or "all"),
             str(shift_no or "all"),
-            str(category or "all").lower()
+            str(category or "all").lower(),
+            excl_360
         )
         now = time.time()
         if not force_refresh and cache_key in _LEDGER_RESULT_CACHE:
@@ -535,7 +537,7 @@ class AccountsLedgerEngine:
                     "bill_no": 1, "bill_number": 1, "Bill_id": 1, "billed_bill_no": 1, "converted_bill_no": 1,
                     "inpatient_number": 1, "ip_no": 1, "uhid": 1, "patient_name": 1, "patientName": 1,
                     "net_amount": 1, "payment_details": 1, "payment_method": 1, "payment_mode": 1,
-                    "billing_mode": 1, "is_insurance": 1, "items": 1, "medicine_particulars": {"$slice": 15},
+                    "billing_mode": 1, "is_insurance": 1, "is_shanmuga360": 1, "items": 1, "medicine_particulars": {"$slice": 15},
                     "created_by": 1, "pharmacist_id": 1, "lastmodified_by": 1, "shiftno": 1
                 }
                 found_docs = []
@@ -1372,6 +1374,10 @@ class AccountsLedgerEngine:
                         })
 
 
+
+                item_data["is_shanmuga360"] = bool(pharm_doc.get("is_shanmuga360")) if pharm_doc else False
+                if excl_360 and item_data["is_shanmuga360"]:
+                    continue
 
                 enriched_bills.append(item_data)
 

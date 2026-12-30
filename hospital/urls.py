@@ -242,6 +242,7 @@ urlpatterns = [
     path('dispatch_pending_items/', pharmacy.dispatch_pending_items, name='dispatch_pending_items'),
     path('get_last_billed_uhid/', pharmacy.get_last_billed_uhid, name='get_last_billed_uhid'),
     path('pharmacy_view_bills/', pharmacy.pharmacy_view_bills, name='pharmacy_view_bills'),
+    path('shanmuga360_view_bills/', pharmacy.shanmuga360_view_bills, name='shanmuga360_view_bills'),
     
     path('collect_oppharmacy_payment/', pharmacy.collect_oppharmacy_payment, name='collect_oppharmacy_payment'),
     path('pharmacy_deletebill/', pharmacy.pharmacy_deletebill, name='pharmacy_deletebill'),
@@ -682,6 +683,8 @@ urlpatterns = [
     path('cathlab-stock-report/', cathlab_intent.get_cathlab_stock_report, name='get_cathlab_stock_report'),
     path('stores-intent-department-approval/', stores.stores_intent_department_approval_view, name='stores_intent_department_approval_view'),
     path('stores-intent-department-approval/<str:employee_id>/', stores.stores_intent_department_approval_view, name='stores_intent_department_approval_detail'),
+    path('stores-intent-packages/', stores.stores_intent_packages_list_create, name='stores_intent_packages_list_create'),
+    path('stores-intent-packages/<str:pk>/', stores.stores_intent_package_detail, name='stores_intent_package_detail'),
     path('stores-indent-returns/', stores.stores_indent_return_list_create, name='stores_indent_return_list_create'),
     path('stores-indent-returns/approve/<str:pk>/', stores.stores_indent_return_approve, name='stores_indent_return_approve'),
     path('stores-indent-returns/reject/<str:pk>/', stores.stores_indent_return_reject, name='stores_indent_return_reject'),
@@ -782,6 +785,14 @@ urlpatterns = [
     path("save_diet_extra_master/", DietOrder.save_diet_extra_master, name="save_diet_extra_master"),
     path("add_extra_to_order/", DietOrder.add_extra_to_order, name="add_extra_to_order"),
     path("update_diet_order_extras/", DietOrder.update_diet_order_extras, name="update_diet_order_extras"),
+    path("assign_patient_diet_plan/", DietOrder.assign_patient_diet_plan, name="assign_patient_diet_plan"),
+    path("change_patient_diet_plan/", DietOrder.assign_patient_diet_plan, name="change_patient_diet_plan"),
+    path("cancel_patient_diet_plan/", DietOrder.cancel_patient_diet_plan, name="cancel_patient_diet_plan"),
+    path("get_patient_diet_plan/", DietOrder.get_patient_diet_plan, name="get_patient_diet_plan"),
+    path("get_active_diet_plans/", DietOrder.get_active_diet_plans, name="get_active_diet_plans"),
+    path("sync_daily_diet_orders/", DietOrder.sync_daily_diet_orders, name="sync_daily_diet_orders"),
+    path("get_diet_preparation_summary/", DietOrder.get_diet_preparation_summary, name="get_diet_preparation_summary"),
+    path("bulk_update_diet_status/", DietOrder.bulk_update_diet_status, name="bulk_update_diet_status"),
 
     # Laundry Ward Request
     path("save_laundry_request/", laundry.save_laundry_request, name="save_laundry_request"),

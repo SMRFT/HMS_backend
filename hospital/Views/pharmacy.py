@@ -1116,6 +1116,8 @@ def sanitize_medicines(medicines, outlet_code=None):
             "discount": disc_val,
             "total": line_total,
         }
+        if stk_id is not None and str(stk_id).strip().isdigit():
+            clean_item["stock_id"] = int(str(stk_id).strip())
         # Avoid storing duplicate redundant keys (name, medicine_name) and internal calculated fields
         clean_item.pop("name", None)
         clean_item.pop("medicine_name", None)
@@ -1229,7 +1231,7 @@ def _find_duplicate_same_batch(medicines, old_meds=None):
     return None
 
 
-def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_number):
+def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_number, stock_id=None):
     """Strict outlet-isolated filter for hospital_pharmacystock."""
     iid_clean = _clean_item_id(item_id)
     id_vals = [iid_clean, str(iid_clean)] if isinstance(iid_clean, int) else [iid_clean]
@@ -1240,6 +1242,9 @@ def _build_stock_filter(hospital_code, branch_code, outlet_code, item_id, batch_
         "item_id":       {"$in": id_vals},
         "batch_number":  _clean_batch_str(batch_number),
     }
+    if stock_id is not None and str(stock_id).strip().isdigit():
+        sid = int(str(stock_id).strip())
+        f["$or"] = [{"stock_id": sid}, {"id": sid}]
     return f
 
 
@@ -1461,10 +1466,17 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
         if item_id_val is None or not bn_str:
             continue
 
-        stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str)
-        stock_docs = list(stock_collection.find(stock_filter, session=session))
+        med_sid = med.get("stock_id") or med.get("id")
+        stock_docs = []
+        if med_sid is not None and str(med_sid).strip().isdigit():
+            sid_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str, stock_id=med_sid)
+            stock_docs = list(stock_collection.find(sid_filter, session=session))
+        if not stock_docs:
+            stock_filter = _build_stock_filter(hospital_code, branch_code, outlet_code, item_id_val, bn_str)
+            stock_docs = list(stock_collection.find(stock_filter, session=session))
         if stock_docs:
             rem_release = qty
+            now_utc = datetime.utcnow()
             for sd in stock_docs:
                 if rem_release <= 0:
                     break
@@ -1473,21 +1485,29 @@ def _release_blocked_and_mark_sold(meds, hospital_code, branch_code, outlet_code
                     rel = min(rem_release, curr_blocked)
                     stock_collection.update_one(
                         {"_id": sd["_id"]},
-                        {"$inc": {"blocked_quantity": -rel}},
+                        {
+                            "$inc": {"blocked_quantity": -rel, "sold_quantity": rel},
+                            "$set": {
+                                "Sold_by": str(employee_id or ""),
+                                "sold_datetime": now_utc,
+                            },
+                        },
                         session=session,
                     )
                     rem_release = round(rem_release - rel, 4)
-            stock_collection.update_one(
-                {"_id": stock_docs[0]["_id"]},
-                {
-                    "$inc": {"sold_quantity": qty},
-                    "$set": {
-                        "Sold_by": str(employee_id or ""),
-                        "sold_datetime": datetime.utcnow(),
+            if rem_release > 0:
+                target_sd = next((sd for sd in stock_docs if _calc_available_stock(sd) > 0), stock_docs[0])
+                stock_collection.update_one(
+                    {"_id": target_sd["_id"]},
+                    {
+                        "$inc": {"sold_quantity": rem_release},
+                        "$set": {
+                            "Sold_by": str(employee_id or ""),
+                            "sold_datetime": now_utc,
+                        },
                     },
-                },
-                session=session,
-            )
+                    session=session,
+                )
 
     if ref_id is not None:
         reservation_collection.update_many(
@@ -2071,6 +2091,12 @@ def save_pharmacy_bill(request):
                 raw_s360 if isinstance(raw_s360, bool)
                 else str(raw_s360).strip().lower() in ("true", "1", "yes")
             )
+            if not update_data["is_shanmuga360"]:
+                update_data["order_ID"] = None
+
+        if "order_ID" in data:
+            raw_oid = str(data.get("order_ID") or "").strip()
+            update_data["order_ID"] = raw_oid or None
 
         update_data = clean_bill_document(update_data)
         patch_update_ops = {"$set": update_data}
@@ -2168,6 +2194,8 @@ def save_pharmacy_bill(request):
             raw_s360 if isinstance(raw_s360, bool)
             else str(raw_s360).strip().lower() in ("true", "1", "yes")
         )
+        raw_oid = str(data.get("order_ID") or "").strip()
+        order_id_val = raw_oid if (is_shanmuga360_val and raw_oid) else None
 
         record_doc = {
             "Bill_id":              next_Bill_id,
@@ -2183,6 +2211,7 @@ def save_pharmacy_bill(request):
             "pending_returns":      [],     
             "is_active":            True,
             "is_shanmuga360":       is_shanmuga360_val,
+            "order_ID":             order_id_val,
             **fields
         }
 
@@ -7590,6 +7619,16 @@ import os
 @api_view(["GET"])
 @permission_classes([HasRoleAndDataPermission])
 def pharmacy_view_bills(request):
+    return _pharmacy_view_bills_impl(request, shanmuga360_only=False)
+
+
+@api_view(["GET"])
+@permission_classes([HasRoleAndDataPermission])
+def shanmuga360_view_bills(request):
+    return _pharmacy_view_bills_impl(request, shanmuga360_only=True)
+
+
+def _pharmacy_view_bills_impl(request, shanmuga360_only=False):
 
     # =========================================================
     # ✅ Get values from REQUEST
@@ -7602,7 +7641,13 @@ def pharmacy_view_bills(request):
     # =========================================================
     # ✅ Guard
     # =========================================================
-    if not hospital_code or not branch_code or not request_outlet or not employee_id:
+    if shanmuga360_only:
+        if not employee_id:
+            return Response({
+                "success": False,
+                "message": "Missing required employee header"
+            }, status=400)
+    elif not hospital_code or not branch_code or not request_outlet or not employee_id:
         return Response({
             "success": False,
             "message": "Missing required headers (hospital, branch, outlet, or employee)"
@@ -7662,7 +7707,9 @@ def pharmacy_view_bills(request):
     # =========================================================
     # ✅ Outlet Validation
     # =========================================================
-    if isinstance(request_outlet, (list, tuple)):
+    if shanmuga360_only:
+        matched_outlet = None
+    elif isinstance(request_outlet, (list, tuple)):
         valid_outlets = [o for o in request_outlet if o in emp_outlets]
         if not valid_outlets:
             return Response({
@@ -7681,11 +7728,9 @@ def pharmacy_view_bills(request):
     # =========================================================
     # ✅ Get All Bill Types (Bulk 1 query)
     # =========================================================
+    bt_query = {} if shanmuga360_only else {"hospital_code": hospital_code, "branch_code": branch_code}
     billtype_cursor = billtype_collection.find(
-        {
-            "hospital_code": hospital_code,
-            "branch_code":   branch_code
-        },
+        bt_query,
         {
             "bill_type": 1,
             "bill_name": 1,
@@ -7741,8 +7786,6 @@ def pharmacy_view_bills(request):
     # ✅ Direct High-Speed MongoDB Bill Query
     # =========================================================
     and_conditions = [
-        {"hospital_code": hospital_code},
-        {"branch_code":   branch_code},
         {
             "$or": [
                 {"billing_status": {"$in": ["Billed", "billed", "Paid", "paid", "Completed", "completed", "Cancelled", "cancelled", "deleted", "partially billed", "Partially Billed"]}},
@@ -7756,10 +7799,15 @@ def pharmacy_view_bills(request):
         {"bill_no": {"$nin": [None, "", "—"]}}
     ]
 
-    if isinstance(matched_outlet, (list, tuple)):
-        and_conditions.append({"outlet_code": {"$in": list(matched_outlet)}})
-    elif matched_outlet:
-        and_conditions.append({"outlet_code": matched_outlet})
+    if shanmuga360_only:
+        and_conditions.append({"is_shanmuga360": True})
+    else:
+        and_conditions.append({"hospital_code": hospital_code})
+        and_conditions.append({"branch_code": branch_code})
+        if isinstance(matched_outlet, (list, tuple)):
+            and_conditions.append({"outlet_code": {"$in": list(matched_outlet)}})
+        elif matched_outlet:
+            and_conditions.append({"outlet_code": matched_outlet})
 
     if bill_type_param and bill_type_param != "ALL":
         try:
@@ -9105,13 +9153,25 @@ def PharmacyBillanalysis(request):
                 ]
             })
 
+        if search_value:
+            and_conds.append({
+                "$or": [
+                    {"bill_no": {"$regex": re.escape(search_value), "$options": "i"}},
+                    {"uhid": {"$regex": re.escape(search_value), "$options": "i"}},
+                    {"inpatient_number": {"$regex": re.escape(search_value), "$options": "i"}},
+                    {"patientname": {"$regex": re.escape(search_value), "$options": "i"}},
+                ]
+            })
+
         query = {"$and": and_conds}
 
         # Fetch Bills (sorted by bill_date desc, created_date desc — matching pharmacy_view_bills)
         raw_bills = list(pb_col.find(query).sort([("bill_date", -1), ("created_date", -1)]).limit(2500))
+        used_search_fallback = False
 
         # Fallback: if 0 bills found with date filter, but search_value is present, search across all dates
         if len(raw_bills) == 0 and search_value:
+            used_search_fallback = True
             search_query = {
                 "$and": [
                     {"hospital_code": hospital_code},
@@ -9218,17 +9278,18 @@ def PharmacyBillanalysis(request):
         # 3. Batch fetch Sales Returns
         sales_returns_map = {}
         if bill_nos:
-            for sr in sr_col.find({"bill_no": {"$in": bill_nos}}):
-                b_no = sr.get("bill_no")
-                if b_no:
-                    if b_no not in sales_returns_map:
-                        sales_returns_map[b_no] = []
+            clean_bill_nos = [str(bn).strip() for bn in bill_nos if bn]
+            for sr in sr_col.find({"bill_no": {"$in": clean_bill_nos}}):
+                b_no_sr = str(sr.get("bill_no") or "").strip()
+                if b_no_sr:
+                    if b_no_sr not in sales_returns_map:
+                        sales_returns_map[b_no_sr] = []
                     ret_amt = 0.0
                     try:
                         ret_amt = float(sr.get("return_amount") or 0)
                     except Exception:
                         pass
-                    sales_returns_map[b_no].append({
+                    sales_returns_map[b_no_sr].append({
                         "return_bill_no": sr.get("return_bill_no", "—"),
                         "return_date": _format_ist_datetime(sr.get("return_bill_date") or sr.get("created_date")),
                         "return_amount": ret_amt,
@@ -9394,21 +9455,42 @@ def PharmacyBillanalysis(request):
             is_ip_cleared = adm.get("is_discharged", False)
 
             # Sales return details
-            sr_list = sales_returns_map.get(b_no, [])
+            sr_list = list(sales_returns_map.get(str(b_no).strip(), []))
             sales_ret_amt = sum(s["return_amount"] for s in sr_list)
             # Check medicine_particulars edit_history for sales_return if not in hospital_salesreturn
             med_list = b.get("medicine_particulars") or []
-            if sales_ret_amt == 0:
+            if len(sr_list) == 0:
+                eh_grouped = {}
                 for m in med_list:
                     if isinstance(m, dict):
                         for eh in m.get("edit_history") or []:
                             if isinstance(eh, dict) and eh.get("action") == "sales_return":
                                 try:
-                                    r_qty = float(eh.get("return_qty") or 0)
-                                    u_price = float(m.get("price") or 0)
-                                    sales_ret_amt += (r_qty * u_price)
+                                    r_qty = float(eh.get("return_qty") or eh.get("return_quantity") or 0)
+                                    u_price = float(m.get("mrp") or m.get("price") or 0)
+                                    line_ret = round(r_qty * u_price, 2)
+                                    sales_ret_amt += line_ret
+                                    r_bill = str(eh.get("return_bill_no") or "—").strip()
+                                    if r_bill not in eh_grouped:
+                                        eh_grouped[r_bill] = {
+                                            "return_bill_no": r_bill,
+                                            "return_date": _format_ist_datetime(eh.get("return_date")),
+                                            "return_amount": 0.0,
+                                            "payment_type": b.get("payment_mode") or "Cash",
+                                            "status": "Returned",
+                                            "items": [],
+                                        }
+                                    eh_grouped[r_bill]["return_amount"] = round(eh_grouped[r_bill]["return_amount"] + line_ret, 2)
+                                    eh_grouped[r_bill]["items"].append({
+                                        "item_id": m.get("item_id"),
+                                        "batch_number": m.get("batch_number"),
+                                        "return_qty": r_qty,
+                                        "return_amount": line_ret,
+                                    })
                                 except Exception:
                                     pass
+                if eh_grouped:
+                    sr_list = list(eh_grouped.values())
 
             has_sales_return = len(sr_list) > 0 or sales_ret_amt > 0
 
@@ -9541,7 +9623,7 @@ def PharmacyBillanalysis(request):
 
             # Always use bill_date (converted from UTC to IST); fall back to created_date only if bill_date is missing
             b_date = _extract_best_bill_dt(b)
-            if from_date_str.lower() != "all" or to_date_str.lower() != "all":
+            if not used_search_fallback and (from_date_str.lower() != "all" or to_date_str.lower() != "all"):
                 b_ist_date = _get_ist_date_str(b_date)
                 if b_ist_date:
                     if from_date_str.lower() != "all" and b_ist_date < from_date_str:
@@ -9618,7 +9700,7 @@ def PharmacyBillanalysis(request):
                     },
                     "admission": adm,
                     "medicines": serialized_meds,
-                    "sales_returns": sales_returns_map.get(b_no, []),
+                    "sales_returns": sr_list,
                     "ward_returns": ward_returns_map.get(b_no, []),
                     "pending_returns": pending_ret,
                     "cash_collections": cash_list,
