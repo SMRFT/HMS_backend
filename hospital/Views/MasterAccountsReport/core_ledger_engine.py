@@ -1444,13 +1444,40 @@ class AccountsLedgerEngine:
             total_counter_expenses = round(sum(v["amount"] for v in expense_vouchers), 2)
 
             # 6. Tier 2: Shift-Wise Handover Reconciliation (Strictly Aggregated from Tier 1 enriched_bills)
+            # Include any overnight/carry-over shifts referenced by enriched_bills whose stored shift date falls outside [f_d, t_d]
+            existing_shift_keys = set()
+            for _s in shifts_in_db:
+                _sno = str(_s.get("shiftno") or "").strip()
+                if _sno:
+                    existing_shift_keys.add(_sno)
+                    existing_shift_keys.add(_sno.replace("/", ""))
+
+            missing_shift_nos = set()
+            for _b in enriched_bills:
+                _bsno = str(_b.get("shift_no") or "").strip()
+                if _bsno and _bsno not in existing_shift_keys and _bsno.replace("/", "") not in existing_shift_keys:
+                    missing_shift_nos.add(_bsno)
+
+            if missing_shift_nos:
+                _extra_q = {"shiftno": {"$in": list(missing_shift_nos)}}
+                if outlet_code and str(outlet_code).lower() != "all":
+                    _extra_q["$or"] = [{"outlet_code": outlet_code}, {"SelectedOutlet": outlet_code}]
+                extra_shifts = list(db["hospital_cashcountershiftdetails"].find(_extra_q).sort("shiftno", 1))
+                shifts_in_db = sorted(
+                    list(shifts_in_db) + extra_shifts,
+                    key=lambda x: str(x.get("shiftno") or "").strip()
+                )
+
             shift_reconciliation = []
             for s in shifts_in_db:
                 s_no = str(s.get("shiftno") or "").strip()
                 c_id = s.get("CashierID")
                 c_name = cashier_map.get(c_id, c_id)
+                s_start_ist = to_ist(s.get("StartingTime") or s.get("StartTime"))
                 s_dt = s.get("date")
-                if isinstance(s_dt, (datetime, date)):
+                if isinstance(s_start_ist, (datetime, date)):
+                    s_dt_str = s_start_ist.strftime("%Y-%m-%d")
+                elif isinstance(s_dt, (datetime, date)):
                     s_dt_str = s_dt.strftime("%Y-%m-%d")
                 elif s_dt:
                     s_dt_str = str(s_dt)[:10]
