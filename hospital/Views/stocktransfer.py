@@ -568,18 +568,43 @@ def stock_transfer_view(request, pk=None):
         if status_filter and status_filter.lower() != "all":
             and_clauses.append({"is_verified": status_filter})
 
+        client, hms_db = get_hms_db()
+
         search = request.GET.get("search", "").strip()
         if search:
             reg = {"$regex": re.escape(search), "$options": "i"}
-            and_clauses.append({
-                "$or": [
-                    {"transfer_ref_number": reg},
-                    {"is_verified": reg},
-                    {"remarks": reg},
-                    {"outlet_code": reg},
-                    {"to_outlet": reg},
-                ]
-            })
+            search_or = [
+                {"transfer_ref_number": reg},
+                {"is_verified": reg},
+                {"remarks": reg},
+                {"outlet_code": reg},
+                {"to_outlet": reg},
+                {"items": reg},
+                {"items.item_name": reg},
+                {"items.medicine_name": reg},
+                {"items.batch_number": reg},
+            ]
+            # Also match transfers whose items only store item_id by resolving medicine names from PharmacyItem
+            matched_items = list(hms_db["hospital_pharmacyitem"].find(
+                {"$or": [{"item_name": reg}, {"brand_name": reg}]},
+                {"item_id": 1, "_id": 0}
+            ).limit(50))
+            id_variants = []
+            id_strs = []
+            for mi in matched_items:
+                iid = mi.get("item_id")
+                if iid is None or str(iid).strip() == "":
+                    continue
+                s_id = str(iid).strip()
+                id_strs.append(s_id)
+                id_variants.append(s_id)
+                if s_id.isdigit():
+                    id_variants.append(int(s_id))
+            if id_variants:
+                search_or.append({"items.item_id": {"$in": id_variants}})
+                id_alt = "|".join(re.escape(x) for x in set(id_strs))
+                search_or.append({"items": {"$regex": f'"item_id"\\s*:\\s*"?(?:{id_alt})"?(?:\\s*,|\\s*\\}})'}})
+            and_clauses.append({"$or": search_or})
 
         if and_clauses:
             if len(and_clauses) == 1:
@@ -590,7 +615,6 @@ def stock_transfer_view(request, pk=None):
         filter_q = apply_date_filter(filter_q, request, "created_date")
 
         # ── Calculate tab counts for both categories ──────────────────────────
-        client, hms_db = get_hms_db()
         base_count_q = {}
         if hospital_code and hospital_code != "system":
             base_count_q["hospital_code"] = hospital_code
