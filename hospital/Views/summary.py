@@ -586,12 +586,13 @@ def get_summaries(request):
         # ── Summary type filter (supports summaryType text or summaryNo) ─────────────────
         summary_type = request.query_params.get('summaryType', '').strip()
         if summary_type:
+            escaped_summary_type = re.escape(summary_type)
             matching_nos = [t['summaryNo'] for t in hms_db['hospital_summarytype'].find(
-                {"summaryType": {'$regex': summary_type, '$options': 'i'}},
+                {"summaryType": {'$regex': escaped_summary_type, '$options': 'i'}},
                 {"_id": 0, "summaryNo": 1}
             ) if t.get('summaryNo')]
             query['$or'] = [
-                {'summaryType': {'$regex': summary_type, '$options': 'i'}},
+                {'summaryType': {'$regex': escaped_summary_type, '$options': 'i'}},
                 {'summaryNo': {'$in': matching_nos}},
                 {'summaryNo': summary_type}
             ]
