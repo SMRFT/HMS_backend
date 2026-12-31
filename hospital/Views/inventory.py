@@ -1947,7 +1947,7 @@ def medicine_tracking(request):
         outlet_map = {
             "OLET001": "IP Pharmacy",
             "OLET002": "OP Pharmacy",
-            "OLET003": "Main Store / Procurement",
+            "OLET006": "Drug Purchase",
         }
         try:
             for o in db.hospital_outlet.find({}, {"outlet_code": 1, "outlet_name": 1, "_id": 0}):
@@ -2038,7 +2038,7 @@ def medicine_tracking(request):
 
         stock_op = Decimal("0")
         stock_ip = Decimal("0")
-        stock_main = Decimal("0")
+        stock_drug = Decimal("0")
         stock_total = Decimal("0")
         stock_batches = []
 
@@ -2056,8 +2056,10 @@ def medicine_tracking(request):
                 stock_op += avail
             elif s_outlet == "OLET001":
                 stock_ip += avail
+            elif s_outlet == "OLET006":
+                stock_drug += avail
             else:
-                stock_main += avail
+                stock_drug += avail
             stock_total += avail
 
             exp = s.get("expiry_date")
@@ -2066,7 +2068,7 @@ def medicine_tracking(request):
                 "batch_number": s.get("batch_number") or "-",
                 "expiry_date": exp_str,
                 "outlet_code": s_outlet,
-                "outlet_name": outlet_map.get(s_outlet, s_outlet or "Main Store"),
+                "outlet_name": outlet_map.get(s_outlet, s_outlet or "Drug Purchase"),
                 "available": str(avail),
                 "total_stock": str(tot)
             })
@@ -2081,8 +2083,8 @@ def medicine_tracking(request):
         if branch_code and branch_code != "system":
             grn_q["branch_code"] = branch_code
 
-        # If user explicitly wants single outlet alone (e.g. OLET001 / OLET002), filter if specified
-        if requested_outlet in ("OLET001", "OLET002"):
+        # If user explicitly wants single outlet alone (e.g. OLET001 / OLET002 / OLET006), filter if specified
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             grn_q["outlet_code"] = requested_outlet
 
         grn_search_or = []
@@ -2146,7 +2148,7 @@ def medicine_tracking(request):
         if branch_code and branch_code != "system":
             tf_q["branch_code"] = branch_code
 
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             tf_q["$or"] = [{"to_outlet": requested_outlet}, {"from_outlet": requested_outlet}, {"outlet_code": requested_outlet}]
 
         if id_variants:
@@ -2193,10 +2195,8 @@ def medicine_tracking(request):
                     qty_dec = Decimal(str(qty))
                     
                     # Determine movement direction relative to requested outlet or general
-                    if requested_outlet == "OLET001":
-                        direction = "IN" if to_out == "OLET001" else "OUT"
-                    elif requested_outlet == "OLET002":
-                        direction = "IN" if to_out == "OLET002" else "OUT"
+                    if requested_outlet in ("OLET001", "OLET002", "OLET006"):
+                        direction = "IN" if to_out == requested_outlet else "OUT"
                     else:
                         direction = "TRANSFER"
 
@@ -2239,7 +2239,7 @@ def medicine_tracking(request):
             bill_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             bill_q["branch_code"] = branch_code
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             bill_q["outlet_code"] = requested_outlet
 
         if id_variants:
@@ -2307,7 +2307,7 @@ def medicine_tracking(request):
             sr_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             sr_q["branch_code"] = branch_code
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             sr_q["outlet_code"] = requested_outlet
 
         if id_variants:
@@ -2363,7 +2363,7 @@ def medicine_tracking(request):
             pr_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             pr_q["branch_code"] = branch_code
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             pr_q["outlet_code"] = requested_outlet
 
         if id_variants:
@@ -2446,6 +2446,9 @@ def medicine_tracking(request):
         elif requested_outlet == "OLET002":
             effective_current_stock = stock_op
             effective_sold = sold_op
+        elif requested_outlet == "OLET006":
+            effective_current_stock = stock_drug
+            effective_sold = Decimal("0")
         else:
             effective_current_stock = stock_total
             effective_sold = sold_total
@@ -2455,7 +2458,7 @@ def medicine_tracking(request):
             "item_id": item_id,
             "item_name": (item_name_display or "").upper(),
             "outlet_code": requested_outlet or "ALL",
-            "outlet_name": outlet_map.get(requested_outlet, "All Outlets (Combined)"),
+            "outlet_name": outlet_map.get(requested_outlet, "All Outlets (IP, OP & Drug Purchase)"),
             "summary": {
                 "purchased": str(purchased),
                 "sold": str(effective_sold),
@@ -2470,7 +2473,8 @@ def medicine_tracking(request):
                 "current_stock": str(effective_current_stock),
                 "current_stock_op": str(stock_op),
                 "current_stock_ip": str(stock_ip),
-                "current_stock_main": str(stock_main),
+                "current_stock_drug": str(stock_drug),
+                "current_stock_main": str(stock_drug),
                 "current_stock_total": str(stock_total),
             },
             "batches": stock_batches,
