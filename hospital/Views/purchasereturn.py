@@ -475,7 +475,12 @@ def purchase_return_view(request, pk=None):
                 filter_q["hospital_code"] = hospital_code
             if branch_code and branch_code != "system":
                 filter_q["branch_code"] = branch_code
-            if outlet_code:
+            req_outlet = request.query_params.get("outlet_code", "").strip()
+            if req_outlet:
+                filter_q["outlet_code"] = req_outlet
+            elif outlet_code in ("OLET006", ""):
+                filter_q["outlet_code"] = {"$in": ["OLET001", "OLET002", "OLET006"]}
+            else:
                 filter_q["outlet_code"] = outlet_code
 
             ref_no = request.query_params.get("purchase_return_bill_no", "").strip()
