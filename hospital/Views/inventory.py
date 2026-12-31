@@ -1397,17 +1397,21 @@ def grn_view(request, pk=None):
         payload["edited_date"]   = None
         payload["edited_reason"] = ""
 
-        # Check if invoice number is already generated
+        # Check if invoice number is already generated for the same vendor
         inv_no = str(payload.get("invoice_no") or "").strip()
         force_save = bool(payload.get("force_save") or request.GET.get("force_save"))
         if inv_no and not force_save:
             client, hms_db = get_hms_db()
+            dup_q = {
+                "invoice_no": {"$regex": f"^{re.escape(inv_no)}$", "$options": "i"},
+                "is_deleted": {"$ne": True},
+                "is_active": {"$ne": False},
+            }
+            vid_filter = _build_vendor_id_filter(payload.get("vendor_id"))
+            if vid_filter:
+                dup_q["vendor_id"] = vid_filter
             dup = hms_db["hospital_grn"].find_one(
-                {
-                    "invoice_no": {"$regex": f"^{re.escape(inv_no)}$", "$options": "i"},
-                    "is_deleted": {"$ne": True},
-                    "is_active": {"$ne": False},
-                },
+                dup_q,
                 {"draft_number": 1, "grn_number": 1, "vendor_name": 1, "status": 1}
             )
             if dup:
@@ -1416,7 +1420,7 @@ def grn_view(request, pk=None):
                 return Response({
                     "success": False,
                     "already_exists": True,
-                    "error": f"GRN for invoice number '{inv_no}' already generated ({dup_no}).",
+                    "error": f"Already there is a GRN with the same invoice number '{inv_no}' for the same vendor ({dup_no}).",
                     "existing_grn": dup_no,
                     "vendor_name": v_name
                 }, status=400)
@@ -1650,16 +1654,30 @@ def grn_view(request, pk=None):
         return Response({"success": True, "data": _enrich_grn_items([GRNSerializer(saved).data])[0]})
 
 
+def _build_vendor_id_filter(vendor_id):
+    vid_str = str(vendor_id or "").strip()
+    if not vid_str:
+        return None
+    candidates = [vid_str]
+    try:
+        candidates.append(int(vid_str))
+    except (ValueError, TypeError):
+        pass
+    return {"$in": candidates}
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def check_grn_invoice(request):
     """
-    Checks if a GRN with the given invoice_no already exists in the database.
+    Checks if a GRN with the given invoice_no (and optionally vendor_id) already exists in the database.
     Query params:
         invoice_no: str (required)
+        vendor_id: str (optional, scopes duplicate check to the same vendor)
         draft_number: str (optional, to exclude current draft being edited)
     """
     invoice_no = str(request.GET.get("invoice_no", "")).strip()
+    vendor_id = str(request.GET.get("vendor_id", "")).strip()
     exclude_draft = str(request.GET.get("draft_number", "")).strip()
 
     if not invoice_no:
@@ -1671,6 +1689,9 @@ def check_grn_invoice(request):
         "is_deleted": {"$ne": True},
         "is_active": {"$ne": False},
     }
+    vid_filter = _build_vendor_id_filter(vendor_id)
+    if vid_filter:
+        query["vendor_id"] = vid_filter
     if exclude_draft:
         query["draft_number"] = {"$ne": exclude_draft}
 
@@ -1926,7 +1947,7 @@ def medicine_tracking(request):
         outlet_map = {
             "OLET001": "IP Pharmacy",
             "OLET002": "OP Pharmacy",
-            "OLET003": "Main Store / Procurement",
+            "OLET006": "Drug Purchase",
         }
         try:
             for o in db.hospital_outlet.find({}, {"outlet_code": 1, "outlet_name": 1, "_id": 0}):
@@ -1984,10 +2005,10 @@ def medicine_tracking(request):
                 return False
             iid = str(it.get("item_id", "")).strip()
             iname = str(it.get("medicine_name") or it.get("item_name") or it.get("particulars") or it.get("product_name") or "").strip().lower()
-            if item_id and iid == str(item_id):
-                return True
-            if item_name and (item_name in iname or iname in item_name):
-                return True
+            if item_id and iid:
+                return iid == str(item_id)
+            if item_name:
+                return iname == item_name or (not item_id and item_name in iname)
             return False
 
         timeline = []
@@ -2017,7 +2038,7 @@ def medicine_tracking(request):
 
         stock_op = Decimal("0")
         stock_ip = Decimal("0")
-        stock_main = Decimal("0")
+        stock_drug = Decimal("0")
         stock_total = Decimal("0")
         stock_batches = []
 
@@ -2035,8 +2056,10 @@ def medicine_tracking(request):
                 stock_op += avail
             elif s_outlet == "OLET001":
                 stock_ip += avail
+            elif s_outlet == "OLET006":
+                stock_drug += avail
             else:
-                stock_main += avail
+                stock_drug += avail
             stock_total += avail
 
             exp = s.get("expiry_date")
@@ -2045,20 +2068,23 @@ def medicine_tracking(request):
                 "batch_number": s.get("batch_number") or "-",
                 "expiry_date": exp_str,
                 "outlet_code": s_outlet,
-                "outlet_name": outlet_map.get(s_outlet, s_outlet or "Main Store"),
+                "outlet_name": outlet_map.get(s_outlet, s_outlet or "Drug Purchase"),
                 "available": str(avail),
                 "total_stock": str(tot)
             })
 
         # ── 2. GRN movements (Procurement) ─────────────────────────────────
-        grn_q = {}
+        grn_q = {
+            "is_deleted": {"$ne": True},
+            "is_active": {"$ne": False},
+        }
         if hospital_code and hospital_code != "system":
             grn_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             grn_q["branch_code"] = branch_code
 
-        # If user explicitly wants single outlet alone (e.g. OLET001 / OLET002), filter if specified
-        if requested_outlet in ("OLET001", "OLET002"):
+        # If user explicitly wants single outlet alone (e.g. OLET001 / OLET002 / OLET006), filter if specified
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             grn_q["outlet_code"] = requested_outlet
 
         grn_search_or = []
@@ -2113,13 +2139,16 @@ def medicine_tracking(request):
                     })
 
         # ── 3. Stock Transfer movements ────────────────────────────────────
-        tf_q = {}
+        tf_q = {
+            "is_deleted": {"$ne": True},
+            "is_active": {"$ne": False},
+        }
         if hospital_code and hospital_code != "system":
             tf_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             tf_q["branch_code"] = branch_code
 
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             tf_q["$or"] = [{"to_outlet": requested_outlet}, {"from_outlet": requested_outlet}, {"outlet_code": requested_outlet}]
 
         if id_variants:
@@ -2166,10 +2195,8 @@ def medicine_tracking(request):
                     qty_dec = Decimal(str(qty))
                     
                     # Determine movement direction relative to requested outlet or general
-                    if requested_outlet == "OLET001":
-                        direction = "IN" if to_out == "OLET001" else "OUT"
-                    elif requested_outlet == "OLET002":
-                        direction = "IN" if to_out == "OLET002" else "OUT"
+                    if requested_outlet in ("OLET001", "OLET002", "OLET006"):
+                        direction = "IN" if to_out == requested_outlet else "OUT"
                     else:
                         direction = "TRANSFER"
 
@@ -2203,12 +2230,16 @@ def medicine_tracking(request):
                     })
 
         # ── 4. Pharmacy Billing (Sales in OP / IP) ─────────────────────────
-        bill_q = {}
+        bill_q = {
+            "is_deleted": {"$ne": True},
+            "is_active": {"$ne": False},
+            "is_cancelled": {"$ne": True},
+        }
         if hospital_code and hospital_code != "system":
             bill_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             bill_q["branch_code"] = branch_code
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             bill_q["outlet_code"] = requested_outlet
 
         if id_variants:
@@ -2268,12 +2299,15 @@ def medicine_tracking(request):
                     })
 
         # ── 5. Sales Return movements ───────────────────────────────────────
-        sr_q = {}
+        sr_q = {
+            "is_deleted": {"$ne": True},
+            "is_active": {"$ne": False},
+        }
         if hospital_code and hospital_code != "system":
             sr_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             sr_q["branch_code"] = branch_code
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             sr_q["outlet_code"] = requested_outlet
 
         if id_variants:
@@ -2321,12 +2355,15 @@ def medicine_tracking(request):
                     })
 
         # ── 6. Purchase Return movements ───────────────────────────────────
-        pr_q = {}
+        pr_q = {
+            "is_deleted": {"$ne": True},
+            "is_active": {"$ne": False},
+        }
         if hospital_code and hospital_code != "system":
             pr_q["hospital_code"] = hospital_code
         if branch_code and branch_code != "system":
             pr_q["branch_code"] = branch_code
-        if requested_outlet in ("OLET001", "OLET002"):
+        if requested_outlet in ("OLET001", "OLET002", "OLET006"):
             pr_q["outlet_code"] = requested_outlet
 
         if id_variants:
@@ -2374,7 +2411,25 @@ def medicine_tracking(request):
                         "status": pr.get("status", ""),
                         "details": f"Purchase Return — {pr.get('return_remark', '') or 'Returned to vendor'}"
                     })
-        # Sort timeline by date descending
+        # Deduplicate repeated movement entries and sort descending by date
+        deduped_timeline = []
+        seen_movements = set()
+        for entry in timeline:
+            m_key = (
+                str(entry.get("type") or ""),
+                str(entry.get("ref_no") or "").strip(),
+                str(entry.get("batch_no") or "").strip(),
+                str(entry.get("outlet_code") or "").strip(),
+                str(entry.get("quantity") or "0"),
+                str(entry.get("date") or "")[:16],
+            )
+            if m_key in seen_movements:
+                continue
+            seen_movements.add(m_key)
+            deduped_timeline.append(entry)
+
+        timeline = deduped_timeline
+
         def _sort_key(x):
             d = x.get("date") or ""
             return str(d)
@@ -2391,6 +2446,9 @@ def medicine_tracking(request):
         elif requested_outlet == "OLET002":
             effective_current_stock = stock_op
             effective_sold = sold_op
+        elif requested_outlet == "OLET006":
+            effective_current_stock = stock_drug
+            effective_sold = Decimal("0")
         else:
             effective_current_stock = stock_total
             effective_sold = sold_total
@@ -2400,7 +2458,7 @@ def medicine_tracking(request):
             "item_id": item_id,
             "item_name": (item_name_display or "").upper(),
             "outlet_code": requested_outlet or "ALL",
-            "outlet_name": outlet_map.get(requested_outlet, "All Outlets (Combined)"),
+            "outlet_name": outlet_map.get(requested_outlet, "All Outlets (IP, OP & Drug Purchase)"),
             "summary": {
                 "purchased": str(purchased),
                 "sold": str(effective_sold),
@@ -2415,7 +2473,8 @@ def medicine_tracking(request):
                 "current_stock": str(effective_current_stock),
                 "current_stock_op": str(stock_op),
                 "current_stock_ip": str(stock_ip),
-                "current_stock_main": str(stock_main),
+                "current_stock_drug": str(stock_drug),
+                "current_stock_main": str(stock_drug),
                 "current_stock_total": str(stock_total),
             },
             "batches": stock_batches,
