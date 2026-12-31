@@ -241,6 +241,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^/_b_a_c_k_e_n_d/HMS/purchase-return/?(\?.*)?$': 'HMS-P-GPR',
     r'^/_b_a_c_k_e_n_d/HMS/purchase-return/[^/]+/?(\?.*)?$': 'HMS-P-GPRA',
 
+    r'^/_b_a_c_k_e_n_d/HMS/pharmacy-stock/?(\?.*)?$': ['HMS-P-PER', 'HMS-P-ST', 'HMS-P-STA'],
     r'^/_b_a_c_k_e_n_d/HMS/pharmacy-stock/[^/]+/?(\?.*)?$': 'HMS-P-PER',
     r'^/_b_a_c_k_e_n_d/HMS/get_active_outlets/?(\?.*)?$': 'HMS-P-OS',
     r'^/_b_a_c_k_e_n_d/HMS/pharmacy_expiry_report/?(\?.*)?$': 'HMS-P-PER',
@@ -316,8 +317,6 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-indent-department-report/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-intent-packages(?:/[^/]+)*/?(\?.*)?$': 'HMS-API-IT',
 
-    
-
     # Stores Lab Usage
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores_get_lab_items/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores_used_items/?(\?.*)?$': 'HMS-API-IT',
@@ -368,6 +367,7 @@ PAGE_MAPPING = DynamicPageMapping({
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-opening-stock-report/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/stores-item-master-stock-report/?(\?.*)?$': 'HMS-API-IT',
     r'^(/_b_a_c_k_e_n_d/HMS)?/outlet-wise-stock-report/?(\?.*)?$': 'HMS-P-DPRD',
+    r'^(/_b_a_c_k_e_n_d/HMS)?/outlet-stock-purchase-history/?(\?.*)?$': 'HMS-P-DPRD',
 
     # ==================== DISCHARGE ====================
     r'^/_b_a_c_k_e_n_d/HMS/search-admissions/?(\?.*)?$': 'HMS-P-SADM',
@@ -637,7 +637,9 @@ PAGE_MAPPING = DynamicPageMapping({
 
     r'^/_b_a_c_k_e_n_d/HMS/get_medicine_packages/?(\?.*)?$': 'HMS-P-IPKG',  
     r'^/_b_a_c_k_e_n_d/HMS/mark_ot_medicine_received/?(\?.*)?$': 'HMS-P-OTMB',  
-    r'^/_b_a_c_k_e_n_d/HMS/get_ot_medicine_ward_requests/?(\?.*)?$': 'HMS-P-OTMB',                
+    r'^/_b_a_c_k_e_n_d/HMS/get_ot_medicine_ward_requests/?(\?.*)?$': 'HMS-P-OTMB',
+    r'^/_b_a_c_k_e_n_d/HMS/get_ot_lab_pending_requests/?(\?.*)?$': 'HMS-P-OTSS',
+    r'^/_b_a_c_k_e_n_d/HMS/get_ot_implant_pending_requests/?(\?.*)?$': 'HMS-P-OTSS',                
     r'^/_b_a_c_k_e_n_d/HMS/update_ot_medicine_ward_request/?(\?.*)?$': 'HMS-P-OTMBE',                
     r'^/_b_a_c_k_e_n_d/HMS/delete_ot_medicine_ward_request/?(\?.*)?$': 'HMS-P-OTMBD',  
      r'^/_b_a_c_k_e_n_d/HMS/get_pharmacy_items/?(\?.*)?$': 'HMS-P-OTMB',
