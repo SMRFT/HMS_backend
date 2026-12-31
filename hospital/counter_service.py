@@ -64,11 +64,16 @@ def _current_fin_year_prefix():
 
 def _current_admission_prefix(is_daycare=False):
     now_dt = datetime.now()
-    fy = (now_dt.year - 2001) if now_dt.month < 4 else (now_dt.year - 2000)
-    if is_daycare:
-        return f"SD{fy:02d}"
-    return f"S{fy:03d}"
 
+    # Financial year starts in April
+    fy_year = now_dt.year if now_dt.month >= 4 else now_dt.year - 1
+
+    fy = f"{fy_year % 100:02d}{(fy_year + 1) % 100:02d}"
+
+    if is_daycare:
+        return f"SD{fy_year - 2000:02d}"
+
+    return f"IP{fy[-2:]}"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Seed Resolvers (find true maximum existing sequence in database)
