@@ -2,7 +2,8 @@ from rest_framework.decorators import api_view, permission_classes
 from pyauth.auth import HasRoleAndDataPermission
 from rest_framework.response import Response
 from rest_framework import status
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time, timedelta, timezone as dt_timezone
+from django.utils import timezone as django_timezone
 from pymongo import MongoClient
 import os
 import re
@@ -13,6 +14,33 @@ from dotenv import load_dotenv
 from ..models import PatientVaccination, VaccinationMaster, Patient, CommunicationLog
 
 logger = logging.getLogger(__name__)
+
+
+IST_TZ = dt_timezone(timedelta(hours=5, minutes=30))
+
+
+def _to_ist_dt(val):
+    """Convert a datetime or ISO string to IST (+05:30), treating naive values as UTC."""
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        dt = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except Exception:
+            return None
+    else:
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=dt_timezone.utc)
+    return dt.astimezone(IST_TZ)
 
 
 def get_vaccination_template_name():
@@ -439,34 +467,59 @@ def get_pending_vaccinations(request):
 
         pending_patients.sort(key=lambda x: x["earliest_pending_date"] or "9999-12-31")
 
-        # Join patient info and calculate per-patient WhatsApp sent count
+        # Join patient info and calculate per-patient all-time WhatsApp sent count & history
         today_date = datetime.now().date()
         start_of_today = datetime.combine(today_date, time.min)
         end_of_today = datetime.combine(today_date, time.max)
+        if django_timezone.is_naive(start_of_today):
+            start_of_today_aware = django_timezone.make_aware(start_of_today, django_timezone.get_current_timezone())
+            end_of_today_aware = django_timezone.make_aware(end_of_today, django_timezone.get_current_timezone())
+        else:
+            start_of_today_aware = start_of_today
+            end_of_today_aware = end_of_today
 
         _attach_patient_info(patient_coll, pending_patients)
 
-        for item in pending_patients:
+        logs_by_uhid = {}
+        uhid_str_list = [str(item["uhid"]) for item in pending_patients if item.get("uhid")]
+        if uhid_str_list:
             try:
-                p_sent_count = CommunicationLog.objects.filter(
-                    patient_id=str(item["uhid"]),
+                all_logs = CommunicationLog.objects.filter(
+                    patient_id__in=uhid_str_list,
                     type="WhatsApp",
                     status="Success",
-                    created_date__gte=start_of_today,
-                    created_date__lte=end_of_today
-                ).count()
-            except Exception:
-                p_sent_count = 0
+                ).order_by("-created_date")
+                for lg in all_logs:
+                    pid = str(lg.patient_id or "")
+                    ist_dt = _to_ist_dt(lg.created_date)
+                    sent_at_str = ist_dt.strftime("%Y-%m-%d %H:%M:%S") if ist_dt else ""
+                    logs_by_uhid.setdefault(pid, []).append({
+                        "sent_at": sent_at_str,
+                        "recipient": lg.recipient or "",
+                        "template_name": lg.template_name or "",
+                        "details": lg.details or "",
+                        "created_by": lg.created_by or "system",
+                    })
+            except Exception as log_err:
+                logger.warning(f"Error fetching all-time WhatsApp logs: {log_err}")
 
-            item["whatsapp_sent_count"] = p_sent_count
+        for item in pending_patients:
+            history = logs_by_uhid.get(str(item["uhid"]), [])
+            history.sort(key=lambda x: x["sent_at"], reverse=True)
+            item["whatsapp_sent_count"] = len(history)
+            item["whatsapp_today_count"] = sum(
+                1 for h in history if h["sent_at"].startswith(today_str)
+            )
+            item["last_whatsapp_sent_at"] = history[0]["sent_at"] if history else None
+            item["whatsapp_history"] = history
 
         # Total WhatsApp reminders sent today across all patients
         try:
             whatsapp_sent_count = CommunicationLog.objects.filter(
                 type="WhatsApp",
                 status="Success",
-                created_date__gte=start_of_today,
-                created_date__lte=end_of_today
+                created_date__gte=start_of_today_aware,
+                created_date__lte=end_of_today_aware
             ).count()
         except Exception:
             whatsapp_sent_count = 0
@@ -722,7 +775,73 @@ def save_patient_vaccination(request):
             client.close()
 
 
-def send_whatsapp_vaccination_reminder(patient_id, patient_name, phone, vaccine_names_str, scheduled_date_str, force=False):
+def _get_already_sent_vaccines_for_date(patient_id, scheduled_date_str):
+    """
+    Return (sent_raw_parts, sent_tokens) of vaccinations already successfully reminded
+    for the given patient_id and scheduled_date_str across all dates.
+    """
+    sent_raw_parts = set()
+    sent_tokens = set()
+    if not patient_id or not scheduled_date_str:
+        return sent_raw_parts, sent_tokens
+
+    try:
+        logs = CommunicationLog.objects.filter(
+            patient_id=str(patient_id),
+            type="WhatsApp",
+            status="Success",
+        )
+        marker = f"due on {scheduled_date_str}"
+        prefix = "Vaccination Reminder for "
+        for lg in logs:
+            details = str(getattr(lg, "details", "") or "")
+            if marker in details and prefix in details:
+                try:
+                    part = details.split(prefix, 1)[1].split(f" {marker}", 1)[0].strip()
+                    if part:
+                        sent_raw_parts.add(part.lower())
+                        for token in part.split(","):
+                            cleaned = token.strip().lower()
+                            if cleaned:
+                                sent_tokens.add(cleaned)
+                except Exception:
+                    pass
+    except Exception as dup_ex:
+        logger.warning(f"Duplicate check warning: {str(dup_ex)}")
+
+    return sent_raw_parts, sent_tokens
+
+
+def _filter_unsent_vaccines(vaccine_names, sent_raw_parts, sent_tokens):
+    """Filter out vaccine names that were already reminded for the same date."""
+    if not vaccine_names:
+        return []
+    joined_lower = ", ".join(str(v).strip() for v in vaccine_names if str(v).strip()).lower()
+    if joined_lower and joined_lower in sent_raw_parts:
+        return []
+    unsent = []
+    for v in vaccine_names:
+        v_clean = str(v).strip()
+        if not v_clean:
+            continue
+        v_lower = v_clean.lower()
+        if v_lower in sent_raw_parts or v_lower in sent_tokens:
+            continue
+        unsent.append(v_clean)
+    return unsent
+
+
+def send_whatsapp_vaccination_reminder(
+    patient_id,
+    patient_name,
+    phone,
+    vaccine_names_str,
+    scheduled_date_str,
+    force=False,
+    created_by="system",
+    branch_code="SHB001",
+    hospital_code="SH001",
+):
     """
     Sends WhatsApp vaccination reminder using Botify API template.
     Template variables:
@@ -730,13 +849,34 @@ def send_whatsapp_vaccination_reminder(patient_id, patient_name, phone, vaccine_
       {{2}} = Vaccine Name(s)
       {{3}} = Scheduled Date
     Logs outcome in CommunicationLog model.
+    Prevents duplicate messages for the same patient, scheduled_date, and vaccination(s).
     """
+    actor = str(created_by or "system").strip() or "system"
+    b_code = str(branch_code or "SHB001").strip() or "SHB001"
+    h_code = str(hospital_code or "SH001").strip() or "SH001"
+
     clean_phone = re.sub(r'\D', '', str(phone or ''))
     if len(clean_phone) == 10:
         clean_phone = f"91{clean_phone}"
 
     template_name = get_vaccination_template_name()
     botify_apikey = (os.getenv("BOTIFY_API_KEY") or "").strip()
+
+    # Duplicate check by same patient_id + scheduled_date + vaccination(s)
+    if not force:
+        sent_raw_parts, sent_tokens = _get_already_sent_vaccines_for_date(patient_id, scheduled_date_str)
+        requested_list = [v.strip() for v in str(vaccine_names_str or "").split(",") if v.strip()]
+        if str(vaccine_names_str or "").strip().lower() in sent_raw_parts:
+            unsent_list = []
+        else:
+            unsent_list = _filter_unsent_vaccines(requested_list, sent_raw_parts, sent_tokens)
+
+        if not unsent_list:
+            msg = f"Reminder already sent for patient {patient_name} ({patient_id}) for {vaccine_names_str} due on {scheduled_date_str}"
+            logger.info(msg)
+            return {"success": False, "skipped": True, "message": msg}
+
+        vaccine_names_str = ", ".join(unsent_list)
 
     if not clean_phone or len(clean_phone) < 10:
         err_msg = f"Invalid mobile phone number: '{phone}' for patient {patient_name} ({patient_id})"
@@ -751,33 +891,13 @@ def send_whatsapp_vaccination_reminder(patient_id, patient_name, phone, vaccine_
                 status="Failed",
                 details=err_msg,
                 template_name=template_name,
-                created_by="system",
-                branch_code="SHB001",
-                hospital_code="SH001"
+                created_by=actor,
+                branch_code=b_code,
+                hospital_code=h_code
             )
         except Exception as log_ex:
             logger.error(f"Error logging failed CommunicationLog: {str(log_ex)}")
         return {"success": False, "error": err_msg}
-
-    # Duplicate check: check if already sent today for this patient_id, template_name, and status == 'Success'
-    if not force:
-        today_date = datetime.now().date()
-        start_of_today = datetime.combine(today_date, time.min)
-        end_of_today = datetime.combine(today_date, time.max)
-        try:
-            already_sent = CommunicationLog.objects.filter(
-                patient_id=str(patient_id),
-                template_name=template_name,
-                status="Success",
-                created_date__gte=start_of_today,
-                created_date__lte=end_of_today
-            ).exists()
-            if already_sent:
-                msg = f"Reminder already sent today for patient {patient_name} ({patient_id}) due on {scheduled_date_str}"
-                logger.info(msg)
-                return {"success": True, "skipped": True, "message": msg}
-        except Exception as dup_ex:
-            logger.warning(f"Duplicate check warning: {str(dup_ex)}")
 
     if botify_apikey.startswith("Bearer "):
         clean_api_key = botify_apikey[7:].strip()
@@ -890,9 +1010,9 @@ def send_whatsapp_vaccination_reminder(patient_id, patient_name, phone, vaccine_
             status=status_str,
             details=details_text,
             template_name=template_name,
-            created_by="system",
-            branch_code="SHB001",
-            hospital_code="SH001"
+            created_by=actor,
+            branch_code=b_code,
+            hospital_code=h_code
         )
 
         return {"success": is_success, "recipient": clean_phone, "response": response_json, "status_code": r.status_code}
@@ -910,23 +1030,30 @@ def send_whatsapp_vaccination_reminder(patient_id, patient_name, phone, vaccine_
                 status="Failed",
                 details=err_text,
                 template_name=template_name,
-                created_by="system",
-                branch_code="SHB001",
-                hospital_code="SH001"
+                created_by=actor,
+                branch_code=b_code,
+                hospital_code=h_code
             )
         except Exception:
             pass
         return {"success": False, "error": str(e)}
 
 
-def process_pending_vaccination_reminders(target_date=None, force=False, target_uhid=None):
+def process_pending_vaccination_reminders(
+    target_date=None,
+    force=False,
+    target_uhid=None,
+    created_by="system",
+    branch_code="SHB001",
+    hospital_code="SH001",
+):
     """
-    Finds active patient vaccination records where is_vaccination is False and vaccination_date is target_date (default: tomorrow).
+    Finds active patient vaccination records where is_vaccination is False and vaccination_date is target_date (default: tomorrow in IST).
     Optional target_uhid parameter allows sending for a single specific patient.
     Sends WhatsApp reminders via Botify API and stores details in CommunicationLog.
     """
     if not target_date:
-        target_date = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+        target_date = (datetime.now(IST_TZ) + timedelta(days=1)).strftime('%Y-%m-%d')
 
     client = None
     results = {
@@ -990,6 +1117,26 @@ def process_pending_vaccination_reminders(target_date=None, force=False, target_
                 patient_name = f"{sal} {fn} {ln}".strip() if (fn or ln) else uhid
 
                 phone = p_info.get("mobilePhone") or p_info.get("phone") or p_info.get("mothers_mobile_no") or ""
+                if not force:
+                    sent_raw_parts, sent_tokens = _get_already_sent_vaccines_for_date(uhid, target_date)
+                    unsent_vaccines = _filter_unsent_vaccines(vaccine_names, sent_raw_parts, sent_tokens)
+                    if not unsent_vaccines:
+                        results["reminders_skipped"] += 1
+                        results["details"].append({
+                            "uhid": uhid,
+                            "patient_name": patient_name,
+                            "phone": phone,
+                            "vaccines": vaccine_names,
+                            "status": "Skipped",
+                            "result": {
+                                "success": False,
+                                "skipped": True,
+                                "message": f"Reminder already sent for {', '.join(vaccine_names)} due on {target_date}",
+                            },
+                        })
+                        continue
+                    vaccine_names = unsent_vaccines
+
                 vaccine_names_str = ", ".join(vaccine_names)
 
                 res = send_whatsapp_vaccination_reminder(
@@ -998,7 +1145,10 @@ def process_pending_vaccination_reminders(target_date=None, force=False, target_
                     phone=phone,
                     vaccine_names_str=vaccine_names_str,
                     scheduled_date_str=target_date,
-                    force=force
+                    force=force,
+                    created_by=created_by,
+                    branch_code=branch_code,
+                    hospital_code=hospital_code,
                 )
 
                 if res.get("skipped"):
@@ -1044,7 +1194,7 @@ def preview_vaccination_reminders_view(request):
     try:
         date_param = request.data.get('date') or request.GET.get('date')
         if not date_param:
-            date_param = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+            date_param = (datetime.now(IST_TZ) + timedelta(days=1)).strftime('%Y-%m-%d')
 
         client, db = get_hms_db()
         master_coll = db['hospital_vaccinationMaster']
@@ -1055,8 +1205,6 @@ def preview_vaccination_reminders_view(request):
         master_map = {m["vaccination_id"]: m.get("vaccination_name", "") for m in masters if "vaccination_id" in m}
 
         records = list(vacc_coll.find({"is_active": True}))
-        template_name = get_vaccination_template_name()
-        today_date = datetime.now().date()
 
         preview_list = []
         uhid_list = []
@@ -1096,20 +1244,10 @@ def preview_vaccination_reminders_view(request):
                 patient_name = f"{sal} {fn} {ln}".strip() if (fn or ln) else uhid
                 phone = p_info.get("mobilePhone") or p_info.get("phone") or p_info.get("mothers_mobile_no") or ""
 
-                # Check if already sent today
-                already_sent = False
-                try:
-                    start_of_today = datetime.combine(today_date, time.min)
-                    end_of_today = datetime.combine(today_date, time.max)
-                    already_sent = CommunicationLog.objects.filter(
-                        patient_id=str(uhid),
-                        template_name=template_name,
-                        status="Success",
-                        created_date__gte=start_of_today,
-                        created_date__lte=end_of_today
-                    ).exists()
-                except Exception:
-                    pass
+                # Check if already sent for this scheduled date and vaccination(s)
+                sent_raw_parts, sent_tokens = _get_already_sent_vaccines_for_date(uhid, date_param)
+                unsent_vaccines = _filter_unsent_vaccines(vaccine_names, sent_raw_parts, sent_tokens)
+                already_sent = len(unsent_vaccines) == 0
 
                 preview_list.append({
                     "uhid": uhid,
@@ -1119,7 +1257,7 @@ def preview_vaccination_reminders_view(request):
                     "vaccine_names_str": ", ".join(vaccine_names),
                     "scheduled_date": date_param,
                     "already_sent": already_sent,
-                    "status_text": "Already Sent Today" if already_sent else "Ready to Send"
+                    "status_text": "Already Sent" if already_sent else "Ready to Send"
                 })
 
         if client:
@@ -1142,24 +1280,51 @@ def preview_vaccination_reminders_view(request):
 def send_vaccination_reminders_view(request):
     """
     API endpoint for manual sending of WhatsApp vaccination reminders.
-    Manual sends from the UI bypass duplicate checks (force=True by default).
+    Duplicate check is enforced by default (force=False) so the same patient,
+    scheduled date, and vaccination(s) are never sent twice.
     Query / Body params:
       - date: YYYY-MM-DD (default: tomorrow)
       - uhid: Single patient UHID (optional)
-      - force: true/false (defaults to True for manual API trigger)
+      - force: true/false (defaults to False)
     """
     try:
         date_param = request.data.get('date') or request.GET.get('date')
         uhid_param = request.data.get('uhid') or request.GET.get('uhid')
         raw_force = request.data.get('force') if request.data.get('force') is not None else request.GET.get('force')
-        
-        # Manual send from UI defaults to force=True (bypasses duplicate check) unless explicitly passed as 'false'
+
         if raw_force is not None:
             force_param = str(raw_force).lower() == 'true'
         else:
-            force_param = True
+            force_param = False
 
-        results = process_pending_vaccination_reminders(target_date=date_param, force=force_param, target_uhid=uhid_param)
+        employee_id = (
+            request.data.get("auth-user-id")
+            or request.headers.get("auth-user-id")
+            or request.headers.get("Auth-User-Id")
+            or request.data.get("employee_id")
+            or request.GET.get("employee_id")
+            or request.data.get("created_by")
+            or (str(request.user) if getattr(request, "user", None) and request.user.is_authenticated else None)
+            or "system"
+        )
+        branch_code = (
+            request.data.get("auth-branch-code")
+            or request.headers.get("Branch-Code")
+            or "SHB001"
+        )
+        hospital_code = (
+            request.data.get("auth-hospital-code")
+            or "SH001"
+        )
+
+        results = process_pending_vaccination_reminders(
+            target_date=date_param,
+            force=force_param,
+            target_uhid=uhid_param,
+            created_by=str(employee_id).strip() or "system",
+            branch_code=str(branch_code).strip() or "SHB001",
+            hospital_code=str(hospital_code).strip() or "SH001",
+        )
         return Response({"success": True, "data": results}, status=status.HTTP_200_OK)
     except Exception as e:
         logger.error(f"Error in send_vaccination_reminders_view: {str(e)}")
