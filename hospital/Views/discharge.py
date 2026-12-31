@@ -3983,9 +3983,47 @@ def search_discharge_patient(request):
             {"status": {"$in": ["Confirmed", "Scheduled"]}, "is_active": {"$ne": False}}
         )
         if surgery_q:
+            # Build lookup map of surgery prices from hospital_investigationprice (bill_type "2")
+            surg_price_map = {}
+            try:
+                for inv_doc in db["hospital_investigationprice"].find(
+                    {"billTypeNo": {"$regex": "^SUR", "$options": "i"}},
+                    {"billTypeNo": 1, "BillType": 1, "Items": 1, "_id": 0}
+                ):
+                    b_no = str(inv_doc.get("billTypeNo") or "").strip().upper()
+                    for it in (inv_doc.get("Items") or []):
+                        it_n = str(it.get("itemName") or "").strip().upper()
+                        if not it_n:
+                            continue
+                        p_val = 0.0
+                        # Check "2" first (Discharge Bill Type), then any numeric bill-type key (e.g. "57" for SUR01)
+                        candidate_keys = ["2"] + [str(k) for k in it.keys() if str(k).isdigit() and str(k) != "2"]
+                        for ck in candidate_keys:
+                            if ck not in it:
+                                continue
+                            raw_v = it.get(ck)
+                            cand_p = _to_float(raw_v.get("price")) if isinstance(raw_v, dict) else _to_float(raw_v)
+                            if cand_p > 0:
+                                p_val = cand_p
+                                break
+                        if b_no:
+                            surg_price_map[(b_no, it_n)] = p_val
+                        if it_n not in surg_price_map:
+                            surg_price_map[("", it_n)] = p_val
+            except Exception as _sp_err:
+                logger.warning("Failed loading surgery prices from hospital_investigationprice: %s", _sp_err)
+
             for doc in db["hospital_surgeryschedule"].find(surgery_q):
                 surg_name = doc.get("surgery_name") or "Surgery"
-                price     = _to_float(doc.get("rate") or doc.get("amount") or doc.get("total_amount") or doc.get("price") or 55000)
+                surg_btn = str(doc.get("billTypeNo") or "SUR01").strip().upper()
+                surg_key_name = str(surg_name).strip().upper()
+                explicit_price = _to_float(doc.get("rate") or doc.get("amount") or doc.get("total_amount") or doc.get("price") or 0)
+                if explicit_price > 0:
+                    price = explicit_price
+                else:
+                    price = surg_price_map.get((surg_btn, surg_key_name))
+                    if price is None:
+                        price = surg_price_map.get(("", surg_key_name), 0.0)
                 qty       = int(doc.get("quantity", 1) or 1)
                 disc      = _to_float(doc.get("discount", 0))
                 amt       = _to_float(doc.get("amount")) or max(0.0, price * qty - disc)
