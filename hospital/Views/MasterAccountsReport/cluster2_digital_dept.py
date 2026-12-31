@@ -858,12 +858,31 @@ def doctor_revenue_report_api(request):
                 "bill_type": 1, "outlet_code": 1
             }))
 
-        with ThreadPoolExecutor(max_workers=6) as executor:
+        def _fetch_feecuts():
+            f_str_iso = f_dt_utc.strftime("%Y-%m-%dT%H:%M:%S")
+            t_str_iso = t_dt_utc.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+            fc_q = {
+                "is_active": {"$ne": False},
+                "status": {"$regex": "^approved$", "$options": "i"},
+                "$or": [
+                    {"date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                    {"date": {"$gte": f_str_iso, "$lte": t_str_iso}},
+                    {"date": None, "approved_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                    {"date": {"$exists": False}, "approved_date": {"$gte": f_dt_utc, "$lte": t_dt_utc}},
+                ],
+            }
+            return list(db["hospital_doctorfeecuts"].find(fc_q, {
+                "ip_number": 1, "uhid": 1, "date": 1, "approved_date": 1,
+                "status": 1, "doctor_breakdown": 1, "outlet_code": 1
+            }))
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
             f_bt = executor.submit(_fetch_billtypes)
             f_b = executor.submit(_fetch_billing)
             f_i = executor.submit(_fetch_invest)
             f_d = executor.submit(_fetch_discharge)
             f_p = executor.submit(_fetch_pharmacy)
+            f_fc = executor.submit(_fetch_feecuts)
             f_grn = executor.submit(_get_grn_cost_maps, db, is_refresh)
             f_doc = executor.submit(_get_doctor_map, g_db, is_refresh)
 
@@ -872,17 +891,52 @@ def doctor_revenue_report_api(request):
             invest_docs = f_i.result()
             discharge_docs = f_d.result()
             pharm_docs = f_p.result()
+            feecut_docs = f_fc.result()
             batch_cost_map, item_cost_map = f_grn.result()
             doctor_map = f_doc.result()
+
+        # Index discharge bills by ip_number and fetch any missing ones referenced by feecuts
+        dis_by_ip = {}
+        for d in discharge_docs:
+            ip_k = str(d.get("ipNumber") or d.get("ip_number") or "").strip()
+            if ip_k and ip_k not in dis_by_ip:
+                dis_by_ip[ip_k] = d
+
+        missing_fc_ips = list({
+            str(fc.get("ip_number") or "").strip()
+            for fc in feecut_docs
+            if str(fc.get("ip_number") or "").strip() and str(fc.get("ip_number") or "").strip() not in dis_by_ip
+        })
+        if missing_fc_ips:
+            for d in db["hospital_dischargebilling"].find(
+                {
+                    "$or": [{"ipNumber": {"$in": missing_fc_ips}}, {"ip_number": {"$in": missing_fc_ips}}],
+                    "is_cancelled": {"$ne": True},
+                    "status": {"$nin": ["Estimate", "Cancelled"]},
+                },
+                {
+                    "bill_no": 1, "insurance_bill_number": 1, "sh_bill_no": 1,
+                    "bill_date": 1, "discharge_date": 1, "uhid": 1, "ipNumber": 1, "ip_number": 1,
+                    "patient_name": 1, "patientname": 1, "payment_method": 1, "payment_mode": 1,
+                    "payment_details": 1, "company_name": 1, "customer_type": 1,
+                    "is_insurance_bill": 1, "outlet_code": 1
+                }
+            ).sort([("discharge_id", -1), ("_id", -1)]):
+                ip_k = str(d.get("ipNumber") or d.get("ip_number") or "").strip()
+                if ip_k and ip_k not in dis_by_ip:
+                    dis_by_ip[ip_k] = d
 
         # Resolve admissions for discharge bills (doctor & company) and patients for names/company
         ip_numbers = list({
             str(d.get("ipNumber") or d.get("ip_number") or "").strip()
             for d in discharge_docs if (d.get("ipNumber") or d.get("ip_number"))
+        } | {
+            str(fc.get("ip_number") or "").strip()
+            for fc in feecut_docs if fc.get("ip_number")
         })
         all_uhids = list({
             str(doc.get("uhid") or "").strip()
-            for col_docs in (billing_docs, invest_docs, discharge_docs, pharm_docs)
+            for col_docs in (billing_docs, invest_docs, discharge_docs, pharm_docs, feecut_docs, dis_by_ip.values())
             for doc in col_docs if doc.get("uhid")
         })
 
@@ -1082,6 +1136,67 @@ def doctor_revenue_report_api(request):
                 "total": round(amt - pv, 2),
                 "payment_mode_company": pm_comp,
             })
+
+        # 5. hospital_doctorfeecuts (Approved Surgery / Anaesthesia Doctor Fees)
+        for fc in feecut_docs:
+            ip_no = str(fc.get("ip_number") or "").strip()
+            dis = dis_by_ip.get(ip_no, {})
+            adm = adm_map.get(ip_no, {})
+            if outlet_code.lower() != "all":
+                fc_outlet = str(dis.get("outlet_code") or fc.get("outlet_code") or "").strip()
+                if not fc_outlet or fc_outlet.lower() != outlet_code.lower():
+                    continue
+
+            uhid = str(fc.get("uhid") or dis.get("uhid") or "").strip()
+            pat_name, pat_comp = _resolve_patient(
+                uhid,
+                dis.get("patient_name") or dis.get("patientname") or adm.get("patient_name") or adm.get("patientname")
+            )
+            comp = str(dis.get("company_name") or adm.get("insurance_company") or adm.get("company_name") or pat_comp or "").strip()
+            pm_comp = _format_payment_mode_company(
+                dis.get("payment_method") or dis.get("payment_mode"),
+                dis.get("payment_details"),
+                comp,
+                is_insurance=bool(dis.get("is_insurance_bill") or str(dis.get("customer_type") or "").upper() == "INSURANCE")
+            )
+            dt_ist = to_ist(fc.get("date") or fc.get("approved_date") or dis.get("bill_date") or dis.get("discharge_date"))
+            bill_no = str(dis.get("bill_no") or ip_no).strip()
+            sh_bill_no = str(dis.get("sh_bill_no") or dis.get("insurance_bill_number") or "").strip()
+
+            for entry in (fc.get("doctor_breakdown") or []):
+                if not isinstance(entry, dict):
+                    continue
+                doc_id = str(entry.get("doctor_id") or "").strip()
+                approved_amt = clean_num(entry.get("approved_amount"))
+                if not doc_id or approved_amt <= 0:
+                    continue
+
+                role_u = str(entry.get("role") or "").strip().upper()
+                if "ANAES" in role_u or "ANAS" in role_u:
+                    fc_cat = "ANAESTHESIA"
+                elif "SURG" in role_u:
+                    fc_cat = "SURGERY"
+                elif role_u:
+                    fc_cat = role_u if role_u.endswith("FEE") else f"{role_u} FEE"
+                else:
+                    fc_cat = "DOCTOR FEE"
+
+                doc_name = _resolve_doc_name(doc_id, doctor_map)
+                raw_rows.append({
+                    "doctor_id": doc_id,
+                    "doctor_name": doc_name,
+                    "category": fc_cat,
+                    "bill_date": dt_ist.strftime("%d/%m/%Y") if isinstance(dt_ist, datetime) else "",
+                    "_sort_dt": dt_ist.strftime("%Y-%m-%d %H:%M:%S") if isinstance(dt_ist, datetime) else "",
+                    "bill_number": bill_no,
+                    "sh_bill_no": sh_bill_no,
+                    "op_number": uhid,
+                    "patient_name": pat_name.upper(),
+                    "bill_amount": round(approved_amt, 2),
+                    "purchase_value": 0.0,
+                    "total": round(approved_amt, 2),
+                    "payment_mode_company": pm_comp,
+                })
 
         # Collect distinct filter options before applying user filters
         doctors_opt_map = {}
