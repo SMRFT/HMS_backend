@@ -718,6 +718,7 @@ urlpatterns = [
     path('stores-opening-stock-report/', stores.stores_opening_stock_report, name='stores_opening_stock_report'),
     path('stores-item-master-stock-report/', stores.stores_item_master_stock_report, name='stores_item_master_stock_report'),
     path('outlet-wise-stock-report/', outlet_stock_report.outlet_wise_stock_report, name='outlet_wise_stock_report'),
+    path('outlet-stock-purchase-history/', inventory.pharmacy_item_purchase_history, name='outlet_stock_purchase_history'),
     path('stores-rack-classification/', stores.stores_item_rack_update, name='stores_item_rack_update'),
 
 
@@ -759,6 +760,8 @@ urlpatterns = [
     path("update_diagnosis/<int:diagnostics_id>/", surgeryschedule.update_diagnosis, name='update_diagnosis'),
     path("delete_diagnosis/<int:diagnostics_id>/", surgeryschedule.delete_diagnosis, name='delete_diagnosis'),    
     path("get_ot_medicine_ward_requests/", surgeryschedule.get_ot_medicine_ward_requests, name="get_ot_medicine_ward_requests"),
+    path("get_ot_lab_pending_requests/", surgeryschedule.get_ot_lab_pending_requests, name="get_ot_lab_pending_requests"),
+    path("get_ot_implant_pending_requests/", surgeryschedule.get_ot_implant_pending_requests, name="get_ot_implant_pending_requests"),
     path('get_pharmacy_items/', surgeryschedule.get_pharmacy_items, name='get_pharmacy_items'),
     path('get_medicine_packages/', surgeryschedule.get_medicine_packages, name='get_medicine_packages'),
     path("save_ot_medicine_ward_request/", surgeryschedule.save_ot_medicine_ward_request, name="save_ot_medicine_ward_request"),

@@ -600,7 +600,9 @@ class SurgeryScheduleWriteSerializer(serializers.ModelSerializer):
     class Meta:
         model  = SurgerySchedule
         fields = [
+            "uhid",
             "ip_number",
+            "ipop_type",
             "ot_id",
             "billTypeNo",
             "surgery_category",
@@ -629,9 +631,24 @@ class SurgeryScheduleWriteSerializer(serializers.ModelSerializer):
 
     # ── Field-level validation ─────────────────────────────────────────────
     def validate_ip_number(self, value):
-        if not value or not value.strip():
-            raise serializers.ValidationError("IP Number is required.")
-        return value.strip()
+        return (value or "").strip()
+
+    def validate_uhid(self, value):
+        return (value or "").strip()
+
+    def validate_ipop_type(self, value):
+        val = str(value or "").strip().upper()
+        if val in ("IP", "OP"):
+            return val
+        return "IP"
+
+    def validate_surgery_type(self, value):
+        val = str(value or "").strip()
+        if not val:
+            raise serializers.ValidationError("Surgery Type (Major / Minor) is required.")
+        if val not in ("Major", "Minor"):
+            raise serializers.ValidationError("Surgery Type must be Major or Minor.")
+        return val
 
     def validate_ot_id(self, value):
         if not value or not value.strip():
@@ -640,19 +657,8 @@ class SurgeryScheduleWriteSerializer(serializers.ModelSerializer):
 
     def validate_billTypeNo(self, value):
         if not value or not value.strip():
-            raise serializers.ValidationError("Surgery Type is required.")
+            raise serializers.ValidationError("Category is required.")
         return value.strip()
-
-    def validate(self, attrs):
-        attrs = super().validate(attrs)
-        bt = str(attrs.get("billTypeNo") or "").strip().upper()
-        if not self.partial and not bt:
-            raise serializers.ValidationError({"billTypeNo": "Surgery Type is required."})
-        if bt == "CAT01" or "CATH" in bt:
-            attrs["surgery_category"] = "Cath Lab"
-        elif bt == "SUR01" or "SUR" in bt:
-            attrs["surgery_category"] = "Surgery"
-        return attrs
 
     def validate_surgery_name(self, value):
         if not value or not value.strip():
@@ -694,6 +700,63 @@ class SurgeryScheduleWriteSerializer(serializers.ModelSerializer):
 
     # ── Object-level validation ────────────────────────────────────────────
     def validate(self, attrs):
+        attrs = super().validate(attrs)
+        s_type = str(
+            attrs.get("surgery_type")
+            or (self.instance.surgery_type if self.instance else "")
+            or ""
+        ).strip()
+        if not self.partial and s_type not in ("Major", "Minor"):
+            raise serializers.ValidationError(
+                {"surgery_type": "Surgery Type (Major / Minor) is required."}
+            )
+
+        raw_ipop = str(
+            attrs.get("ipop_type")
+            or (self.instance.ipop_type if self.instance else "")
+            or "IP"
+        ).strip().upper()
+        if s_type == "Major":
+            raw_ipop = "IP"
+        elif raw_ipop not in ("IP", "OP"):
+            raw_ipop = "IP"
+        attrs["ipop_type"] = raw_ipop
+
+        ip_num = str(
+            attrs.get("ip_number")
+            if "ip_number" in attrs
+            else ((self.instance.ip_number if self.instance else "") or "")
+        ).strip()
+        uhid_val = str(
+            attrs.get("uhid")
+            if "uhid" in attrs
+            else ((self.instance.uhid if self.instance else "") or "")
+        ).strip()
+
+        if raw_ipop == "OP":
+            if not self.partial and not uhid_val:
+                raise serializers.ValidationError({"uhid": "UHID is required for OP patients."})
+            attrs["ip_number"] = ""
+        else:
+            if not self.partial and not ip_num:
+                raise serializers.ValidationError({"ip_number": "IP Number is required for IP patients."})
+
+        bt = str(
+            attrs.get("billTypeNo")
+            or (self.instance.billTypeNo if self.instance else "")
+            or ""
+        ).strip().upper()
+        if not self.partial and not bt:
+            raise serializers.ValidationError({"billTypeNo": "Category is required."})
+        if bt == "CAT01" or "CATH" in bt:
+            attrs["surgery_category"] = "Cath Lab"
+        elif bt == "SUR01" or "SUR" in bt:
+            attrs["surgery_category"] = "Surgery"
+        elif not attrs.get("surgery_category"):
+            cat_u = str(attrs.get("surgery_category") or "").upper()
+            if "CATH" in cat_u:
+                attrs["surgery_category"] = "Cath Lab"
+
         start = attrs.get("startTime")
         end   = attrs.get("endTime")
         if start and end and end <= start:
