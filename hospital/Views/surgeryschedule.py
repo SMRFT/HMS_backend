@@ -5,8 +5,8 @@ from ..serializers import SurgeryScheduleSerializer, SurgeryScheduleWriteSeriali
 from pyauth.auth import HasRoleAndDataPermission
 from django.utils import timezone
 from django.db import connections
-import traceback, json, re, requests, logging
-from datetime import datetime, date as date_type
+import traceback, json, re, requests, logging, hashlib
+from datetime import datetime, date as date_type, timedelta
 import os
 
 from pymongo import MongoClient
@@ -793,6 +793,8 @@ def update_surgery_schedule(request):
         if not schedule.is_active:
             return Response({"success": False, "message": "Record not found"}, status=404)
 
+        _seed_legacy_whatsapp_signatures_if_missing(schedule)
+
         payload = dict(request.data)
         if not payload.get("uhid") and payload.get("uhid_no"):
             payload["uhid"] = payload.get("uhid_no")
@@ -856,6 +858,76 @@ def cancel_surgery_schedule(request):
         )
 
 
+def _normalize_sched_date(val) -> str:
+    if val is None or val == "":
+        return ""
+    if isinstance(val, (datetime, date_type)):
+        return val.strftime("%Y-%m-%d")
+    s = str(val).strip()
+    if "T" in s:
+        s = s.split("T", 1)[0]
+    if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+        return s[:10]
+    return s
+
+
+def _find_duplicate_surgery_schedule(
+    ip_number: str,
+    uhid: str,
+    eff_date,
+    surgery_name: str,
+    exclude_ref: str = None,
+    statuses=("Confirmed", "Completed"),
+):
+    """Return matching active schedule doc for same patient + effective date + surgery_name, if any."""
+    norm_ip = str(ip_number or "").strip()
+    norm_uhid = str(uhid or "").strip()
+    norm_date = _normalize_sched_date(eff_date)
+    norm_surgery = re.sub(r"\s+", " ", str(surgery_name or "").strip()).lower()
+
+    if not norm_date or not norm_surgery:
+        return None
+
+    if norm_ip:
+        patient_filter = {"ip_number": norm_ip}
+    elif norm_uhid:
+        patient_filter = {"uhid": norm_uhid}
+    else:
+        return None
+
+    query = {**patient_filter, "is_active": {"$ne": False}}
+    projection = {
+        "reference_no": 1,
+        "ip_number": 1,
+        "uhid": 1,
+        "scheduled_date": 1,
+        "postponed_date": 1,
+        "rescheduled_date": 1,
+        "surgery_name": 1,
+        "status": 1,
+    }
+    allowed_statuses = set(statuses) if statuses else None
+
+    for doc in hms_db["hospital_surgeryschedule"].find(query, projection):
+        doc_ref = str(doc.get("reference_no") or "").strip()
+        if exclude_ref and doc_ref == str(exclude_ref).strip():
+            continue
+        doc_status = str(doc.get("status") or "").strip()
+        if doc_status == "Cancelled":
+            continue
+        if allowed_statuses is not None and doc_status not in allowed_statuses:
+            continue
+        doc_surgery = re.sub(r"\s+", " ", str(doc.get("surgery_name") or "").strip()).lower()
+        if doc_surgery != norm_surgery:
+            continue
+        doc_date = _normalize_sched_date(
+            doc.get("rescheduled_date") or doc.get("postponed_date") or doc.get("scheduled_date")
+        )
+        if doc_date == norm_date:
+            return doc
+    return None
+
+
 @api_view(["PATCH"])
 @permission_classes([HasRoleAndDataPermission])
 def update_schedule_status(request):
@@ -872,6 +944,8 @@ def update_schedule_status(request):
 
         if not schedule.is_active:
             return Response({"success": False, "message": "Record not found"}, status=404)
+
+        _seed_legacy_whatsapp_signatures_if_missing(schedule)
 
         new_status = request.data.get("status", "").strip()
         allowed    = ["Scheduled", "Confirmed", "Completed", "Postponed", "Rescheduled", "Cancelled"]
@@ -940,6 +1014,33 @@ def update_schedule_status(request):
                         staff_val.append({"title": title, "employee_id": eid})
 
         if new_status == "Confirmed":
+            eff_date = (
+                getattr(schedule, "rescheduled_date", None)
+                or getattr(schedule, "postponed_date", None)
+                or getattr(schedule, "scheduled_date", None)
+            )
+            dup_doc = _find_duplicate_surgery_schedule(
+                ip_number=getattr(schedule, "ip_number", ""),
+                uhid=getattr(schedule, "uhid", ""),
+                eff_date=eff_date,
+                surgery_name=getattr(schedule, "surgery_name", ""),
+                exclude_ref=schedule.reference_no,
+                statuses=("Confirmed", "Completed"),
+            )
+            if dup_doc:
+                dup_ref = dup_doc.get("reference_no") or ""
+                dup_date = _normalize_sched_date(eff_date)
+                return Response(
+                    {
+                        "success": False,
+                        "message": (
+                            f"Duplicate schedule: Patient already has a {dup_doc.get('status') or 'Confirmed'} "
+                            f"schedule ({dup_ref}) for '{schedule.surgery_name}' on {dup_date}."
+                        ),
+                    },
+                    status=400,
+                )
+
             eff_staff = staff_val if "assigned_staff" in request.data else (schedule.assigned_staff or [])
             titles = {s.get("title") for s in eff_staff if isinstance(s, dict)}
             is_cath_cat = (
@@ -1040,85 +1141,192 @@ def _extract_all_doctor_ids(schedule) -> set:
     return {did for did in doc_ids if did}
 
 
+def _build_ot_whatsapp_notifications(schedule):
+    """Build deterministic template metadata and per-doctor payload hashes for a schedule."""
+    doc_ids = sorted(_extract_all_doctor_ids(schedule))
+    if not doc_ids:
+        return None, None, []
+
+    profiles = list(profile_collection.find({"employeeId": {"$in": doc_ids}}))
+    profile_map = {str(p.get("employeeId")): p for p in profiles if p.get("employeeId")}
+
+    patient_name = ""
+    if schedule.ip_number:
+        try:
+            pt_info = _bulk_get_patient_info({schedule.ip_number})
+            patient_name = pt_info.get(schedule.ip_number, {}).get("patient_name") or ""
+        except Exception:
+            pass
+    if not patient_name:
+        patient_name = schedule.ip_number or getattr(schedule, "uhid", None) or "—"
+
+    surgery_name = str(schedule.surgery_name or "—").strip() or "—"
+
+    def _format_time_ampm(time_val):
+        if not time_val:
+            return "--:--"
+        if isinstance(time_val, datetime):
+            return time_val.strftime("%I:%M %p")
+        s = str(time_val).strip()
+        m = re.search(r'(?:^|[T\s])(\d{2}:\d{2})', s)
+        t_str = m.group(1) if m else s[:5]
+        try:
+            dt = datetime.strptime(t_str, "%H:%M")
+            return dt.strftime("%I:%M %p")
+        except Exception:
+            return t_str
+
+    def _fmt_dt(d_val, s_val, e_val):
+        d_str = _normalize_sched_date(d_val)
+        s_str = _format_time_ampm(s_val)
+        e_str = _format_time_ampm(e_val)
+        if d_str:
+            return f"{d_str} ({s_str} - {e_str})"
+        return "N/A"
+
+    if schedule.status == "Rescheduled" or schedule.is_rescheduled:
+        template_name = (os.getenv("BOTIFY_OT_RESCHEDULE_TEMPLATE_NAME") or "sh_ot_reschedule").strip()
+        if schedule.postponed_date:
+            prev_dt_str = _fmt_dt(schedule.postponed_date, schedule.post_startTime, schedule.post_endTime)
+        else:
+            prev_dt_str = _fmt_dt(schedule.scheduled_date, schedule.startTime, schedule.endTime)
+        revised_dt_str = _fmt_dt(schedule.rescheduled_date, schedule.rescheduled_startTime, schedule.rescheduled_endTime)
+        reason_str = str(schedule.rescheduled_remarks or schedule.remarks or "N/A").strip()
+        template_type = "reschedule"
+    elif schedule.status == "Postponed" or schedule.is_postponed:
+        template_name = (os.getenv("BOTIFY_OT_POST_SCHEDULE_TEMPLATE_NAME") or "sh_ot_post_schedule").strip()
+        prev_dt_str = _fmt_dt(schedule.scheduled_date, schedule.startTime, schedule.endTime)
+        revised_dt_str = _fmt_dt(schedule.postponed_date, schedule.post_startTime, schedule.post_endTime)
+        reason_str = str(schedule.postponed_remarks or schedule.remarks or "N/A").strip()
+        template_type = "postponed"
+    else:
+        template_name = (os.getenv("BOTIFY_OT_SCHEDULE_TEMPLATE_NAME") or "sh_ot_schedule").strip()
+        date_str = _normalize_sched_date(schedule.scheduled_date)
+        date_time_str = _fmt_dt(schedule.scheduled_date, schedule.startTime, schedule.endTime)
+        template_type = "initial"
+
+    items = []
+    for doc_id in doc_ids:
+        doc_profile = profile_map.get(doc_id)
+        if not doc_profile:
+            items.append((doc_id, str(doc_id), "N/A", [], None, f"Doctor profile not found for ID: {doc_id} in Global profile collection"))
+            continue
+
+        phone = doc_profile.get("mobileNumber") or doc_profile.get("phoneNumber") or doc_profile.get("guardianNumber")
+        doc_name = doc_profile.get("employeeName") or str(doc_id)
+        if not phone:
+            items.append((doc_id, doc_name, "N/A", [], None, f"Mobile number missing in Global profile for Dr. {doc_name} ({doc_id})"))
+            continue
+
+        clean_phone = re.sub(r'\D', '', str(phone))
+        if len(clean_phone) == 10:
+            clean_phone = f"91{clean_phone}"
+
+        if template_type in ["reschedule", "postponed"]:
+            template_data = [
+                str(doc_name),
+                str(patient_name),
+                str(surgery_name),
+                str(prev_dt_str),
+                str(reason_str),
+                str(revised_dt_str),
+            ]
+        else:
+            template_data = [
+                str(doc_name),
+                str(date_str),
+                str(patient_name),
+                str(surgery_name),
+                str(date_time_str),
+            ]
+
+        sig_src = json.dumps(
+            {
+                "doc_id": str(doc_id),
+                "phone": str(clean_phone),
+                "template_name": str(template_name),
+                "template_type": str(template_type),
+                "template_data": [str(x) for x in template_data],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        payload_hash = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()
+        items.append((doc_id, doc_name, clean_phone, template_data, payload_hash, None))
+
+    return template_name, template_type, items
+
+
+def _seed_legacy_whatsapp_signatures_if_missing(schedule) -> dict:
+    """For legacy Confirmed schedules lacking stored hashes, infer them from matching communication logs."""
+    try:
+        ref_no = str(getattr(schedule, "reference_no", "") or "").strip()
+        if not ref_no:
+            return {}
+        sched_doc = hms_db["hospital_surgeryschedule"].find_one(
+            {"reference_no": ref_no},
+            {"whatsapp_sent_signatures": 1, "lastmodified_date": 1},
+        )
+        existing = dict((sched_doc or {}).get("whatsapp_sent_signatures") or {})
+        if existing or str(getattr(schedule, "status", "") or "").strip() != "Confirmed":
+            return existing
+
+        prev_lmd = (sched_doc or {}).get("lastmodified_date") or getattr(schedule, "lastmodified_date", None)
+        if not isinstance(prev_lmd, datetime):
+            return existing
+        prev_lmd_naive = prev_lmd.replace(tzinfo=None)
+
+        template_name, _, items = _build_ot_whatsapp_notifications(schedule)
+        if not template_name:
+            return existing
+
+        seeded = {}
+        win_start = prev_lmd_naive - timedelta(seconds=60)
+        win_end = prev_lmd_naive + timedelta(seconds=300)
+        for doc_id, _, clean_phone, _, payload_hash, err in items:
+            if err or not payload_hash:
+                continue
+            matched_log = hms_db["hospital_communicationlog"].find_one(
+                {
+                    "patient_id": str(doc_id),
+                    "template_name": template_name,
+                    "recipient": str(clean_phone),
+                    "status": "Success",
+                    "created_date": {"$gte": win_start, "$lte": win_end},
+                },
+                {"_id": 1},
+            )
+            if matched_log:
+                seeded[str(doc_id)] = payload_hash
+
+        if seeded:
+            hms_db["hospital_surgeryschedule"].update_one(
+                {"reference_no": ref_no},
+                {"$set": {"whatsapp_sent_signatures": seeded}},
+            )
+        return seeded
+    except Exception:
+        return {}
+
+
 def send_ot_schedule_whatsapp_to_doctors(schedule):
     """
-    Sends WhatsApp notifications to all assigned doctors/anaesthetists using appropriate Botify templates:
-    1. If Rescheduled: BOTIFY_OT_RESCHEDULE_TEMPLATE_NAME (default: sh_ot_reschedule)
-       Params: [doc_name, patient_name, surgery_name, prev_date_time, reason, revised_date_time]
-    2. If Postponed: BOTIFY_OT_POST_SCHEDULE_TEMPLATE_NAME (default: sh_ot_post_schedule)
-       Params: [doc_name, patient_name, surgery_name, prev_date_time, reason, revised_date_time]
-    3. Initial Scheduled: BOTIFY_OT_SCHEDULE_TEMPLATE_NAME (default: sh_ot_schedule)
-       Params: [doc_name, date_str, patient_name, surgery_name, date_time_str]
+    Sends WhatsApp notifications to all assigned doctors/anaesthetists using appropriate Botify templates,
+    skipping any recipient whose exact template payload was already sent (prevents duplicate messages when
+    a schedule is reverted/re-confirmed or unchanged).
     """
     try:
-        doc_ids = _extract_all_doctor_ids(schedule)
-        if not doc_ids:
+        template_name, template_type, items = _build_ot_whatsapp_notifications(schedule)
+        if not items:
             print(f"[WhatsApp OT] No doctor IDs found in schedule {schedule.reference_no}")
             return {"success": False, "error": "No doctor IDs specified"}
 
-        # Fetch doctor profiles from Global.backend_diagnostics_profile
-        global_client = MongoClient(os.getenv("GLOBAL_DB_HOST"))
-        global_db = global_client["Global"]
-        profile_col = global_db["backend_diagnostics_profile"]
-        profiles = list(profile_col.find({"employeeId": {"$in": list(doc_ids)}}))
-        global_client.close()
-
-        profile_map = {str(p.get("employeeId")): p for p in profiles if p.get("employeeId")}
-
-        # Resolve Patient Name
-        patient_name = ""
-        if schedule.ip_number:
-            try:
-                pt_info = _bulk_get_patient_info({schedule.ip_number})
-                patient_name = pt_info.get(schedule.ip_number, {}).get("patient_name") or ""
-            except Exception:
-                pass
-        if not patient_name:
-            patient_name = schedule.ip_number or "—"
-
-        surgery_name = schedule.surgery_name or "—"
-
-        def _format_time_ampm(time_val):
-            if not time_val:
-                return "--:--"
-            t_str = str(time_val)[:5]
-            try:
-                dt = datetime.strptime(t_str, "%H:%M")
-                return dt.strftime("%I:%M %p")
-            except Exception:
-                return t_str
-
-        def _fmt_dt(d_val, s_val, e_val):
-            d_str = str(d_val).split("T")[0] if d_val else ""
-            s_str = _format_time_ampm(s_val)
-            e_str = _format_time_ampm(e_val)
-            if d_str:
-                return f"{d_str} ({s_str} - {e_str})"
-            return "N/A"
-
-        # Determine template type based on current status and flags
-        if schedule.status == "Rescheduled" or schedule.is_rescheduled:
-            template_name = (os.getenv("BOTIFY_OT_RESCHEDULE_TEMPLATE_NAME") or "sh_ot_reschedule").strip()
-            if schedule.postponed_date:
-                prev_dt_str = _fmt_dt(schedule.postponed_date, schedule.post_startTime, schedule.post_endTime)
-            else:
-                prev_dt_str = _fmt_dt(schedule.scheduled_date, schedule.startTime, schedule.endTime)
-            revised_dt_str = _fmt_dt(schedule.rescheduled_date, schedule.rescheduled_startTime, schedule.rescheduled_endTime)
-            reason_str = str(schedule.rescheduled_remarks or schedule.remarks or "N/A").strip()
-            template_type = "reschedule"
-
-        elif schedule.status == "Postponed" or schedule.is_postponed:
-            template_name = (os.getenv("BOTIFY_OT_POST_SCHEDULE_TEMPLATE_NAME") or "sh_ot_post_schedule").strip()
-            prev_dt_str = _fmt_dt(schedule.scheduled_date, schedule.startTime, schedule.endTime)
-            revised_dt_str = _fmt_dt(schedule.postponed_date, schedule.post_startTime, schedule.post_endTime)
-            reason_str = str(schedule.postponed_remarks or schedule.remarks or "N/A").strip()
-            template_type = "postponed"
-
-        else:
-            template_name = (os.getenv("BOTIFY_OT_SCHEDULE_TEMPLATE_NAME") or "sh_ot_schedule").strip()
-            date_str = str(schedule.scheduled_date).split("T")[0] if schedule.scheduled_date else ""
-            date_time_str = _fmt_dt(schedule.scheduled_date, schedule.startTime, schedule.endTime)
-            template_type = "initial"
+        ref_no = str(getattr(schedule, "reference_no", "") or "").strip()
+        sched_doc = hms_db["hospital_surgeryschedule"].find_one(
+            {"reference_no": ref_no},
+            {"whatsapp_sent_signatures": 1},
+        )
+        existing_sigs = dict((sched_doc or {}).get("whatsapp_sent_signatures") or {})
 
         botify_apikey = (os.getenv("BOTIFY_API_KEY") or "").strip()
         if botify_apikey.startswith("Bearer "):
@@ -1134,12 +1342,12 @@ def send_ot_schedule_whatsapp_to_doctors(schedule):
 
         sender_number = os.getenv("WHATSAPP_SENDER_NUMBER", "WhatsApp API")
 
-        def _log_to_db(doc_id, doc_name, phone_val, status_val, details_val):
+        def _log_to_db(doc_id, doc_name, phone_val, status_val, details_val, payload_hash=None):
             try:
                 last_doc = hms_db["hospital_communicationlog"].find_one({"id": {"$exists": True, "$type": "number"}}, sort=[("id", -1)])
                 next_id = (int(last_doc["id"]) + 1) if (last_doc and isinstance(last_doc.get("id"), (int, float))) else 1
 
-                hms_db["hospital_communicationlog"].insert_one({
+                log_doc = {
                     "id": next_id,
                     "patient_id": str(doc_id or ""),
                     "patient_name": str(doc_name or ""),
@@ -1149,53 +1357,52 @@ def send_ot_schedule_whatsapp_to_doctors(schedule):
                     "status": status_val,
                     "details": details_val,
                     "template_name": template_name,
+                    "reference_no": ref_no,
                     "created_by": "system",
                     "created_date": timezone.now(),
                     "branch_code": getattr(schedule, "branch_code", None) or "SHB001",
                     "hospital_code": getattr(schedule, "hospital_code", None) or "SH001"
-                })
+                }
+                if payload_hash:
+                    log_doc["payload_hash"] = payload_hash
+                hms_db["hospital_communicationlog"].insert_one(log_doc)
             except Exception as log_ex:
                 print(f"[WhatsApp OT] Direct PyMongo logging failed: {log_ex}")
 
         results = []
-        for doc_id in doc_ids:
-            doc_profile = profile_map.get(doc_id)
-            if not doc_profile:
-                msg = f"Doctor profile not found for ID: {doc_id} in Global profile collection"
-                print(f"[WhatsApp OT] {msg}")
-                _log_to_db(doc_id, str(doc_id), "N/A", "Failed", msg)
+        for doc_id, doc_name, clean_phone, template_data, payload_hash, err in items:
+            if err:
+                print(f"[WhatsApp OT] {err}")
+                _log_to_db(doc_id, doc_name, clean_phone, "Failed", err)
                 continue
 
-            phone = doc_profile.get("mobileNumber") or doc_profile.get("phoneNumber") or doc_profile.get("guardianNumber")
-            doc_name = doc_profile.get("employeeName") or str(doc_id)
-
-            if not phone:
-                msg = f"Mobile number missing in Global profile for Dr. {doc_name} ({doc_id})"
-                print(f"[WhatsApp OT] {msg}")
-                _log_to_db(doc_id, doc_name, "N/A", "Failed", msg)
+            # Deduplicate: skip if exact notification content was already sent successfully
+            already_on_schedule = existing_sigs.get(str(doc_id)) == payload_hash
+            already_in_log = already_on_schedule or (
+                hms_db["hospital_communicationlog"].find_one(
+                    {
+                        "patient_id": str(doc_id),
+                        "template_name": template_name,
+                        "status": "Success",
+                        "payload_hash": payload_hash,
+                    },
+                    {"_id": 1},
+                )
+                is not None
+            )
+            if already_in_log:
+                print(
+                    f"[WhatsApp OT ({template_type})] Skipping duplicate notification for "
+                    f"Dr. {doc_name} ({clean_phone}) on {ref_no} (unchanged details)"
+                )
+                results.append({
+                    "doctor_id": doc_id,
+                    "doctor_name": doc_name,
+                    "success": True,
+                    "skipped": True,
+                    "reason": "Duplicate notification skipped (no changes)",
+                })
                 continue
-
-            clean_phone = re.sub(r'\D', '', str(phone))
-            if len(clean_phone) == 10:
-                clean_phone = f"91{clean_phone}"
-
-            if template_type in ["reschedule", "postponed"]:
-                template_data = [
-                    str(doc_name),
-                    str(patient_name),
-                    str(surgery_name),
-                    str(prev_dt_str),
-                    str(reason_str),
-                    str(revised_dt_str)
-                ]
-            else:
-                template_data = [
-                    str(doc_name),
-                    str(date_str),
-                    str(patient_name),
-                    str(surgery_name),
-                    str(date_time_str)
-                ]
 
             components = [
                 {
@@ -1218,7 +1425,13 @@ def send_ot_schedule_whatsapp_to_doctors(schedule):
 
                 is_success = r.status_code in [200, 201]
                 details_text = f"OT Schedule ({template_type}) notification sent to Dr. {doc_name} ({clean_phone}). Response: {r.text}"
-                _log_to_db(doc_id, doc_name, clean_phone, "Success" if is_success else "Failed", details_text)
+                _log_to_db(doc_id, doc_name, clean_phone, "Success" if is_success else "Failed", details_text, payload_hash=payload_hash if is_success else None)
+
+                if is_success and ref_no:
+                    hms_db["hospital_surgeryschedule"].update_one(
+                        {"reference_no": ref_no},
+                        {"$set": {f"whatsapp_sent_signatures.{doc_id}": payload_hash}},
+                    )
 
                 results.append({"doctor_id": doc_id, "doctor_name": doc_name, "success": is_success, "response": r.text})
 
@@ -1229,10 +1442,6 @@ def send_ot_schedule_whatsapp_to_doctors(schedule):
                 results.append({"doctor_id": doc_id, "doctor_name": doc_name, "success": False, "error": str(req_ex)})
 
         return {"success": True, "results": results}
-
-    except Exception as e:
-        print(f"[WhatsApp OT] Error sending doctor messages: {e}")
-        return {"success": False, "error": str(e)}
 
     except Exception as e:
         print(f"[WhatsApp OT] Error sending doctor messages: {e}")
